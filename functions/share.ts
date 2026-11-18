@@ -576,6 +576,11 @@ export const onRequest = async (context: {
     }
     headers.set('Content-Type', 'text/html; charset=utf-8');
     headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
+    headers.set('X-Frame-Options', 'DENY');
+    headers.set('Content-Security-Policy', "frame-ancestors 'none'");
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+    headers.set('X-Robots-Tag', 'noindex, nofollow');
 
     return new Response(request.method === 'HEAD' ? null : enrichedHtml, {
       status: 200,

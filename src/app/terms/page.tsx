@@ -5,7 +5,7 @@ import { PublicFooter } from '@/components/layout/PublicFooter';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = {
-  title: 'Terms of Service • DebtSync',
+  title: 'Terms of Service',
   description: 'DebtSync terms of service, record-keeping disclaimers, acceptable use guidelines, and open-source licensing.',
   alternates: {
     canonical: 'https://debt-sync.satya-nayak.dev/terms',
@@ -22,7 +22,7 @@ export default function TermsOfServicePage() {
       <main className="flex-1 max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-16">
         {/* Header */}
         <div className="border-b border-[var(--outline-variant)]/30 pb-8 mb-10">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-blue-500/15 text-blue-500 border border-blue-500/30 mb-4">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-blue-500/15 text-blue-700 dark:text-blue-400 border border-blue-500/30 mb-4">
             <span className="material-symbols-outlined text-[13px]">contract</span>
             <span>Terms &amp; User Agreement</span>
           </div>

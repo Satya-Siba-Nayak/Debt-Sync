@@ -3,6 +3,10 @@ import type { Metadata } from 'next';
 export const metadata: Metadata = {
   title: 'Public Share Receipt',
   description: 'Cryptographic read-only public share receipt and agreement verification proof on DebtSync.',
+  robots: {
+    index: false,
+    follow: false,
+  },
   alternates: {
     canonical: 'https://debt-sync.satya-nayak.dev/share',
   },

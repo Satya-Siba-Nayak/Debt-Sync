@@ -1,171 +1,32 @@
-'use client';
-
-import React, { useEffect, useState, Suspense } from 'react';
-import Link from 'next/link';
-import { useRouter, useSearchParams } from 'next/navigation';
+import React from 'react';
+import type { Metadata } from 'next';
 import { PublicNav } from '@/components/layout/PublicNav';
 import { PublicFooter } from '@/components/layout/PublicFooter';
-import { getCachedUserProfile } from '@/lib/utils/auth-session';
-import { createClient } from '@/lib/supabase/client';
-import { InteractivePreviewSandbox } from '@/components/public/InteractivePreviewSandbox';
+import { LandingSessionHandler } from '@/components/public/LandingSessionHandler';
+import { LandingAuthCtas } from '@/components/public/LandingAuthCtas';
+import { ThemeAwareHeroImage } from '@/components/public/ThemeAwareHeroImage';
+import { LandingPreviewShowcase } from '@/components/public/LandingPreviewShowcase';
+import { CopyReceiptButton } from '@/components/public/CopyReceiptButton';
 
 const SAMPLE_PUBLIC_SHARE_URL =
   'https://debt-sync.satya-nayak.dev/share?id=81d9115e-d237-49eb-8be5-16bb3a9ea408&token=gsh_hitjra5bqn7dy2tsdf';
 
-function LandingPageContent() {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  // Check if URL has ?home=true, ?stay=true, or ?preview=true
-  const hasHomeParam =
-    searchParams.get('home') === 'true' ||
-    searchParams.get('stay') === 'true' ||
-    searchParams.get('preview') === 'true';
+export const metadata: Metadata = {
+  title: {
+    absolute: 'DebtSync | Free Shared Debt & Personal Loan Tracker',
+  },
+  description:
+    'A free, open-source shared debt tracker for personal loans and group expenses. Both people confirm terms and repayments, with optional simple or compound APR.',
+  alternates: {
+    canonical: 'https://debt-sync.satya-nayak.dev/',
+  },
+};
 
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [userProfile, setUserProfile] = useState<{ full_name?: string; email?: string } | null>(null);
-  const [activeScreenshotTab, setActiveScreenshotTab] = useState<'dashboard' | 'directory' | 'reminders' | 'share' | 'split' | 'analytics' | 'detail'>('dashboard');
-  const [isThemeDark, setIsThemeDark] = useState(true);
-
-  // Synchronize sessionStorage public viewing state
-  useEffect(() => {
-    if (hasHomeParam) {
-      try {
-        sessionStorage.setItem('debtsync_viewing_public_site', 'true');
-      } catch (_) {}
-    }
-  }, [hasHomeParam]);
-
-  useEffect(() => {
-    // Read current theme from DOM
-    if (typeof document !== 'undefined') {
-      setIsThemeDark(document.documentElement.classList.contains('dark'));
-      const observer = new MutationObserver(() => {
-        setIsThemeDark(document.documentElement.classList.contains('dark'));
-      });
-      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
-      return () => observer.disconnect();
-    }
-  }, []);
-
-  useEffect(() => {
-    const isPublicSession =
-      hasHomeParam ||
-      (typeof window !== 'undefined' && sessionStorage.getItem('debtsync_viewing_public_site') === 'true');
-
-    // 0ms cached session check
-    const cached = getCachedUserProfile();
-    if (cached) {
-      setIsLoggedIn(true);
-      setUserProfile({ full_name: cached.full_name, email: cached.email });
-
-      // Returning logged-in users visiting the root URL are sent directly to their dashboard
-      // UNLESS they are in public browsing mode (?home=true or active public viewing session)
-      if (!isPublicSession) {
-        router.replace('/dash');
-        return;
-      }
-    }
-
-    // Verify session
-    const supabase = createClient();
-    supabase.auth.getSession().then((res: any) => {
-      const session = res?.data?.session;
-      if (session?.user) {
-        setIsLoggedIn(true);
-        setUserProfile({
-          full_name: session.user.user_metadata?.full_name,
-          email: session.user.email,
-        });
-
-        if (!isPublicSession) {
-          router.replace('/dash');
-        }
-      }
-    });
-  }, [router, hasHomeParam]);
-
-  const clearPublicSession = () => {
-    try {
-      sessionStorage.removeItem('debtsync_viewing_public_site');
-    } catch (_) {}
-  };
-
-  const screenshots = {
-    dashboard: {
-      desktop: isThemeDark ? '/screenshots/dashboard-desktop.png' : '/screenshots/dashboard-light.png',
-      mobile: isThemeDark ? '/screenshots/dashboard-mobile.png' : '/screenshots/dashboard-light-mobile.png',
-      title: 'Real-Time Portfolio & Balances',
-      desc: 'Live financial position overview, daily interest accrual tickers, active agreement cards, and quick repayment access.',
-      tag: 'Desktop & Phone PWA',
-    },
-    directory: {
-      desktop: isThemeDark ? '/screenshots/directory-desktop.png' : '/screenshots/directory-desktop-light.png',
-      mobile: isThemeDark ? '/screenshots/directory-desktop.png' : '/screenshots/directory-desktop-light.png',
-      title: 'People Directory & Bilateral Ledgers',
-      desc: 'Consolidate multiple loans with the same person into a single bilateral net balance, review mutual history, and settle balances in 1 tap.',
-      tag: 'Bilateral Ledgers',
-    },
-    detail: {
-      desktop: '/screenshots/debt-detail-upscroll-desktop.png',
-      mobile: '/screenshots/debt-detail-downscroll-desktop.png',
-      title: 'Agreement Audit Trail & Receipts',
-      desc: 'Immutable timeline of every repayment, verified receipts, interest breakdown, and two-sided personal notes.',
-      tag: 'Mutual Verification',
-    },
-    reminders: {
-      desktop: '/screenshots/reminders-mobile.png',
-      mobile: '/screenshots/reminders-mobile.png',
-      title: 'Automated & Rate-Limited Reminders',
-      desc: 'Lenders can dispatch polite payment reminders via Email (max 2/wk) and Web Push (max 3/wk) + automated 1-day due date alerts.',
-      tag: 'Quota-Protected',
-    },
-    share: {
-      desktop: '/screenshots/share-public-mobile.png',
-      mobile: '/screenshots/share-public-mobile.png',
-      title: 'Dual Share Links (Public & Private)',
-      desc: 'Share public links with masked emails and hidden notes for anyone to view without login, or private links restricted to participants.',
-      tag: 'Privacy Shielded',
-    },
-    split: {
-      desktop: '/screenshots/split-bill-mobile.png',
-      mobile: '/screenshots/split-bill-mobile.png',
-      title: 'Group Expense Splitting',
-      desc: 'Divide group meals, rent, and trips with clear individual participant shares, payer tags, and mutual settlement.',
-      tag: 'Group Dinners & Trips',
-    },
-    analytics: {
-      desktop: '/screenshots/analytics-desktop-scrollup.png',
-      mobile: '/screenshots/analytics-desktop-scrolldown.png',
-      title: 'Cashflow Insights & Projections',
-      desc: 'Deep analytics tracking outstanding loans, cumulative repayments, net portfolio trajectory, and historical settlement metrics.',
-      tag: 'Visual Analytics',
-    },
-  };
-
-  const currentShot = screenshots[activeScreenshotTab];
-
+export default function LandingPage() {
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col selection:bg-[var(--primary)] selection:text-[var(--on-primary)] transition-colors">
-      {/* Logged-in Quick Return Banner */}
-      {isLoggedIn && (
-        <div className="bg-gradient-to-r from-[var(--primary)]/15 via-teal-500/10 to-transparent border-b border-[var(--primary)]/20 px-4 py-2 font-mono text-xs flex items-center justify-between gap-3 text-[var(--on-surface)]">
-          <div className="flex items-center gap-2 truncate">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
-            <span className="truncate">
-              Signed in as <strong className="text-[var(--primary)]">{userProfile?.full_name || userProfile?.email || 'User'}</strong>
-            </span>
-          </div>
-          <Link
-            href="/dash"
-            rel="nofollow"
-            onClick={clearPublicSession}
-            className="px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] font-bold shrink-0 hover:opacity-90 active:scale-95 transition-all flex items-center gap-1 text-[11px] shadow-xs cursor-pointer min-h-[32px]"
-          >
-            <span>Open Dashboard</span>
-            <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
-          </Link>
-        </div>
-      )}
+      {/* Client-only logged-in banner & ?home=true redirect guard (does not block static HTML) */}
+      <LandingSessionHandler />
 
       <PublicNav currentPath="/" />
 
@@ -182,7 +43,7 @@ function LandingPageContent() {
             {/* Open Source / Version Badge */}
             <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/40 font-mono text-xs text-[var(--on-surface-variant)] mb-8 shadow-xs">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="font-semibold text-[var(--on-surface)]">DebtSync v0.1</span>
+              <span className="font-semibold text-[var(--on-surface)]">Free &amp; Open Source</span>
               <span>•</span>
               <a
                 href="https://github.com/Satya-Siba-Nayak/Debt-Sync"
@@ -190,75 +51,36 @@ function LandingPageContent() {
                 rel="noopener noreferrer"
                 className="text-[var(--primary)] hover:underline font-bold inline-flex items-center gap-1"
               >
-                <span>Open Source on GitHub</span>
+                <span>MIT on GitHub</span>
                 <span className="material-symbols-outlined text-[13px]">open_in_new</span>
               </a>
             </div>
 
             {/* Main Headline */}
             <h1 className="font-heading text-4xl sm:text-5xl md:text-6xl font-extrabold tracking-tight text-[var(--on-surface)] max-w-4xl mx-auto leading-tight">
-              Synced Ledgers.{' '}
-              <span className="bg-gradient-to-r from-[var(--primary)] via-teal-400 to-emerald-400 bg-clip-text text-transparent">
-                Zero Friction.
+              Track loans between friends.{' '}
+              <span className="bg-gradient-to-r from-[var(--primary)] via-teal-700 to-emerald-700 dark:via-teal-400 dark:to-emerald-400 bg-clip-text text-transparent">
+                Agree on every repayment.
               </span>
             </h1>
 
             {/* Tagline */}
             <p className="mt-6 text-base sm:text-lg md:text-xl text-[var(--on-surface-variant)] max-w-2xl mx-auto leading-relaxed">
-              The collaborative peer-to-peer ledger and interest engine. Track personal loans, split group expenses, calculate compounding APR to the second, and verify repayments without awkwardness.
+              A free shared debt tracker for personal loans and group expenses. Both people confirm terms and repayments—with optional simple or compound APR.
             </p>
 
             {/* CTAs */}
-            <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3.5">
-              {isLoggedIn ? (
-                <Link
-                  href="/dash"
-                  rel="nofollow"
-                  onClick={clearPublicSession}
-                  className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
-                >
-                  <span className="material-symbols-outlined text-[18px]">dashboard</span>
-                  <span>Open Your Dashboard</span>
-                </Link>
-              ) : (
-                <>
-                  <Link
-                    href="/signup"
-                    className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
-                  >
-                    <span>Create Free Account</span>
-                    <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
-                  </Link>
-                  <Link
-                    href="/login"
-                    className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] font-mono text-sm font-semibold transition-colors flex items-center justify-center min-h-[48px]"
-                  >
-                    Sign In
-                  </Link>
-                </>
-              )}
-
-              <a
-                href={SAMPLE_PUBLIC_SHARE_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Open a read-only sample of a public share receipt"
-                className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--primary)]/30 bg-[var(--primary)]/10 hover:bg-[var(--primary)]/15 text-[var(--primary)] font-mono text-sm font-bold transition-colors flex items-center justify-center gap-2 min-h-[48px]"
-              >
-                <span className="material-symbols-outlined text-[18px]">receipt_long</span>
-                <span>View Sample Public Receipt (Demo)</span>
-              </a>
-            </div>
+            <LandingAuthCtas variant="hero" samplePublicShareUrl={SAMPLE_PUBLIC_SHARE_URL} />
 
             {/* Trust Points */}
             <div className="mt-12 pt-8 border-t border-[var(--outline-variant)]/20 grid grid-cols-2 md:grid-cols-4 gap-4 text-xs font-mono text-[var(--on-surface-variant)] max-w-4xl mx-auto">
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[16px] text-emerald-500">verified_user</span>
-                <span>Mutual Consensus</span>
+                <span>Both Sides Confirm</span>
               </div>
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[16px] text-blue-500">schedule</span>
-                <span>Live Second-by-Second APR</span>
+                <span>Optional Live APR</span>
               </div>
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[16px] text-purple-500">notifications_active</span>
@@ -286,12 +108,7 @@ function LandingPageContent() {
               </div>
 
               <div className="relative rounded-xl overflow-hidden border border-[var(--outline-variant)]/20 bg-[var(--surface-container)]">
-                <img
-                  src={isThemeDark ? '/screenshots/dashboard-desktop.png' : '/screenshots/dashboard-light.png'}
-                  alt="DebtSync Portfolio Dashboard"
-                  className="w-full h-auto object-cover"
-                  loading="eager"
-                />
+                <ThemeAwareHeroImage />
               </div>
             </div>
           </div>
@@ -301,12 +118,12 @@ function LandingPageContent() {
         <section id="features" className="py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-16">
-              <h2 className="font-heading text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
+              <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
                 Architected for Transparency
-              </h2>
-              <p className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
-                Everything you need to keep peer finances crystal clear.
               </p>
+              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
+                Everything you need to keep peer finances crystal clear.
+              </h2>
               <p className="mt-3 text-sm text-[var(--on-surface-variant)] font-mono">
                 No messy spreadsheets, forgotten IOU messages, or awkward confrontations.
               </p>
@@ -335,7 +152,7 @@ function LandingPageContent() {
                   Precision Second-by-Second APR
                 </h3>
                 <p className="text-xs font-mono text-[var(--on-surface-variant)] leading-relaxed">
-                  Support for Simple and Compound interest engines. Interest is computed down to the second with live tickers and transparent breakdown of principal vs accrued interest.
+                  Support for 0%, Simple, and Compound interest engines. Interest is computed down to the second with live tickers and transparent breakdown of principal vs accrued interest.
                 </p>
               </div>
 
@@ -420,105 +237,93 @@ function LandingPageContent() {
           </div>
         </section>
 
+        {/* Use-Case Comparison: Loans vs Group Expenses */}
+        <section className="py-16 border-b border-[var(--outline-variant)]/20">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="text-center max-w-3xl mx-auto mb-12">
+              <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
+                Built for Two Kinds of Shared Money
+              </p>
+              <h2 className="font-heading text-2xl sm:text-3xl md:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
+                More than splitting the dinner bill.
+              </h2>
+              <p className="mt-3 text-sm text-[var(--on-surface-variant)] font-mono">
+                Basic bill splitters stop at &ldquo;who paid for pizza.&rdquo; DebtSync handles everyday group splits and real personal loans where terms, repayments, and optional interest matter.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-5xl mx-auto">
+              <div className="p-6 sm:p-8 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-4">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-mono font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
+                  <span className="material-symbols-outlined text-[14px]">call_split</span>
+                  <span>Group Expenses &amp; Trips</span>
+                </div>
+                <h3 className="font-heading text-xl font-bold text-[var(--on-surface)]">
+                  Split dinners, rent, and shared bills
+                </h3>
+                <ul className="space-y-2.5 text-xs font-mono text-[var(--on-surface-variant)]">
+                  <li className="flex items-start gap-2">
+                    <span className="material-symbols-outlined text-[16px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Divide expenses equally or by custom share amounts across any group.</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <span className="material-symbols-outlined text-[16px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Automatically net out reciprocal debts between the same two friends.</span>
+                  </li>
+                </ul>
+                <div className="pt-2">
+                  <a href="#screenshots" className="text-xs font-mono font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1">
+                    <span>Try the Split Bills preview</span>
+                    <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+                  </a>
+                </div>
+              </div>
+
+              <div className="p-6 sm:p-8 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--primary)]/30 space-y-4 shadow-xs">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30">
+                  <span className="material-symbols-outlined text-[14px]">handshake</span>
+                  <span>Personal Loans &amp; Agreements</span>
+                </div>
+                <h3 className="font-heading text-xl font-bold text-[var(--on-surface)]">
+                  Confirm terms, APR, and every repayment
+                </h3>
+                <ul className="space-y-2.5 text-xs font-mono text-[var(--on-surface-variant)]">
+                  <li className="flex items-start gap-2">
+                    <span className="material-symbols-outlined text-[16px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Both lender and borrower explicitly review and accept terms before a loan becomes active.</span>
+                  </li>
+                  <li className="flex items-start gap-2">
+                    <span className="material-symbols-outlined text-[16px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Choose 0%, Simple, or Compound APR plus 1-tap verified repayment receipts and shareable proof links.</span>
+                  </li>
+                </ul>
+                <div className="pt-2">
+                  <a href="#screenshots" className="text-xs font-mono font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1">
+                    <span>Try the Agreement &amp; Receipt preview</span>
+                    <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Interactive App Previews & Screenshots Section */}
         <section id="screenshots" className="py-20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-12">
-              <h2 className="font-heading text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
+              <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
                 Interactive Previews &amp; Live Sandboxes
-              </h2>
-              <p className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
-                Test-drive the real interface live.
               </p>
+              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
+                Test-drive the real interface live.
+              </h2>
               <p className="mt-3 text-sm text-[var(--on-surface-variant)] font-mono">
                 Click buttons, toggle filters, and experience DebtSync&apos;s mutual consensus engine directly in your browser.
               </p>
             </div>
 
-            {/* Tab Selectors */}
-            <div className="flex flex-wrap items-center justify-center gap-2 mb-10 font-mono text-xs">
-              {[
-                { id: 'dashboard', label: 'Portfolio Dashboard', icon: 'dashboard' },
-                { id: 'directory', label: 'People & Ledgers', icon: 'contacts' },
-                { id: 'detail', label: 'Audit Trail & Receipts', icon: 'receipt_long' },
-                { id: 'reminders', label: 'Payment Reminders', icon: 'alarm' },
-                { id: 'share', label: 'Public Share Links', icon: 'public' },
-                { id: 'split', label: 'Split Bills', icon: 'call_split' },
-                { id: 'analytics', label: 'Cashflow Analytics', icon: 'analytics' },
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveScreenshotTab(tab.id as any)}
-                  className={`px-4 py-2.5 rounded-xl border flex items-center gap-2 cursor-pointer transition-all min-h-[44px] ${
-                    activeScreenshotTab === tab.id
-                      ? 'bg-[var(--primary)] text-[var(--on-primary)] border-[var(--primary)] font-bold shadow-xs'
-                      : 'border-[var(--outline-variant)]/30 bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)] hover:text-[var(--on-surface)] font-semibold'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[16px]">{tab.icon}</span>
-                  <span>{tab.label}</span>
-                </button>
-              ))}
-            </div>
-
-            {/* Showcase Stage */}
-            <div className="bg-[var(--surface-container-low)] rounded-3xl border border-[var(--outline-variant)]/30 p-6 md:p-10 shadow-lg">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-                {/* Information Column */}
-                <div className="lg:col-span-5 space-y-4">
-                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30">
-                    <span className="material-symbols-outlined text-[13px]">verified</span>
-                    <span>{currentShot.tag}</span>
-                  </div>
-                  <h3 className="font-heading text-2xl sm:text-3xl font-extrabold text-[var(--on-surface)] leading-snug">
-                    {currentShot.title}
-                  </h3>
-                  <p className="font-mono text-xs sm:text-sm text-[var(--on-surface-variant)] leading-relaxed">
-                    {currentShot.desc}
-                  </p>
-
-                  <div className="pt-4 flex flex-wrap items-center gap-3">
-                    {isLoggedIn ? (
-                      <Link
-                        href="/dash"
-                        rel="nofollow"
-                        onClick={clearPublicSession}
-                        className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
-                      >
-                        <span className="material-symbols-outlined text-[15px]">dashboard</span>
-                        <span>Open Your Dashboard</span>
-                      </Link>
-                    ) : (
-                      <Link
-                        href="/signup"
-                        className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
-                      >
-                        <span>Try DebtSync Now</span>
-                        <span className="material-symbols-outlined text-[15px]">arrow_forward</span>
-                      </Link>
-                    )}
-                    <a
-                      href={SAMPLE_PUBLIC_SHARE_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-4 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] font-mono text-xs font-semibold text-[var(--on-surface)] min-h-[44px] inline-flex items-center gap-1.5"
-                    >
-                      <span className="material-symbols-outlined text-[15px]">receipt_long</span>
-                      <span>Sample Public Receipt</span>
-                    </a>
-                  </div>
-                </div>
-
-                {/* Scaled 16-Inch Widescreen Emulator Display Column */}
-                <div className="lg:col-span-7 flex justify-center w-full">
-                  <InteractivePreviewSandbox
-                    activeTab={activeScreenshotTab}
-                    fallbackScreenshotUrl={currentShot.desktop}
-                  />
-                </div>
-              </div>
-            </div>
+            <LandingPreviewShowcase samplePublicShareUrl={SAMPLE_PUBLIC_SHARE_URL} />
           </div>
         </section>
 
@@ -526,12 +331,12 @@ function LandingPageContent() {
         <section id="how-it-works" className="py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-16">
-              <h2 className="font-heading text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
+              <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
                 Simple Workflow
-              </h2>
-              <p className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
-                How DebtSync Works in 3 Steps
               </p>
+              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
+                How DebtSync Works in 3 Steps
+              </h2>
               <p className="mt-3 text-sm text-[var(--on-surface-variant)] font-mono">
                 No complex bookkeeping. Just mutual agreement and automatic synchronization.
               </p>
@@ -585,7 +390,7 @@ function LandingPageContent() {
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="p-8 md:p-12 rounded-3xl bg-gradient-to-br from-[var(--surface-container)] via-[var(--surface-container-low)] to-[var(--surface)] border border-[var(--primary)]/30 shadow-xl space-y-6">
               <div className="max-w-3xl space-y-3">
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-blue-500/15 text-blue-500 border border-blue-500/30">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-blue-500/15 text-blue-700 dark:text-blue-400 border border-blue-500/30">
                   <span className="material-symbols-outlined text-[13px]">receipt_long</span>
                   <span>Public Share Receipt Example</span>
                 </div>
@@ -607,17 +412,7 @@ function LandingPageContent() {
                   <span className="material-symbols-outlined text-[18px]">receipt_long</span>
                   <span>Open Sample Public Receipt</span>
                 </a>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(SAMPLE_PUBLIC_SHARE_URL);
-                    alert('Sample receipt share link copied to clipboard!');
-                  }}
-                  className="px-5 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container-high)] font-mono text-xs font-semibold text-[var(--on-surface)] flex items-center justify-center gap-1.5 min-h-[48px] cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[16px]">content_copy</span>
-                  <span>Copy Receipt Link</span>
-                </button>
+                <CopyReceiptButton url={SAMPLE_PUBLIC_SHARE_URL} />
               </div>
             </div>
           </div>
@@ -627,12 +422,12 @@ function LandingPageContent() {
         <section id="faq" className="py-20 bg-[var(--surface-container-low)] border-t border-[var(--outline-variant)]/20">
           <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center mb-16">
-              <h2 className="font-heading text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
+              <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2 font-mono">
                 Got Questions?
-              </h2>
-              <p className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
-                Frequently Asked Questions
               </p>
+              <h2 className="font-heading text-3xl sm:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
+                Frequently Asked Questions
+              </h2>
             </div>
 
             <div className="space-y-4 font-mono text-xs">
@@ -715,53 +510,17 @@ function LandingPageContent() {
         <section className="py-20 text-center relative overflow-hidden">
           <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
             <h2 className="font-heading text-3xl sm:text-4xl md:text-5xl font-extrabold text-[var(--on-surface)] tracking-tight">
-              Ready to sync your peer ledgers?
+              Ready to track shared loans clearly?
             </h2>
             <p className="font-mono text-xs sm:text-sm text-[var(--on-surface-variant)] max-w-xl mx-auto leading-relaxed">
-              Join DebtSync for free. Zero ads, zero tracking, and transparent mutual financial consensus.
+              Join DebtSync for free. Zero ads, open source, and mutual confirmation on every repayment.
             </p>
-            <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
-              {isLoggedIn ? (
-                <Link
-                  href="/dash"
-                  rel="nofollow"
-                  onClick={clearPublicSession}
-                  className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
-                >
-                  <span className="material-symbols-outlined text-[18px]">dashboard</span>
-                  <span>Return to Your Dashboard</span>
-                </Link>
-              ) : (
-                <>
-                  <Link
-                    href="/signup"
-                    className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
-                  >
-                    <span>Get Started Free</span>
-                    <span className="material-symbols-outlined text-[18px]">rocket_launch</span>
-                  </Link>
-                  <Link
-                    href="/login"
-                    className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] font-mono text-sm font-semibold text-[var(--on-surface)] min-h-[48px] flex items-center justify-center"
-                  >
-                    Sign In
-                  </Link>
-                </>
-              )}
-            </div>
+            <LandingAuthCtas variant="footer" samplePublicShareUrl={SAMPLE_PUBLIC_SHARE_URL} />
           </div>
         </section>
       </main>
 
       <PublicFooter />
     </div>
-  );
-}
-
-export default function LandingPage() {
-  return (
-    <Suspense fallback={<div className="min-h-screen bg-[var(--surface)] flex items-center justify-center font-mono text-xs text-[var(--on-surface-variant)]">Loading DebtSync...</div>}>
-      <LandingPageContent />
-    </Suspense>
   );
 }

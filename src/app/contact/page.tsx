@@ -6,7 +6,7 @@ import { ContactForm } from '@/components/public/ContactForm';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = {
-  title: 'Contact & Support • DebtSync',
+  title: 'Contact & Support',
   description: 'Get in touch with DebtSync support, report bugs, ask questions, or request account data deletion.',
   alternates: {
     canonical: 'https://debt-sync.satya-nayak.dev/contact',
@@ -40,9 +40,9 @@ export default function ContactPage() {
             <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-500 flex items-center justify-center">
               <span className="material-symbols-outlined text-2xl">support_agent</span>
             </div>
-            <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+            <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               Technical &amp; Account Support
-            </h3>
+            </h2>
             <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
               For questions regarding account login, agreement verification, bug reports, or account and data deletion requests.
             </p>
@@ -62,9 +62,9 @@ export default function ContactPage() {
             <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 flex items-center justify-center">
               <span className="material-symbols-outlined text-2xl">chat</span>
             </div>
-            <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+            <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               General Inquiries &amp; Feedback
-            </h3>
+            </h2>
             <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
               For general questions, open-source collaboration, feature ideas, or API and gateway integration discussions.
             </p>
@@ -84,9 +84,9 @@ export default function ContactPage() {
             <div className="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-500 flex items-center justify-center">
               <span className="material-symbols-outlined text-2xl">bug_report</span>
             </div>
-            <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+            <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               Open-Source Issue Tracker
-            </h3>
+            </h2>
             <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
               Track bugs, submit pull requests, or browse public development discussions on our open GitHub repository.
             </p>
@@ -108,9 +108,9 @@ export default function ContactPage() {
             <div className="w-10 h-10 rounded-xl bg-teal-500/10 border border-teal-500/20 text-teal-500 flex items-center justify-center">
               <span className="material-symbols-outlined text-2xl">send</span>
             </div>
-            <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+            <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               In-App Bug &amp; Feedback Reporter
-            </h3>
+            </h2>
             <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
               Already logged in? You can report issues directly from any page via the &quot;Report Issue&quot; option in your account menu, which auto-attaches diagnostic logs.
             </p>
@@ -139,27 +139,27 @@ export default function ContactPage() {
           </h2>
 
           <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h4 className="font-heading font-bold text-xs text-[var(--on-surface)]">
+            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
               How do I delete my account or personal records?
-            </h4>
+            </h3>
             <p className="text-[var(--on-surface-variant)] leading-relaxed">
               Send an email from your registered address to <a href="mailto:support@satya-nayak.dev" className="text-[var(--primary)] underline font-bold">support@satya-nayak.dev</a> with the subject &quot;Account Deletion&quot;. All profile information and records will be permanently erased within 48 hours.
             </p>
           </div>
 
           <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h4 className="font-heading font-bold text-xs text-[var(--on-surface)]">
+            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
               How do I cancel a pending transaction proposal?
-            </h4>
+            </h3>
             <p className="text-[var(--on-surface-variant)] leading-relaxed">
               Open the transaction detail in your dashboard and tap &quot;Take Back&quot;. This immediately cancels and removes the pending agreement before the counterparty accepts.
             </p>
           </div>
 
           <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h4 className="font-heading font-bold text-xs text-[var(--on-surface)]">
+            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
               How does the live public share link work?
-            </h4>
+            </h3>
             <p className="text-[var(--on-surface-variant)] leading-relaxed">
               Public links allow anyone to view a read-only receipt of the debt without creating an account. Email addresses are strictly masked (e.g. <span className="text-[var(--primary)]">s***k@domain.com</span>) and private notes are hidden. Either participant can revoke the public link at any time from the agreement details modal.
             </p>

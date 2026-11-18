@@ -168,10 +168,10 @@ export function ContactForm() {
     <div className="p-6 sm:p-8 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-md">
       <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[var(--outline-variant)]/20 pb-4">
         <div>
-          <h3 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)] flex items-center gap-2">
+          <h2 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)] flex items-center gap-2">
             <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">outgoing_mail</span>
             <span>Send Us an Inquiry</span>
-          </h3>
+          </h2>
           <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
             Messages are routed directly to our developer team Discord.
           </p>
@@ -200,29 +200,39 @@ export function ContactForm() {
       <form onSubmit={handleSubmit} className="space-y-4 font-mono text-xs">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5">
+            <label
+              htmlFor="contact-name"
+              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+            >
               Full Name <span className="normal-case text-[10px] text-[var(--on-surface-variant)]/70">(optional)</span>
             </label>
             <input
+              id="contact-name"
               type="text"
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
               placeholder="e.g. Alex Sharma"
+              autoComplete="name"
               disabled={isDailyLimitReached}
               className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5">
+            <label
+              htmlFor="contact-email"
+              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+            >
               Email Address <span className="text-[var(--primary)]">*</span>
             </label>
             <input
+              id="contact-email"
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
+              autoComplete="email"
               disabled={isDailyLimitReached}
               className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
             />
@@ -231,24 +241,33 @@ export function ContactForm() {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5">
+            <label
+              htmlFor="contact-phone"
+              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+            >
               Mobile Phone <span className="normal-case text-[10px] text-[var(--on-surface-variant)]/70">(optional)</span>
             </label>
             <input
+              id="contact-phone"
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="+91 98765 43210 (optional)"
+              autoComplete="tel"
               disabled={isDailyLimitReached}
               className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5">
+            <label
+              htmlFor="contact-subject"
+              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+            >
               Inquiry Subject <span className="text-[var(--primary)]">*</span>
             </label>
             <select
+              id="contact-subject"
               value={category}
               onChange={(e) => setCategory(e.target.value as any)}
               disabled={isDailyLimitReached}
@@ -263,10 +282,14 @@ export function ContactForm() {
         </div>
 
         <div>
-          <label className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5">
+          <label
+            htmlFor="contact-message"
+            className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+          >
             Message Details <span className="text-[var(--primary)]">*</span>
           </label>
           <textarea
+            id="contact-message"
             required
             rows={4}
             value={message}
@@ -281,7 +304,7 @@ export function ContactForm() {
         <div className={`p-3.5 rounded-xl border transition-colors space-y-2 ${
           optInCommunications
             ? 'bg-[var(--surface-container)] border-[var(--primary)]/40'
-            : 'bg-[var(--surface-container)] border-amber-500/30'
+            : 'bg-[var(--surface-container)] border-[var(--outline-variant)]/40'
         }`}>
           <label className="flex items-start gap-2.5 cursor-pointer select-none">
             <input
@@ -294,13 +317,13 @@ export function ContactForm() {
             />
             <div className="text-xs leading-relaxed min-w-0 text-[var(--on-surface)]">
               <span className="font-bold block text-[var(--on-surface)]">
-                Carrier &amp; Communication Consent <span className="text-[var(--primary)]">*</span>
+                Reply &amp; Carrier Consent <span className="text-[var(--primary)]">*</span>
               </span>
               <span className="text-[11px] text-[var(--on-surface-variant)] block mt-1 leading-normal font-sans">
-                By clicking Submit, I agree to receive communications from DebtSync via <strong>SMS</strong>, <strong>RCS</strong>, <strong>WhatsApp</strong>, and <strong>Email</strong> for service updates, transaction receipts, and verification reminders.
+                I agree to receive replies and service updates from DebtSync via <strong>Email</strong>, and (if a phone number is provided) <strong>SMS</strong>, <strong>RCS</strong>, or <strong>WhatsApp</strong>.
               </span>
               <span className="text-[10px] text-emerald-600 dark:text-emerald-400 block mt-1 font-mono">
-                ✓ Inactive accounts will never receive spam or marketing. Reply STOP anytime to opt-out.
+                ✓ Zero marketing or spam. Reply STOP anytime to opt out.
               </span>
             </div>
           </label>

@@ -256,59 +256,75 @@ function SignupContent() {
         </div>
 
         <div className="bg-surface-container-lowest rounded-2xl p-6 sm:p-8 border border-outline-variant/40 shadow-xl">
-          <h2 className="font-heading text-xl font-bold text-on-surface mb-1">
+          <h1 className="font-heading text-xl font-bold text-on-surface mb-1">
             Create Account
-          </h2>
+          </h1>
           <p className="text-sm text-on-surface-variant mb-6 font-medium">
             Join DebtSync to manage and track shared peer ledgers
           </p>
 
           <form onSubmit={handleSignup} className="space-y-4">
             <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
+              <label
+                htmlFor="signup-full-name"
+                className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+              >
                 Full Name
               </label>
               <input
+                id="signup-full-name"
                 type="text"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder={`e.g. ${getRandomSampleName()}`}
+                autoComplete="name"
                 required
                 className="w-full px-4 py-3 rounded-xl border border-outline-variant/50 bg-surface text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all text-sm font-medium"
               />
             </div>
 
             <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
+              <label
+                htmlFor="signup-email"
+                className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+              >
                 Email Address
               </label>
               <input
+                id="signup-email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
+                autoComplete="email"
                 required
                 className="w-full px-4 py-3 rounded-xl border border-outline-variant/50 bg-surface text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all text-sm font-medium"
               />
             </div>
 
             <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
+              <label
+                htmlFor="signup-password"
+                className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+              >
                 Password
               </label>
               <div className="relative">
                 <input
+                  id="signup-password"
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="At least 6 characters"
+                  autoComplete="new-password"
                   required
                   className="w-full px-4 py-3 pr-10 rounded-xl border border-outline-variant/50 bg-surface text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all text-sm font-medium"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[20px] hover:text-on-surface"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[20px] hover:text-on-surface cursor-pointer"
                 >
                   {showPassword ? 'visibility_off' : 'visibility'}
                 </button>
@@ -316,15 +332,24 @@ function SignupContent() {
             </div>
 
             <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
-                Phone Number <span className="normal-case text-primary text-[11px] font-semibold">(compulsory primary contact)</span>
+              <label
+                htmlFor="signup-phone"
+                className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+              >
+                Phone Number <span className="normal-case text-[11px] font-medium text-on-surface-variant/80">(for ledger matching &amp; spam protection)</span>
               </label>
               <PhoneInput
+                id="signup-phone"
                 value={phone}
                 onChange={setPhone}
                 defaultCountryCode="+91"
+                autoComplete="tel-national"
+                ariaDescribedBy="signup-phone-help"
                 required
               />
+              <p id="signup-phone-help" className="mt-1.5 text-[11px] text-on-surface-variant leading-snug">
+                Acts as a unique key to prevent duplicate spam accounts and auto-link ledgers friends send to your number. Never sold or used for ads.
+              </p>
             </div>
 
             {/* Notification Delivery Channels (Must select at least one) */}
@@ -386,11 +411,11 @@ function SignupContent() {
               )}
             </div>
 
-            {/* Mandatory Communication & Carrier Consent (Compulsory) */}
+            {/* Mandatory Communication & Carrier Consent (Compulsory for telecom/DLT compliance) */}
             <div className={`p-3.5 rounded-xl border transition-colors space-y-2.5 ${
               optInCommunications
                 ? 'bg-[var(--surface-container)] border-[var(--primary)]/40 shadow-xs'
-                : 'bg-[var(--surface-container)] border-amber-500/30'
+                : 'bg-[var(--surface-container)] border-[var(--outline-variant)]/40'
             }`}>
               <label className="flex items-start gap-2.5 cursor-pointer select-none">
                 <input
@@ -402,20 +427,20 @@ function SignupContent() {
                 />
                 <div className="text-xs leading-relaxed min-w-0 text-[var(--on-surface)]">
                   <span className="font-bold block text-[var(--on-surface)]">
-                    Consent to Receive Transaction Communications <span className="text-[var(--primary)]">*</span>
+                    Transaction Alerts &amp; Carrier Consent <span className="text-[var(--primary)]">*</span>
                   </span>
                   <span className="text-[11px] text-[var(--on-surface-variant)] block mt-1 leading-normal font-medium">
-                    I agree to receive communications from DebtSync via <strong>SMS</strong>, <strong>RCS</strong>, <strong>WhatsApp</strong>, and <strong>Email</strong> for transaction receipts, payment verifications, and reminders.
+                    I agree to receive service alerts from DebtSync via <strong>Email</strong>, and (if phone alerts are used) <strong>SMS</strong>, <strong>RCS</strong>, or <strong>WhatsApp</strong> for transaction receipts, verifications, and payment reminders.
                   </span>
                   <span className="text-[10px] text-emerald-600 dark:text-emerald-400 block mt-1.5 font-mono font-medium">
-                    ✓ Inactive accounts will never receive spam or marketing. Reply STOP anytime to opt-out.
+                    ✓ Zero marketing or spam. Only sent for your own ledger activity—reply STOP anytime to opt out.
                   </span>
                 </div>
               </label>
 
-              <div className="pt-2 border-t border-[var(--outline-variant)]/20 text-[10px] font-mono text-[var(--on-surface-variant)] flex items-center justify-between">
+              <div className="pt-2 border-t border-[var(--outline-variant)]/20 text-[10px] font-mono text-[var(--on-surface-variant)] flex items-center justify-between gap-2">
                 <span>
-                  Agreement includes{' '}
+                  Includes{' '}
                   <Link href="/terms" target="_blank" className="text-[var(--primary)] underline hover:opacity-80">
                     Terms
                   </Link>{' '}
@@ -425,13 +450,13 @@ function SignupContent() {
                   </Link>
                 </span>
                 {optInCommunications ? (
-                  <span className="text-emerald-500 font-bold flex items-center gap-0.5 text-[10px]">
+                  <span className="text-emerald-600 dark:text-emerald-400 font-bold flex items-center gap-0.5 text-[10px]">
                     <span className="material-symbols-outlined text-[13px]">check_circle</span>
                     <span>Agreed</span>
                   </span>
                 ) : (
-                  <span className="text-amber-500 font-semibold text-[10px]">
-                    Required to sign up
+                  <span className="text-[var(--on-surface-variant)] font-medium text-[10px]">
+                    Required by messaging rules
                   </span>
                 )}
               </div>

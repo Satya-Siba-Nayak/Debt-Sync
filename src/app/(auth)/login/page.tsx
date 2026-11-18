@@ -325,9 +325,9 @@ function LoginContent() {
             </button>
           </div>
 
-          <h2 className="font-heading text-xl font-bold text-on-surface mb-1">
+          <h1 className="font-heading text-xl font-bold text-on-surface mb-1">
             Sign In
-          </h2>
+          </h1>
           <p className="text-sm text-on-surface-variant mb-6 font-medium">
             {authMode === 'password'
               ? 'Enter your credentials to access your ledger'
@@ -340,10 +340,14 @@ function LoginContent() {
           >
             {authMode === 'password' ? (
               <div>
-                <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
+                <label
+                  htmlFor="login-identifier"
+                  className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+                >
                   Email / Phone
                 </label>
                 <input
+                  id="login-identifier"
                   type="text"
                   value={identifier}
                   onChange={(e) => {
@@ -358,10 +362,14 @@ function LoginContent() {
               </div>
             ) : (
               <div>
-                <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold">
+                <label
+                  htmlFor="login-magic-email"
+                  className="font-mono text-xs tracking-wider uppercase text-on-surface-variant block mb-1.5 font-semibold"
+                >
                   Email
                 </label>
                 <input
+                  id="login-magic-email"
                   type="email"
                   value={primaryEmail}
                   onChange={(e) => {
@@ -451,19 +459,23 @@ function LoginContent() {
             {authMode === 'password' && (
               <div>
                 <div className="flex justify-between items-center mb-1.5">
-                  <label className="font-mono text-xs tracking-wider uppercase text-on-surface-variant font-semibold">
+                  <label
+                    htmlFor="login-password"
+                    className="font-mono text-xs tracking-wider uppercase text-on-surface-variant font-semibold"
+                  >
                     Password
                   </label>
                   <button
                     type="button"
                     onClick={handleForgotPassword}
-                    className="font-mono text-[11px] text-primary hover:underline"
+                    className="font-mono text-[11px] text-primary hover:underline cursor-pointer"
                   >
                     Forgot?
                   </button>
                 </div>
                 <div className="relative">
                   <input
+                    id="login-password"
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => {
@@ -471,12 +483,14 @@ function LoginContent() {
                       if (error) setError('');
                     }}
                     placeholder="••••••••"
+                    autoComplete="current-password"
                     required
                     className="w-full px-4 py-3 pr-10 rounded-xl border border-outline-variant/50 bg-surface text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all text-sm font-medium"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
                     className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[20px] hover:text-on-surface cursor-pointer"
                   >
                     {showPassword ? 'visibility_off' : 'visibility'}

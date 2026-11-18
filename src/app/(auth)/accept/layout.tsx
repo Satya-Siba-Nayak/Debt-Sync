@@ -3,6 +3,10 @@ import type { Metadata } from 'next';
 export const metadata: Metadata = {
   title: 'Accept Debt Agreement',
   description: 'Review and confirm bilateral peer debt or loan agreements with cryptographic verification on DebtSync.',
+  robots: {
+    index: false,
+    follow: false,
+  },
   alternates: {
     canonical: 'https://debt-sync.satya-nayak.dev/accept',
   },

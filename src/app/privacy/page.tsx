@@ -5,7 +5,7 @@ import { PublicFooter } from '@/components/layout/PublicFooter';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = {
-  title: 'Privacy Policy • DebtSync',
+  title: 'Privacy Policy',
   description: 'DebtSync privacy policy, data collection practices, India DPDP Act compliance, and user rights.',
   alternates: {
     canonical: 'https://debt-sync.satya-nayak.dev/privacy',

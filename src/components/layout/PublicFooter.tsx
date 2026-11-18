@@ -46,9 +46,9 @@ export function PublicFooter() {
 
           {/* Product Links */}
           <div className="space-y-3 font-mono text-xs">
-            <h4 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
+            <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
               Product &amp; Features
-            </h4>
+            </h2>
             <ul className="space-y-2">
               <li>
                 <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
@@ -85,9 +85,9 @@ export function PublicFooter() {
 
           {/* Legal & Governance */}
           <div className="space-y-3 font-mono text-xs">
-            <h4 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
+            <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
               Trust &amp; Governance
-            </h4>
+            </h2>
             <ul className="space-y-2">
               <li>
                 <Link href={privacyHref} className="hover:text-[var(--primary)] transition-colors">
@@ -119,9 +119,9 @@ export function PublicFooter() {
 
           {/* Support & Community */}
           <div className="space-y-3 font-mono text-xs">
-            <h4 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
+            <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
               Support &amp; Community
-            </h4>
+            </h2>
             <ul className="space-y-2">
               <li>
                 <Link href={contactHref} className="hover:text-[var(--primary)] transition-colors">

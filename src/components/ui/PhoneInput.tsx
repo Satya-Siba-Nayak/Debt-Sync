@@ -12,6 +12,8 @@ interface PhoneInputProps {
   required?: boolean;
   className?: string;
   id?: string;
+  autoComplete?: string;
+  ariaDescribedBy?: string;
 }
 
 export function PhoneInput({
@@ -23,6 +25,8 @@ export function PhoneInput({
   required = false,
   className = '',
   id,
+  autoComplete = 'tel-national',
+  ariaDescribedBy,
 }: PhoneInputProps) {
   // Parse incoming value into dial code & national number
   const parsed = parsePhoneNumber(value, defaultCountryCode);
@@ -127,6 +131,8 @@ export function PhoneInput({
         onChange={handleNumberChange}
         disabled={disabled}
         required={required}
+        autoComplete={autoComplete}
+        aria-describedby={ariaDescribedBy}
         placeholder={placeholder || currentCountry.samplePlaceholder || '98765 43210'}
         className="flex-1 min-w-0 px-3.5 py-2.5 bg-transparent text-[var(--on-surface)] text-sm font-medium outline-none placeholder:text-[var(--outline)]"
       />

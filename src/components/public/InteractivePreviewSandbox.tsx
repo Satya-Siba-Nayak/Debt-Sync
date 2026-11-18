@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Avatar } from '@/components/ui/Avatar';
 import { Chip } from '@/components/ui/Chip';
+import { Modal } from '@/components/ui/Modal';
 
 export type PreviewTabId =
   | 'dashboard'
@@ -22,26 +23,8 @@ export function InteractivePreviewSandbox({
   activeTab,
   fallbackScreenshotUrl,
 }: InteractivePreviewSandboxProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [scale, setScale] = useState(0.5);
-
-  useEffect(() => {
-    if (!containerRef.current) return;
-    const updateScale = () => {
-      if (containerRef.current) {
-        const w = containerRef.current.clientWidth;
-        if (w > 0) {
-          setScale(w / 1280);
-        }
-      }
-    };
-    updateScale();
-    const ro = new ResizeObserver(updateScale);
-    ro.observe(containerRef.current);
-    return () => ro.disconnect();
-  }, []);
-
   const [viewMode, setViewMode] = useState<'interactive' | 'screenshot'>('interactive');
+  const [isFullSizeOpen, setIsFullSizeOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
   // --- Real-time Microsecond Interest Ticker (Matches LiveTicker.tsx) ---
@@ -181,235 +164,143 @@ export function InteractivePreviewSandbox({
     { id: 'settings', label: 'Settings', icon: 'settings' },
   ];
 
-  return (
-    <div className="w-full rounded-2xl overflow-hidden border border-[#222e3d] bg-[#0b0f14] shadow-2xl transition-all text-[#e6edf3]">
-      {/* 1. Browser Chrome / Window Titlebar */}
-      <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#1e2634] bg-[#0f141c] gap-3 select-none">
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="w-3 h-3 rounded-full bg-[#f87171] inline-block shadow-2xs" />
-          <span className="w-3 h-3 rounded-full bg-[#fbbf24] inline-block shadow-2xs" />
-          <span className="w-3 h-3 rounded-full bg-[#34d399] inline-block shadow-2xs" />
-        </div>
+  const renderWorkspace = (withSidebar: boolean) => (
+    <div className="flex bg-[#0b0f14] text-[#e6edf3] w-full">
+      {withSidebar && (
+        <aside className="hidden lg:flex w-[228px] border-r border-[#1e2634] bg-[#0d1117] flex-col justify-between p-4 shrink-0 select-none">
+          <div className="space-y-4">
+            {/* Brand Logo Header */}
+            <div className="flex items-center gap-3 px-1">
+              <div className="w-9 h-9 rounded-xl bg-[#004d4f] border border-[#006e70] flex items-center justify-center text-[#38d9d9] shadow-sm shrink-0">
+                <span className="material-symbols-outlined text-[20px]">sync_alt</span>
+              </div>
+              <div>
+                <div className="font-heading font-extrabold text-base text-white tracking-tight leading-none">
+                  DebtSync
+                </div>
+                <span className="text-[9px] font-mono tracking-widest text-[#8a99a8] uppercase font-bold">
+                  Synced Ledgers
+                </span>
+              </div>
+            </div>
 
-        {/* Browser URL Bar */}
-        <div className="flex-1 max-w-lg mx-auto flex items-center justify-center gap-2 px-4 py-1 rounded-lg bg-[#141b24] border border-[#222e3d] text-xs font-mono text-[#8a99a8] shadow-2xs truncate">
-          <span className="material-symbols-outlined text-[14px] text-[#34d399]">lock</span>
-          <span className="truncate">https://debt-sync.satya-nayak.dev/dash</span>
-        </div>
-
-        {/* Live Status & Reset */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-[#07382d] text-[#34d399] border border-[#0d5945]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#34d399] animate-pulse" />
-            <span>16-Inch Widescreen Live Canvas</span>
-          </div>
-
-          <button
-            type="button"
-            onClick={resetDemoState}
-            title="Reset sandbox state"
-            className="p-1 rounded-lg text-[#8a99a8] hover:text-white hover:bg-[#1a2330] text-xs font-mono transition-colors flex items-center gap-1 cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[15px]">restart_alt</span>
-            <span className="text-[11px] hidden md:inline">Reset</span>
-          </button>
-
-          {fallbackScreenshotUrl && (
-            <div className="hidden sm:flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d] text-[10px] font-mono">
+            {/* Action Button: + New Transaction */}
+            <div className="pt-1">
               <button
                 type="button"
-                onClick={() => setViewMode('interactive')}
-                className={`px-2.5 py-0.5 rounded-md transition-all font-semibold cursor-pointer ${
-                  viewMode === 'interactive'
-                    ? 'bg-[#38d9d9] text-[#042124] shadow-2xs font-bold'
-                    : 'text-[#8a99a8] hover:text-white'
-                }`}
+                onClick={() => {
+                  setDashToast('Opened Propose Transaction Modal (Simulation)');
+                  setTimeout(() => setDashToast(null), 3000);
+                }}
+                className="w-full py-2.5 px-3 min-h-[36px] rounded-2xl bg-[#38d9d9] text-[#042124] font-heading font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm hover:opacity-95 active:scale-98 transition-all cursor-pointer"
               >
-                Live UI
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('screenshot')}
-                className={`px-2.5 py-0.5 rounded-md transition-all font-semibold cursor-pointer ${
-                  viewMode === 'screenshot'
-                    ? 'bg-[#38d9d9] text-[#042124] shadow-2xs font-bold'
-                    : 'text-[#8a99a8] hover:text-white'
-                }`}
-              >
-                Static Shot
+                <span className="material-symbols-outlined text-[18px]">add</span>
+                <span>New Transaction</span>
               </button>
             </div>
-          )}
+
+            {/* Navigation Items */}
+            <nav aria-label="Preview workspace navigation" className="space-y-1 pt-1">
+              {navItems.map((item) => {
+                const isActive =
+                  (activeTab === 'dashboard' && item.id === 'dashboard') ||
+                  (activeTab === 'directory' && item.id === 'directory') ||
+                  (activeTab === 'detail' && item.id === 'detail') ||
+                  (activeTab === 'analytics' && item.id === 'analytics') ||
+                  (activeTab === 'split' && item.id === 'dashboard') ||
+                  (activeTab === 'reminders' && item.id === 'dashboard') ||
+                  (activeTab === 'share' && item.id === 'detail');
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-mono transition-colors ${
+                      isActive
+                        ? 'bg-[#132d30] text-[#38d9d9] font-bold border border-[#005a5c]/40 shadow-2xs'
+                        : 'text-[#8a99a8] hover:text-white hover:bg-[#141b24]'
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[18px] shrink-0">{item.icon}</span>
+                    <span>{item.label}</span>
+                  </div>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Bottom Sidebar: Theme, Report, Sign Out */}
+          <div className="space-y-2.5 pt-3 border-t border-[#1e2634] text-xs font-mono text-[#8a99a8]">
+            <div className="flex items-center justify-between px-1">
+              <span>Theme</span>
+              <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d]">
+                <span className="material-symbols-outlined text-[13px] px-1 text-gray-400">light_mode</span>
+                <span className="material-symbols-outlined text-[13px] px-1 text-[#38d9d9] bg-[#1a2330] rounded">dark_mode</span>
+                <span className="material-symbols-outlined text-[13px] px-1 text-gray-400">laptop</span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 px-1">
+              <span className="material-symbols-outlined text-[16px]">warning</span>
+              <span>Report Issue</span>
+            </div>
+
+            <div className="flex items-center gap-2.5 px-1">
+              <span className="material-symbols-outlined text-[16px]">logout</span>
+              <span>Sign Out</span>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {/* Main Responsive Workspace Canvas (True 1:1 CSS pixels) */}
+      <div className="flex-1 min-w-0 p-4 sm:p-6 flex flex-col justify-between overflow-x-hidden space-y-5">
+        {/* Top Bar Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1e2634]">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-[#141b24] border border-[#222e3d] flex items-center justify-center text-[#38d9d9] shrink-0 shadow-2xs">
+              <span className="material-symbols-outlined text-[20px]">space_dashboard</span>
+            </div>
+            <div className="min-w-0">
+              <div className="font-heading font-extrabold text-lg sm:text-xl text-white tracking-tight leading-tight truncate">
+                Global Dashboard
+              </div>
+              <p className="font-mono text-xs text-[#8a99a8] truncate">
+                Real-time bilateral portfolio &amp; active obligations
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setDashToast('Opened Split Bill Modal');
+                setTimeout(() => setDashToast(null), 3000);
+              }}
+              className="flex px-3 py-1.5 min-h-[32px] rounded-xl border border-[#253243] bg-[#141b24] text-white font-mono text-xs font-semibold hover:bg-[#1a2330] transition-colors items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px] text-[#38d9d9]">call_split</span>
+              <span>Split Bill</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDashToast('Opened New Entry Modal');
+                setTimeout(() => setDashToast(null), 3000);
+              }}
+              className="px-3 py-1.5 min-h-[32px] rounded-xl bg-[#38d9d9] text-[#042124] font-mono text-xs font-bold hover:opacity-95 shadow-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">add</span>
+              <span>New Entry</span>
+            </button>
+
+            <div className="hidden sm:flex items-center gap-2 pl-1.5 py-1 pr-2 rounded-xl bg-[#141b24] border border-[#222e3d] text-xs font-mono text-white">
+              <Avatar name="Aayush Singh" size="xs" src="https://api.dicebear.com/7.x/bottts/svg?seed=DebtSyncTeal" />
+              <span className="font-semibold">Aayush Singh</span>
+            </div>
+          </div>
         </div>
-      </div>
-
-      {/* 2. Window Body: Exact 16-Inch Laptop App Layout (Zoomed Out / Scaled) */}
-      {viewMode === 'screenshot' && fallbackScreenshotUrl ? (
-        <div className="w-full bg-[#0b0f14] p-3 flex items-center justify-center">
-          <img
-            src={fallbackScreenshotUrl}
-            alt="Static UI Screenshot"
-            className="w-full h-auto rounded-xl object-contain max-h-[560px] mx-auto shadow-2xl"
-          />
-        </div>
-      ) : (
-        <div
-          ref={containerRef}
-          className="w-full relative overflow-hidden bg-[#0b0f14]"
-          style={{ height: `${Math.round(scale * 800)}px` }}
-        >
-          <div
-            style={{
-              width: '1280px',
-              height: '800px',
-              transform: `scale(${scale})`,
-              transformOrigin: 'top left',
-              position: 'absolute',
-              top: 0,
-              left: 0,
-            }}
-            className="flex bg-[#0b0f14] text-[#e6edf3]"
-          >
-            {/* Authentic Left Sidebar (Exact match to Image 1) */}
-            <aside className="w-[240px] border-r border-[#1e2634] bg-[#0d1117] flex flex-col justify-between p-4 shrink-0 select-none">
-              <div className="space-y-4">
-                {/* Brand Logo Header */}
-                <div className="flex items-center gap-3 px-1">
-                  <div className="w-9 h-9 rounded-xl bg-[#004d4f] border border-[#006e70] flex items-center justify-center text-[#38d9d9] shadow-sm shrink-0">
-                    <span className="material-symbols-outlined text-[20px]">sync_alt</span>
-                  </div>
-                  <div>
-                    <h1 className="font-heading font-extrabold text-base text-white tracking-tight leading-none">
-                      DebtSync
-                    </h1>
-                    <span className="text-[9px] font-mono tracking-widest text-[#6f7f95] uppercase font-bold">
-                      Synced Ledgers
-                    </span>
-                  </div>
-                </div>
-
-                {/* Action Button: + New Transaction */}
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDashToast('Opened Propose Transaction Modal (Simulation)');
-                      setTimeout(() => setDashToast(null), 3000);
-                    }}
-                    className="w-full py-2.5 px-3 rounded-2xl bg-[#38d9d9] text-[#042124] font-heading font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm hover:opacity-95 active:scale-98 transition-all cursor-pointer"
-                  >
-                    <span className="material-symbols-outlined text-[18px]">add</span>
-                    <span>New Transaction</span>
-                  </button>
-                </div>
-
-                {/* Navigation Items */}
-                <nav className="space-y-1 pt-1">
-                  {navItems.map((item) => {
-                    const isActive =
-                      (activeTab === 'dashboard' && item.id === 'dashboard') ||
-                      (activeTab === 'directory' && item.id === 'directory') ||
-                      (activeTab === 'detail' && item.id === 'detail') ||
-                      (activeTab === 'analytics' && item.id === 'analytics') ||
-                      (activeTab === 'split' && item.id === 'dashboard') ||
-                      (activeTab === 'reminders' && item.id === 'dashboard') ||
-                      (activeTab === 'share' && item.id === 'detail');
-
-                    return (
-                      <div
-                        key={item.id}
-                        className={`flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-mono transition-colors ${
-                          isActive
-                            ? 'bg-[#132d30] text-[#38d9d9] font-bold border border-[#005a5c]/40 shadow-2xs'
-                            : 'text-[#8a99a8] hover:text-white hover:bg-[#141b24]'
-                        }`}
-                      >
-                        <span className="material-symbols-outlined text-[18px] shrink-0">{item.icon}</span>
-                        <span>{item.label}</span>
-                      </div>
-                    );
-                  })}
-                </nav>
-              </div>
-
-              {/* Bottom Sidebar: Theme, Report, Sign Out */}
-              <div className="space-y-2.5 pt-3 border-t border-[#1e2634] text-xs font-mono text-[#8a99a8]">
-                <div className="flex items-center justify-between px-1">
-                  <span>Theme</span>
-                  <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d]">
-                    <span className="material-symbols-outlined text-[13px] px-1 text-gray-400">light_mode</span>
-                    <span className="material-symbols-outlined text-[13px] px-1 text-[#38d9d9] bg-[#1a2330] rounded">dark_mode</span>
-                    <span className="material-symbols-outlined text-[13px] px-1 text-gray-400">laptop</span>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2.5 px-1 hover:text-white transition-colors cursor-pointer">
-                  <span className="material-symbols-outlined text-[16px]">warning</span>
-                  <span>Report Issue</span>
-                </div>
-
-                <div className="flex items-center gap-2.5 px-1 hover:text-white transition-colors cursor-pointer">
-                  <span className="material-symbols-outlined text-[16px]">logout</span>
-                  <span>Sign Out</span>
-                </div>
-              </div>
-            </aside>
-
-            {/* Main Desktop Canvas Area: Fixed 1040px width */}
-            <main className="w-[1040px] p-6 flex flex-col justify-between overflow-x-hidden space-y-6">
-              {/* Top Bar Header (Exact match to Image 1) */}
-              <div className="flex items-center justify-between gap-4 pb-2 border-b border-[#1e2634]">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-[#141b24] border border-[#222e3d] flex items-center justify-center text-[#38d9d9] shrink-0 shadow-2xs">
-                    <span className="material-symbols-outlined text-[20px]">space_dashboard</span>
-                  </div>
-                  <div>
-                    <h2 className="font-heading font-extrabold text-xl text-white tracking-tight leading-tight">
-                      Global Dashboard
-                    </h2>
-                    <p className="font-mono text-xs text-[#8a99a8]">
-                      Real-time bilateral portfolio &amp; active obligations
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDashToast('Opened Split Bill Modal');
-                      setTimeout(() => setDashToast(null), 3000);
-                    }}
-                    className="flex px-3.5 py-1.5 rounded-xl border border-[#253243] bg-[#141b24] text-white font-mono text-xs font-semibold hover:bg-[#1a2330] transition-colors items-center gap-1.5 cursor-pointer"
-                  >
-                    <span className="material-symbols-outlined text-[16px] text-[#38d9d9]">call_split</span>
-                    <span>Split Bill</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDashToast('Opened New Entry Modal');
-                      setTimeout(() => setDashToast(null), 3000);
-                    }}
-                    className="px-3.5 py-1.5 rounded-xl bg-[#38d9d9] text-[#042124] font-mono text-xs font-bold hover:opacity-95 shadow-xs flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <span className="material-symbols-outlined text-[16px]">add</span>
-                    <span>New Entry</span>
-                  </button>
-
-                  <div className="w-8 h-8 rounded-xl bg-[#141b24] border border-[#222e3d] flex items-center justify-center text-[#8a99a8] relative cursor-pointer">
-                    <span className="material-symbols-outlined text-[16px]">notifications</span>
-                    <span className="w-2 h-2 rounded-full bg-[#38d9d9] absolute top-1.5 right-1.5" />
-                  </div>
-
-                  <div className="flex items-center gap-2 pl-1.5 py-1 pr-2 rounded-xl bg-[#141b24] border border-[#222e3d] text-xs font-mono text-white cursor-pointer">
-                    <Avatar name="Aayush Singh" size="xs" src="https://api.dicebear.com/7.x/bottts/svg?seed=DebtSyncTeal" />
-                    <span className="font-semibold">Aayush Singh</span>
-                    <span className="material-symbols-outlined text-[16px] text-[#8a99a8]">expand_more</span>
-                  </div>
-                </div>
-              </div>
 
             {/* TAB CONTENT 1: DASHBOARD (Identical to Image 1) */}
             {activeTab === 'dashboard' && (
@@ -532,9 +423,9 @@ export function InteractivePreviewSandbox({
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
                         <div>
                           <div className="flex items-center gap-2">
-                            <h3 className="font-heading font-extrabold text-base text-white">
+                            <div className="font-heading font-extrabold text-base text-white">
                               Portfolio Growth &amp; Projection
-                            </h3>
+                            </div>
                             <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#07382d] text-[#34d399] border border-[#0d5945] flex items-center gap-1">
                               <span className="w-1.5 h-1.5 rounded-full bg-[#34d399] animate-pulse" />
                               <span>LIVE INTEREST</span>
@@ -546,12 +437,12 @@ export function InteractivePreviewSandbox({
                         </div>
 
                         {/* Chart Controls */}
-                        <div className="flex items-center gap-2 font-mono text-xs">
-                          <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d]">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                          <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d] gap-0.5">
                             <button
                               type="button"
                               onClick={() => setChartMode('growth')}
-                              className={`px-2.5 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                              className={`px-2.5 py-1 min-h-[28px] rounded-md font-bold transition-all cursor-pointer ${
                                 chartMode === 'growth' ? 'bg-[#1c2635] text-white' : 'text-[#8a99a8]'
                               }`}
                             >
@@ -560,7 +451,7 @@ export function InteractivePreviewSandbox({
                             <button
                               type="button"
                               onClick={() => setChartMode('cashflow')}
-                              className={`px-2.5 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                              className={`px-2.5 py-1 min-h-[28px] rounded-md font-bold transition-all cursor-pointer ${
                                 chartMode === 'cashflow' ? 'bg-[#1c2635] text-white' : 'text-[#8a99a8]'
                               }`}
                             >
@@ -568,13 +459,13 @@ export function InteractivePreviewSandbox({
                             </button>
                           </div>
 
-                          <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d]">
+                          <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d] gap-0.5">
                             {(['30D', '90D', '1Y'] as const).map((d) => (
                               <button
                                 key={d}
                                 type="button"
                                 onClick={() => setChartDays(d)}
-                                className={`px-2 py-1 rounded-md font-bold transition-all cursor-pointer ${
+                                className={`px-2.5 py-1 min-h-[28px] min-w-[36px] rounded-md font-bold transition-all cursor-pointer ${
                                   chartDays === d ? 'bg-[#1c2635] text-white' : 'text-[#8a99a8]'
                                 }`}
                               >
@@ -607,11 +498,11 @@ export function InteractivePreviewSandbox({
                           <line x1="40" y1="160" x2="590" y2="160" stroke="#1c2635" strokeWidth="1" />
 
                           {/* Y-Axis Labels */}
-                          <text x="35" y="24" fill="#6f7f95" fontSize="10" fontFamily="monospace" textAnchor="end">₹1,400</text>
-                          <text x="35" y="59" fill="#6f7f95" fontSize="10" fontFamily="monospace" textAnchor="end">₹1,000</text>
-                          <text x="35" y="94" fill="#6f7f95" fontSize="10" fontFamily="monospace" textAnchor="end">₹600</text>
-                          <text x="35" y="129" fill="#6f7f95" fontSize="10" fontFamily="monospace" textAnchor="end">₹200</text>
-                          <text x="35" y="164" fill="#6f7f95" fontSize="10" fontFamily="monospace" textAnchor="end">₹0</text>
+                          <text x="35" y="24" fill="#8a99a8" fontSize="10" fontFamily="monospace" textAnchor="end">₹1,400</text>
+                          <text x="35" y="59" fill="#8a99a8" fontSize="10" fontFamily="monospace" textAnchor="end">₹1,000</text>
+                          <text x="35" y="94" fill="#8a99a8" fontSize="10" fontFamily="monospace" textAnchor="end">₹600</text>
+                          <text x="35" y="129" fill="#8a99a8" fontSize="10" fontFamily="monospace" textAnchor="end">₹200</text>
+                          <text x="35" y="164" fill="#8a99a8" fontSize="10" fontFamily="monospace" textAnchor="end">₹0</text>
 
                           {/* Owed to You Area Fill */}
                           <path
@@ -659,7 +550,7 @@ export function InteractivePreviewSandbox({
                         </svg>
 
                         {/* X-Axis Dates */}
-                        <div className="flex justify-between pl-10 pr-2 pt-1 font-mono text-[10px] text-[#6f7f95]">
+                        <div className="flex justify-between pl-10 pr-2 pt-1 font-mono text-[10px] text-[#8a99a8]">
                           <span>Aug 22</span>
                           <span>Sep 7</span>
                           <span>Sep 22</span>
@@ -683,7 +574,7 @@ export function InteractivePreviewSandbox({
                           <span>You Owe</span>
                         </span>
                       </div>
-                      <span className="text-[11px] text-[#6f7f95]">
+                      <span className="text-[11px] text-[#8a99a8]">
                         --- Dashed line = Future Compounding Projection
                       </span>
                     </div>
@@ -768,20 +659,21 @@ export function InteractivePreviewSandbox({
                     </span>
                     <input
                       type="text"
+                      aria-label="Search contacts, phone, or two-sided notes"
                       placeholder="Search contacts, phone, or two-sided notes..."
                       value={directorySearch}
                       onChange={(e) => setDirectorySearch(e.target.value)}
-                      className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-[#141b24] border border-[#222e3d] text-xs text-white outline-none focus:border-[#38d9d9]"
+                      className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#141b24] border border-[#222e3d] text-xs text-white outline-none focus:border-[#38d9d9]"
                     />
                   </div>
 
-                  <div className="flex bg-[#141b24] p-1 rounded-xl border border-[#222e3d] text-xs">
+                  <div className="flex bg-[#141b24] p-1 rounded-xl border border-[#222e3d] text-xs gap-0.5">
                     {(['all', 'active', 'settled'] as const).map((f) => (
                       <button
                         key={f}
                         type="button"
                         onClick={() => setDirectoryFilter(f)}
-                        className={`px-3 py-1 rounded-lg capitalize font-bold transition-all cursor-pointer ${
+                        className={`px-3 py-1 min-h-[28px] rounded-lg capitalize font-bold transition-all cursor-pointer ${
                           directoryFilter === f ? 'bg-[#1c2635] text-[#38d9d9] shadow-xs' : 'text-[#8a99a8]'
                         }`}
                       >
@@ -879,9 +771,9 @@ export function InteractivePreviewSandbox({
                     <Avatar name="Rohan Verma" size="lg" />
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-heading font-extrabold text-base text-white">
+                        <div className="font-heading font-extrabold text-base text-white">
                           MacBook Pro M3 Share
-                        </h3>
+                        </div>
                         <Chip variant="active" label="Active" size="sm" />
                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#132d30] text-[#38d9d9] border border-[#005a5c]/40">
                           10% Simple APR
@@ -908,7 +800,7 @@ export function InteractivePreviewSandbox({
                     <span className="text-[#8a99a8]">Click &quot;Verify Receipt&quot; to test mutual consensus</span>
                   </div>
 
-                  <div className="p-4 rounded-xl bg-[#141b24] border border-[#222e3d] flex items-center justify-between gap-4">
+                  <div className="p-4 rounded-xl bg-[#141b24] border border-[#222e3d] flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <div className="font-bold text-sm text-white">₹4,000.00 via UPI Transfer</div>
                       <div className="text-xs text-[#8a99a8] mt-0.5">
@@ -925,7 +817,7 @@ export function InteractivePreviewSandbox({
                       <button
                         type="button"
                         onClick={() => setIsReceiptVerified(true)}
-                        className="px-4 py-2 rounded-xl bg-[#38d9d9] text-[#042124] font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                        className="px-4 py-2 min-h-[36px] rounded-xl bg-[#38d9d9] text-[#042124] font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <span className="material-symbols-outlined text-[16px]">done_all</span>
                         <span>Verify Receipt (1-Tap)</span>
@@ -935,15 +827,15 @@ export function InteractivePreviewSandbox({
 
                   {/* Two-Sided Notes */}
                   <div className="p-4 rounded-xl bg-[#141b24] border border-[#222e3d] space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-bold uppercase tracking-wider text-[#8a99a8] text-[10px]">
                         Two-Sided Agreement Notes
                       </span>
-                      <div className="flex bg-[#1c2635] p-0.5 rounded-lg border border-[#253243]">
+                      <div className="flex bg-[#1c2635] p-0.5 rounded-lg border border-[#253243] gap-0.5">
                         <button
                           type="button"
                           onClick={() => setActiveNoteTab('my')}
-                          className={`px-3 py-1 rounded font-bold cursor-pointer transition-all ${
+                          className={`px-3 py-1 min-h-[28px] rounded font-bold cursor-pointer transition-all ${
                             activeNoteTab === 'my' ? 'bg-[#38d9d9] text-[#042124]' : 'text-[#8a99a8]'
                           }`}
                         >
@@ -952,7 +844,7 @@ export function InteractivePreviewSandbox({
                         <button
                           type="button"
                           onClick={() => setActiveNoteTab('counterparty')}
-                          className={`px-3 py-1 rounded font-bold cursor-pointer transition-all ${
+                          className={`px-3 py-1 min-h-[28px] rounded font-bold cursor-pointer transition-all ${
                             activeNoteTab === 'counterparty' ? 'bg-[#38d9d9] text-[#042124]' : 'text-[#8a99a8]'
                           }`}
                         >
@@ -1142,7 +1034,7 @@ export function InteractivePreviewSandbox({
                       <span className="material-symbols-outlined text-[20px]">restaurant</span>
                     </div>
                     <div>
-                      <h4 className="font-heading font-bold text-sm text-white">Team Dinner &amp; Drinks</h4>
+                      <div className="font-heading font-bold text-sm text-white">Team Dinner &amp; Drinks</div>
                       <p className="text-xs text-[#8a99a8]">3 Participants &bull; Split Equally</p>
                     </div>
                   </div>
@@ -1214,15 +1106,15 @@ export function InteractivePreviewSandbox({
             {/* TAB CONTENT 7: ANALYTICS */}
             {activeTab === 'analytics' && (
               <div className="space-y-4 font-mono">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-heading font-extrabold text-sm text-white">Cashflow Recovery Performance</h3>
-                  <div className="flex bg-[#141b24] p-1 rounded-xl border border-[#222e3d] text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-heading font-extrabold text-sm text-white">Cashflow Recovery Performance</div>
+                  <div className="flex bg-[#141b24] p-1 rounded-xl border border-[#222e3d] text-xs gap-0.5">
                     {(['1M', '3M', '6M', '1Y'] as const).map((tf) => (
                       <button
                         key={tf}
                         type="button"
                         onClick={() => setAnalyticsTf(tf)}
-                        className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                        className={`px-3 py-1 min-h-[28px] min-w-[36px] rounded-lg font-bold transition-all cursor-pointer ${
                           analyticsTf === tf ? 'bg-[#1c2635] text-[#38d9d9]' : 'text-[#8a99a8]'
                         }`}
                       >
@@ -1232,7 +1124,7 @@ export function InteractivePreviewSandbox({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div className="p-4 rounded-2xl bg-[#101720] border border-[#1e2a3a]">
                     <span className="text-[10px] text-[#8a99a8] uppercase font-bold">Total Recovered</span>
                     <div className="text-xl font-extrabold text-[#34d399] mt-1">
@@ -1257,17 +1149,111 @@ export function InteractivePreviewSandbox({
             )}
 
             {/* Bottom Footer Note inside Window */}
-            <div className="pt-3 border-t border-[#1e2634] flex items-center justify-between text-xs font-mono text-[#6f7f95]">
+            <div className="pt-3 border-t border-[#1e2634] flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[#8a99a8]">
               <span className="flex items-center gap-2 text-[#34d399]">
                 <span className="w-2 h-2 rounded-full bg-[#34d399] animate-pulse" />
-                <span>DebtSync 16-Inch High-Fidelity Interactive Sandbox (Zoomed-Out 16:10 Canvas)</span>
+                <span>DebtSync Live Interactive Sandbox (1:1 Responsive Controls)</span>
               </span>
               <span className="hidden sm:inline">Try toggling filters, buttons &amp; tabs above!</span>
             </div>
-          </main>
-        </div>
       </div>
-    )}
-  </div>
-);
+    </div>
+  );
+
+  return (
+    <>
+      <div className="w-full rounded-2xl overflow-hidden border border-[#222e3d] bg-[#0b0f14] shadow-2xl transition-all text-[#e6edf3]">
+        {/* 1. Browser Chrome / Window Titlebar */}
+        <div className="flex flex-wrap items-center justify-between px-3 sm:px-4 py-2.5 border-b border-[#1e2634] bg-[#0f141c] gap-2.5 select-none">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="w-3 h-3 rounded-full bg-[#f87171] inline-block shadow-2xs" />
+            <span className="w-3 h-3 rounded-full bg-[#fbbf24] inline-block shadow-2xs" />
+            <span className="w-3 h-3 rounded-full bg-[#34d399] inline-block shadow-2xs" />
+          </div>
+
+          {/* Browser URL Bar */}
+          <div className="hidden md:flex flex-1 max-w-md mx-auto items-center justify-center gap-2 px-3 py-1 rounded-lg bg-[#141b24] border border-[#222e3d] text-xs font-mono text-[#8a99a8] shadow-2xs truncate">
+            <span className="material-symbols-outlined text-[14px] text-[#34d399]">lock</span>
+            <span className="truncate">https://debt-sync.satya-nayak.dev/dash</span>
+          </div>
+
+          {/* Live Status, Reset, Full Size & Mode Toggle */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto md:ml-0">
+            <button
+              type="button"
+              onClick={resetDemoState}
+              title="Reset sandbox state"
+              className="px-2.5 py-1 min-h-[28px] rounded-lg text-[#8a99a8] hover:text-white hover:bg-[#1a2330] text-xs font-mono transition-colors flex items-center gap-1 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[15px]">restart_alt</span>
+              <span className="text-[11px]">Reset</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsFullSizeOpen(true)}
+              title="Open full-size interactive preview"
+              className="px-2.5 py-1 min-h-[28px] rounded-lg bg-[#141b24] border border-[#253243] text-[#38d9d9] hover:bg-[#1a2330] text-[11px] font-mono font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[15px]">open_in_full</span>
+              <span>Full Size</span>
+            </button>
+
+            {fallbackScreenshotUrl && (
+              <div className="flex bg-[#141b24] p-0.5 rounded-lg border border-[#222e3d] text-[11px] font-mono">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('interactive')}
+                  className={`px-2.5 py-1 min-h-[26px] rounded-md transition-all font-semibold cursor-pointer ${
+                    viewMode === 'interactive'
+                      ? 'bg-[#38d9d9] text-[#042124] shadow-2xs font-bold'
+                      : 'text-[#8a99a8] hover:text-white'
+                  }`}
+                >
+                  Live UI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('screenshot')}
+                  className={`px-2.5 py-1 min-h-[26px] rounded-md transition-all font-semibold cursor-pointer ${
+                    viewMode === 'screenshot'
+                      ? 'bg-[#38d9d9] text-[#042124] shadow-2xs font-bold'
+                      : 'text-[#8a99a8] hover:text-white'
+                  }`}
+                >
+                  Static Shot
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Window Body: Responsive 1:1 Workspace */}
+        {viewMode === 'screenshot' && fallbackScreenshotUrl ? (
+          <div className="w-full bg-[#0b0f14] p-3 flex items-center justify-center">
+            <img
+              src={fallbackScreenshotUrl}
+              alt="Static UI Screenshot"
+              className="w-full h-auto rounded-xl object-contain max-h-[560px] mx-auto shadow-2xl"
+            />
+          </div>
+        ) : (
+          renderWorkspace(false)
+        )}
+      </div>
+
+      {/* Full-Size Desktop Preview Modal */}
+      <Modal
+        isOpen={isFullSizeOpen}
+        onClose={() => setIsFullSizeOpen(false)}
+        title="DebtSync Interactive Workspace Preview"
+        subtitle="Full-size desktop layout (sample demo data — no account required)"
+        maxWidth="max-w-6xl"
+      >
+        <div className="rounded-xl overflow-hidden border border-[#222e3d] bg-[#0b0f14]">
+          {renderWorkspace(true)}
+        </div>
+      </Modal>
+    </>
+  );
 }
