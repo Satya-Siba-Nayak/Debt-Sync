@@ -1,10 +1,21 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 
-const RATE_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000; // 24 hours
-const MAX_DAILY_INQUIRIES = 2; // Strict 2 per day
+const RATE_LIMIT_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_DAILY_INQUIRIES = 2;
+const INQUIRY_UPDATED_EVENT = 'debtsync:contact_inquiry_updated';
+
+function subscribeInquiries(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(INQUIRY_UPDATED_EVENT, callback);
+  window.addEventListener('storage', callback);
+  return () => {
+    window.removeEventListener(INQUIRY_UPDATED_EVENT, callback);
+    window.removeEventListener('storage', callback);
+  };
+}
 
 function getOrCreateDeviceId(): string {
   if (typeof window === 'undefined') return '';
@@ -13,7 +24,7 @@ function getOrCreateDeviceId(): string {
     id = 'dev_' + Math.random().toString(36).substring(2, 12) + Date.now().toString(36);
     try {
       localStorage.setItem('debtsync_contact_device_id', id);
-    } catch (_) {}
+    } catch {}
   }
   return id;
 }
@@ -26,7 +37,7 @@ function getRecentSubmissionTimestamps(): number[] {
     const timestamps: number[] = JSON.parse(raw);
     const now = Date.now();
     return timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
-  } catch (_) {
+  } catch {
     return [];
   }
 }
@@ -37,7 +48,7 @@ function recordSubmissionTimestamp(): void {
     const recent = getRecentSubmissionTimestamps();
     recent.push(Date.now());
     localStorage.setItem('debtsync_contact_inquiries', JSON.stringify(recent));
-  } catch (_) {}
+  } catch {}
 }
 
 export function ContactForm() {
@@ -50,13 +61,13 @@ export function ContactForm() {
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [inquiriesToday, setInquiriesToday] = useState(0);
+  const inquiriesToday = useSyncExternalStore(
+    subscribeInquiries,
+    () => getRecentSubmissionTimestamps().length,
+    () => 0
+  );
 
-  useEffect(() => {
-    const recent = getRecentSubmissionTimestamps();
-    setInquiriesToday(recent.length);
-  }, []);
-
+  const hasPhone = phone.trim().length > 0;
   const remainingDaily = Math.max(0, MAX_DAILY_INQUIRIES - inquiriesToday);
   const isDailyLimitReached = remainingDaily === 0;
 
@@ -79,8 +90,8 @@ export function ContactForm() {
       return;
     }
 
-    if (!optInCommunications) {
-      setError('Please check the communication consent box to submit your inquiry.');
+    if (hasPhone && !optInCommunications) {
+      setError('Please confirm consent to reply to your phone number, or leave the phone field blank.');
       return;
     }
 
@@ -94,7 +105,7 @@ export function ContactForm() {
         phone: phone.trim() || undefined,
         category,
         message: message.trim(),
-        optInCommunications,
+        optInCommunications: hasPhone ? optInCommunications : true,
       };
 
       const res = await fetch('/api/contact', {
@@ -112,35 +123,42 @@ export function ContactForm() {
           const text = await res.text();
           const d = text ? JSON.parse(text) : {};
           if (d.error) errorMsg = d.error;
-        } catch (_) {}
+        } catch {}
         throw new Error(errorMsg);
       }
 
       recordSubmissionTimestamp();
-      setInquiriesToday((prev) => prev + 1);
+      window.dispatchEvent(new CustomEvent(INQUIRY_UPDATED_EVENT));
       setSubmitting(false);
       setSubmitted(true);
-    } catch (err: any) {
-      setError(err.message || 'An unexpected error occurred while sending your inquiry.');
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'An unexpected error occurred while sending your inquiry.'
+      );
       setSubmitting(false);
     }
   };
 
   if (submitted) {
     return (
-      <div className="p-8 rounded-2xl bg-[var(--surface-container)] border border-emerald-500/40 text-center space-y-4 shadow-md font-mono">
-        <div className="w-12 h-12 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center justify-center mx-auto">
+      <div className="p-8 rounded-2xl bg-[var(--surface-container)] border border-emerald-500/40 text-center space-y-4 shadow-md">
+        <div className="w-12 h-12 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
           <span className="material-symbols-outlined text-2xl">check_circle</span>
         </div>
         <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-          Inquiry Successfully Dispatched to Discord
+          Message Sent to Our Team
         </h3>
-        <p className="text-xs text-[var(--on-surface-variant)] max-w-md mx-auto leading-relaxed">
+        <p className="text-sm text-[var(--on-surface-variant)] max-w-md mx-auto leading-relaxed">
           Thank you{fullName ? `, ${fullName}` : ''}! Your message regarding{' '}
-          <span className="text-[var(--primary)] font-bold">{category}</span> has been posted directly to our team Discord channel. We will reply to <strong>{email}</strong>.
+          <span className="text-[var(--primary)] font-semibold">{category}</span> has been delivered to our support team. We&apos;ll reply to <strong>{email}</strong>.
         </p>
-        <div className="text-[11px] text-[var(--on-surface-variant)]/70">
-          Device daily submissions: {inquiriesToday}/{MAX_DAILY_INQUIRIES} used today.
+        <div className="text-xs text-[var(--on-surface-variant)]/80">
+          Daily inquiries used:{' '}
+          <span className="font-mono tabular-nums">
+            {inquiriesToday}/{MAX_DAILY_INQUIRIES}
+          </span>
         </div>
         <div className="pt-2">
           {remainingDaily > 0 ? (
@@ -150,13 +168,13 @@ export function ContactForm() {
                 setSubmitted(false);
                 setMessage('');
               }}
-              className="px-4 py-2 rounded-xl bg-[var(--surface-container-high)] text-[var(--on-surface)] hover:bg-[var(--surface-container-highest)] text-xs font-semibold border border-[var(--outline-variant)]/30 transition-colors cursor-pointer"
+              className="px-4 min-h-[44px] rounded-xl bg-[var(--surface-container-high)] text-[var(--on-surface)] hover:bg-[var(--surface-container-highest)] text-xs font-semibold border border-[var(--outline-variant)]/30 transition-colors cursor-pointer"
             >
-              Send Another Inquiry ({remainingDaily} left today)
+              Send Another Message ({remainingDaily} left today)
             </button>
           ) : (
-            <span className="text-xs text-amber-500">
-              Daily quota reached for this device (2/2).
+            <span className="text-xs text-amber-600 dark:text-amber-400 font-medium">
+              Daily limit reached for this device (2/2).
             </span>
           )}
         </div>
@@ -169,42 +187,52 @@ export function ContactForm() {
       <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[var(--outline-variant)]/20 pb-4">
         <div>
           <h2 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)] flex items-center gap-2">
-            <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">outgoing_mail</span>
-            <span>Send Us an Inquiry</span>
+            <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">
+              outgoing_mail
+            </span>
+            <span>Send Us a Message</span>
           </h2>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
-            Messages are routed directly to our developer team Discord.
+          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+            Messages go directly to the DebtSync support team.
           </p>
         </div>
 
-        {/* Quota Badge */}
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-mono text-[11px] bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] self-start sm:self-center">
-          <span className={`w-2 h-2 rounded-full ${isDailyLimitReached ? 'bg-red-500' : 'bg-emerald-500 animate-pulse'}`} />
-          <span>Device Quota: {remainingDaily}/{MAX_DAILY_INQUIRIES} left today</span>
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] self-start sm:self-center">
+          <span
+            className={`w-2 h-2 rounded-full ${
+              isDailyLimitReached ? 'bg-red-500' : 'bg-emerald-500'
+            }`}
+          />
+          <span>
+            <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
+              {remainingDaily}/{MAX_DAILY_INQUIRIES}
+            </span>{' '}
+            left today
+          </span>
         </div>
       </div>
 
       {isDailyLimitReached && (
-        <div className="mb-5 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-600 dark:text-amber-400 font-mono text-xs flex items-center gap-2.5">
+        <div className="mb-5 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-xs flex items-center gap-2.5">
           <span className="material-symbols-outlined text-[18px] shrink-0">hourglass_top</span>
           <span>
-            Daily device limit reached (2 submissions per 24 hours). If your inquiry is urgent, please email{' '}
+            Daily limit reached (2 submissions per 24 hours). For urgent issues, email{' '}
             <a href="mailto:support@satya-nayak.dev" className="underline font-bold">
               support@satya-nayak.dev
-            </a>{' '}
-            directly.
+            </a>
+            .
           </span>
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-4 font-mono text-xs">
+      <form onSubmit={handleSubmit} className="space-y-4">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label
               htmlFor="contact-name"
-              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+              className="block text-xs font-semibold text-[var(--on-surface-variant)] mb-1.5"
             >
-              Full Name <span className="normal-case text-[10px] text-[var(--on-surface-variant)]/70">(optional)</span>
+              Full Name <span className="font-normal opacity-75">(optional)</span>
             </label>
             <input
               id="contact-name"
@@ -214,14 +242,14 @@ export function ContactForm() {
               placeholder="e.g. Alex Sharma"
               autoComplete="name"
               disabled={isDailyLimitReached}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
+              className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-low)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 outline-none text-base md:text-sm disabled:opacity-50"
             />
           </div>
 
           <div>
             <label
               htmlFor="contact-email"
-              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+              className="block text-xs font-semibold text-[var(--on-surface-variant)] mb-1.5"
             >
               Email Address <span className="text-[var(--primary)]">*</span>
             </label>
@@ -234,7 +262,7 @@ export function ContactForm() {
               placeholder="you@example.com"
               autoComplete="email"
               disabled={isDailyLimitReached}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
+              className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-low)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 outline-none text-base md:text-sm disabled:opacity-50"
             />
           </div>
         </div>
@@ -243,39 +271,39 @@ export function ContactForm() {
           <div>
             <label
               htmlFor="contact-phone"
-              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+              className="block text-xs font-semibold text-[var(--on-surface-variant)] mb-1.5"
             >
-              Mobile Phone <span className="normal-case text-[10px] text-[var(--on-surface-variant)]/70">(optional)</span>
+              Phone Number <span className="font-normal opacity-75">(optional)</span>
             </label>
             <input
               id="contact-phone"
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+91 98765 43210 (optional)"
+              placeholder="+91 98765 43210"
               autoComplete="tel"
               disabled={isDailyLimitReached}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
+              className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-low)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 outline-none text-base md:text-sm disabled:opacity-50"
             />
           </div>
 
           <div>
             <label
               htmlFor="contact-subject"
-              className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+              className="block text-xs font-semibold text-[var(--on-surface-variant)] mb-1.5"
             >
-              Inquiry Subject <span className="text-[var(--primary)]">*</span>
+              Topic <span className="text-[var(--primary)]">*</span>
             </label>
             <select
               id="contact-subject"
               value={category}
-              onChange={(e) => setCategory(e.target.value as any)}
+              onChange={(e) => setCategory(e.target.value as 'support' | 'deletion' | 'rcs_sms' | 'general')}
               disabled={isDailyLimitReached}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs disabled:opacity-50"
+              className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-low)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 outline-none text-base md:text-sm disabled:opacity-50"
             >
               <option value="support">Technical &amp; Account Support</option>
               <option value="deletion">Account &amp; Data Deletion Request</option>
-              <option value="rcs_sms">Telecom / Carrier / RCS Inquiry</option>
+              <option value="rcs_sms">Messaging &amp; Notification Inquiry</option>
               <option value="general">General Feedback &amp; Partnerships</option>
             </select>
           </div>
@@ -284,9 +312,9 @@ export function ContactForm() {
         <div>
           <label
             htmlFor="contact-message"
-            className="block text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-bold mb-1.5"
+            className="block text-xs font-semibold text-[var(--on-surface-variant)] mb-1.5"
           >
-            Message Details <span className="text-[var(--primary)]">*</span>
+            Message <span className="text-[var(--primary)]">*</span>
           </label>
           <textarea
             id="contact-message"
@@ -295,40 +323,44 @@ export function ContactForm() {
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             disabled={isDailyLimitReached}
-            placeholder="Please describe your question or issue in detail..."
-            className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)] outline-none text-xs leading-relaxed disabled:opacity-50"
+            placeholder="Describe your question or issue in detail..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-low)] text-[var(--on-surface)] focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 outline-none text-base md:text-sm leading-relaxed disabled:opacity-50"
           />
         </div>
 
-        {/* Carrier Consent Box */}
-        <div className={`p-3.5 rounded-xl border transition-colors space-y-2 ${
-          optInCommunications
-            ? 'bg-[var(--surface-container)] border-[var(--primary)]/40'
-            : 'bg-[var(--surface-container)] border-[var(--outline-variant)]/40'
-        }`}>
+        {/* Optional SMS/WhatsApp consent (only required when a phone number is entered) */}
+        <div
+          className={`p-3.5 rounded-xl border transition-colors space-y-2 ${
+            optInCommunications
+              ? 'bg-[var(--surface-container)] border-[var(--primary)]/40'
+              : 'bg-[var(--surface-container)]/60 border-[var(--outline-variant)]/35'
+          }`}
+        >
           <label className="flex items-start gap-2.5 cursor-pointer select-none">
             <input
               type="checkbox"
-              required
+              required={hasPhone}
               checked={optInCommunications}
               onChange={(e) => setOptInCommunications(e.target.checked)}
               disabled={isDailyLimitReached}
-              className="mt-0.5 w-4 h-4 rounded border-outline-variant text-[var(--primary)] focus:ring-primary/20 accent-[var(--primary)] shrink-0 cursor-pointer disabled:opacity-50"
+              className="mt-0.5 w-4 h-4 rounded accent-[var(--primary)] shrink-0 cursor-pointer disabled:opacity-50"
             />
             <div className="text-xs leading-relaxed min-w-0 text-[var(--on-surface)]">
-              <span className="font-bold block text-[var(--on-surface)]">
-                Reply &amp; Carrier Consent <span className="text-[var(--primary)]">*</span>
+              <span className="font-semibold block">
+                Phone reply consent{' '}
+                {hasPhone ? (
+                  <span className="text-[var(--primary)]">*</span>
+                ) : (
+                  <span className="font-normal text-[var(--on-surface-variant)]">(optional)</span>
+                )}
               </span>
-              <span className="text-[11px] text-[var(--on-surface-variant)] block mt-1 leading-normal font-sans">
-                I agree to receive replies and service updates from DebtSync via <strong>Email</strong>, and (if a phone number is provided) <strong>SMS</strong>, <strong>RCS</strong>, or <strong>WhatsApp</strong>.
-              </span>
-              <span className="text-[10px] text-emerald-600 dark:text-emerald-400 block mt-1 font-mono">
-                ✓ Zero marketing or spam. Reply STOP anytime to opt out.
+              <span className="text-[var(--on-surface-variant)] block mt-0.5">
+                If I include a phone number, I agree to receive replies via SMS, RCS, or WhatsApp. Zero spam — reply STOP anytime.
               </span>
             </div>
           </label>
-          <div className="pt-1.5 border-t border-[var(--outline-variant)]/20 text-[10px] text-[var(--on-surface-variant)]">
-            Review our{' '}
+          <div className="pt-1.5 border-t border-[var(--outline-variant)]/20 text-[11px] text-[var(--on-surface-variant)]">
+            See our{' '}
             <Link href="/terms" target="_blank" className="text-[var(--primary)] underline hover:opacity-80">
               Terms of Service
             </Link>{' '}
@@ -341,7 +373,7 @@ export function ContactForm() {
         </div>
 
         {error && (
-          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs font-mono">
+          <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-[var(--error)] text-xs">
             {error}
           </div>
         )}
@@ -349,16 +381,21 @@ export function ContactForm() {
         <button
           type="submit"
           disabled={submitting || isDailyLimitReached}
-          className="w-full py-3 px-5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50 shadow-md cursor-pointer flex items-center justify-center gap-2 min-h-[44px]"
+          className="w-full py-3 px-5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-sm hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50 shadow-md cursor-pointer flex items-center justify-center gap-2 min-h-[44px]"
         >
           {submitting ? (
-            <span>Sending to Discord...</span>
+            <>
+              <span className="material-symbols-outlined text-[18px] animate-spin">
+                progress_activity
+              </span>
+              <span>Sending...</span>
+            </>
           ) : isDailyLimitReached ? (
             <span>Daily Limit Reached (2/2)</span>
           ) : (
             <>
-              <span className="material-symbols-outlined text-[16px]">send</span>
-              <span>Submit Inquiry ({remainingDaily}/2 left today)</span>
+              <span className="material-symbols-outlined text-[18px]">send</span>
+              <span>Send Message</span>
             </>
           )}
         </button>

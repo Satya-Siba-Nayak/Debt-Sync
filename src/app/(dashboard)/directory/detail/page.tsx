@@ -1,12 +1,22 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, Suspense } from 'react';
+import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment, ActivityLogEntry, Profile } from '@/lib/types/database';
-import { calculateDebtBalance, isDebtPurgedByAdmin, round2, sortDebtsActiveFirst, sortPaymentsPendingFirst, getEffectiveDebtStatus } from '@/lib/utils/interest';
+import {
+  calculateDebtBalance,
+  isDebtPurgedByAdmin,
+  round2,
+  sortDebtsActiveFirst,
+  sortPaymentsPendingFirst,
+  getEffectiveDebtStatus,
+  isVerifiedEffectivePayment,
+  SETTLEMENT_TOLERANCE,
+} from '@/lib/utils/interest';
 import { autoSettleClearedDebts } from '@/lib/utils/auto-settle';
-import { formatCurrency } from '@/lib/utils/currency';
+import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { Chip } from '@/components/ui/Chip';
 import { Avatar } from '@/components/ui/Avatar';
 import { PaymentModal } from '@/components/debts/PaymentModal';
@@ -14,6 +24,7 @@ import { RecordDebtModal } from '@/components/debts/RecordDebtModal';
 import { PersonRepaymentModal } from '@/components/debts/PersonRepaymentModal';
 import { CounterpartyNoteModal } from '@/components/debts/CounterpartyNoteModal';
 import { DebtDetailModal } from '@/components/debts/DebtDetailModal';
+import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
 import { getDueDateInfo } from '@/lib/utils/due-date';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
@@ -28,9 +39,39 @@ import {
 import { detectUPIApp, formatPaymentMethodDisplay } from '@/lib/utils/upi-link';
 import { getLedgerCache, invalidateLedgerCache } from '@/lib/stores/ledger-store';
 import { parseSplitDetails, parseShareMetadata, getCleanDebtNotes } from '@/lib/utils/split-bills';
-import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
-import Link from 'next/link';
+import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+function handleCardKeyDown(e: React.KeyboardEvent, action: () => void) {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    action();
+  }
+}
+
+function isDisputedPaymentRecord(p: Payment & { status?: string }): boolean {
+  return (
+    p.status === 'disputed' ||
+    (p.is_verified === false && p.verified_at != null) ||
+    (typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
+  );
+}
+
+interface ActivityDetailShape {
+  suppress_notification?: boolean;
+  is_bulk?: boolean;
+  total_bulk_amount?: number;
+  amount?: number;
+  principal?: number;
+  note?: string;
+  actorName?: string;
+  breakdown?: Array<{
+    label?: string;
+    debt_id?: string;
+    allocated?: number;
+    amount?: number;
+  }>;
+}
 
 function PersonDebtDetailContent() {
   const searchParams = useSearchParams();
@@ -38,9 +79,11 @@ function PersonDebtDetailContent() {
   const actionParam = searchParams.get('action') || '';
 
   const supabase = createClient();
+  const { toast } = useToast();
+  const confirmDialog = useConfirm();
 
   const initialCache = getLedgerCache();
-  const cachedPerson = initialCache?.people?.find((p: any) => p.id === personId);
+  const cachedPerson = initialCache?.people?.find((p: { id: string }) => p.id === personId);
   const cachedDebts = initialCache?.debts
     ? initialCache.debts.filter(
         (d: Debt) =>
@@ -87,17 +130,15 @@ function PersonDebtDetailContent() {
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
   const [selectedDebtIdForPay, setSelectedDebtIdForPay] = useState<string | null>(null);
   const [selectedDebtForEdit, setSelectedDebtForEdit] = useState<Debt | null>(null);
-  const [verifyingPaymentId, setVerifyingPaymentId] = useState<string | null>(null);
   const [verifyingAll, setVerifyingAll] = useState(false);
-  const [hasHandledPayParam, setHasHandledPayParam] = useState(false);
+  const [payParamDismissedFor, setPayParamDismissedFor] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (actionParam === 'pay' && person && debts.length > 0 && !hasHandledPayParam) {
-      setHasHandledPayParam(true);
-      setSelectedDebtIdForPay(null);
-      setIsPayModalOpen(true);
-    }
-  }, [actionParam, person, debts.length, hasHandledPayParam]);
+  const effectivePayModalOpen =
+    isPayModalOpen ||
+    (actionParam === 'pay' &&
+      Boolean(person) &&
+      debts.length > 0 &&
+      payParamDismissedFor !== personId);
 
   const fetchDetails = useCallback(async () => {
     if (!personId) {
@@ -105,15 +146,11 @@ function PersonDebtDetailContent() {
       return;
     }
 
-    if (!person && debts.length === 0) {
-      setLoading(true);
-    }
     try {
       const user = await getCurrentUserFast(supabase);
       if (!user) return;
       setCurrentUserId(user.id);
 
-      // Fetch settings, counterparty profile, and debts concurrently in a single parallel batch
       let resolvedPersonId = personId;
       const [, settingsRes, profileRes, initialDebtRowsRes] = await Promise.all([
         claimUserProfile(user),
@@ -123,8 +160,8 @@ function PersonDebtDetailContent() {
           .from('debts')
           .select(`
             *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
+            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
+            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
           `)
           .or(
             `and(lender_id.eq.${user.id},borrower_id.eq.${personId}),and(lender_id.eq.${personId},borrower_id.eq.${user.id})`
@@ -132,13 +169,15 @@ function PersonDebtDetailContent() {
           .order('created_at', { ascending: false }),
       ]);
 
-      if (settingsRes.data?.default_currency) setCurrency(settingsRes.data.default_currency);
+      if (settingsRes.data?.default_currency) {
+        setCurrency(settingsRes.data.default_currency);
+      }
 
-      let targetProfile = profileRes.data;
-      let debtRows = initialDebtRowsRes.data;
+      let targetProfile = (profileRes.data as Profile | null) || null;
+      let debtRows = (initialDebtRowsRes.data as Debt[] | null) || [];
 
-      if (!targetProfile) {
-        // Fallback: check if personId is actually a debt ID
+      if (!targetProfile && debtRows.length === 0) {
+        // Fallback: check if personId is actually a debt ID accessible to this user
         const { data: debtRec } = await supabase
           .from('debts')
           .select(`
@@ -151,30 +190,29 @@ function PersonDebtDetailContent() {
 
         if (debtRec) {
           const isLender = debtRec.lender_id === user.id;
-          targetProfile = (isLender ? debtRec.borrower : debtRec.lender) as any;
+          const rawProfile = isLender ? debtRec.borrower : debtRec.lender;
+          targetProfile = (Array.isArray(rawProfile) ? rawProfile[0] : rawProfile) as Profile | null;
           resolvedPersonId = targetProfile?.id || (isLender ? debtRec.borrower_id : debtRec.lender_id);
 
           const { data: fallbackDebtRows } = await supabase
             .from('debts')
             .select(`
               *,
-              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
+              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
+              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
             `)
             .or(
               `and(lender_id.eq.${user.id},borrower_id.eq.${resolvedPersonId}),and(lender_id.eq.${resolvedPersonId},borrower_id.eq.${user.id})`
             )
             .order('created_at', { ascending: false });
-          debtRows = fallbackDebtRows;
+          debtRows = (fallbackDebtRows as Debt[] | null) || [];
         }
       }
 
       setPerson(targetProfile);
+      setDebts(debtRows);
 
-      const allDebts: Debt[] = (debtRows as any) || [];
-      setDebts(allDebts);
-
-      const debtIds = allDebts.map((d) => d.id);
+      const debtIds = debtRows.map((d) => d.id);
       let loadedPayments: Payment[] = [];
 
       if (debtIds.length > 0) {
@@ -182,33 +220,38 @@ function PersonDebtDetailContent() {
           supabase.from('payments').select('*').in('debt_id', debtIds).order('created_at', { ascending: false }),
           supabase.from('activity_log').select('*').in('debt_id', debtIds).order('created_at', { ascending: false }),
         ]);
-        loadedPayments = (paymentRes.data as any) || [];
+        loadedPayments = (paymentRes.data as Payment[] | null) || [];
         setPayments(loadedPayments);
-        setActivityLogs(logRes.data || []);
+        setActivityLogs((logRes.data as ActivityLogEntry[] | null) || []);
 
-        // Auto-heal: settle any active debts whose verified payments have cleared the balance (<= 0.01)
-        autoSettleClearedDebts(supabase, allDebts, loadedPayments).then((settledIds) => {
-          if (settledIds && settledIds.length > 0) {
-            setDebts((prev) =>
-              prev.map((d) => (settledIds.includes(d.id) ? { ...d, status: 'settled', settled_at: new Date().toISOString() } : d))
-            );
-          }
-        });
+        autoSettleClearedDebts(supabase, debtRows, loadedPayments).then(
+          (settledIds) => {
+            if (settledIds && settledIds.length > 0) {
+              setDebts((prev) =>
+                prev.map((d) =>
+                  settledIds.includes(d.id)
+                    ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
+                    : d
+                )
+              );
+            }
+          },
+          () => {}
+        );
       } else {
         setPayments([]);
         setActivityLogs([]);
       }
 
-      // Fetch authoritative server-provided global network score for this person
-      if (resolvedPersonId) {
+      if (resolvedPersonId && targetProfile) {
         const srvTrust = await fetchServerTrustScore(
           supabase,
           resolvedPersonId,
-          allDebts,
+          debtRows,
           loadedPayments,
           {
-            isIsolated: Boolean((targetProfile as any)?.is_isolated),
-            isVerified: Boolean((targetProfile as any)?.is_verified),
+            isIsolated: Boolean(targetProfile.is_isolated),
+            isVerified: Boolean(targetProfile.is_verified),
           }
         );
         setServerTrustBreakdown(srvTrust);
@@ -220,189 +263,87 @@ function PersonDebtDetailContent() {
     }
   }, [personId, supabase]);
 
+  useEffect(() => {
+    const initTimer = setTimeout(() => {
+      void fetchDetails();
+    }, 0);
+
+    const handleRefresh = () => {
+      void fetchDetails();
+    };
+    window.addEventListener('debtsync:refresh', handleRefresh);
+
+    const channel = supabase
+      .channel(`person-detail-${personId}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
+        void fetchDetails();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
+        void fetchDetails();
+      })
+      .subscribe();
+
+    return () => {
+      clearTimeout(initTimer);
+      window.removeEventListener('debtsync:refresh', handleRefresh);
+      void supabase.removeChannel(channel);
+    };
+  }, [fetchDetails, personId, supabase]);
+
   const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
+    if (decision === 'declined') {
+      const ok = await confirmDialog({
+        title: 'Decline Agreement?',
+        message: 'Are you sure you want to decline this pending agreement?',
+        confirmLabel: 'Decline',
+        cancelLabel: 'Cancel',
+        variant: 'danger',
+      });
+      if (!ok) return;
+    }
+
     try {
       await respondToDebtAgreement(supabase, debtId, decision);
-      fetchDetails();
-    } catch (err: any) {
+      toast.success(decision === 'active' ? 'Agreement accepted.' : 'Agreement declined.');
+      await fetchDetails();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update debt agreement';
       console.error('Error updating debt:', err);
-      alert(err.message || 'Failed to update debt agreement');
+      toast.error(msg);
     }
   };
 
   const handleTakeBackPendingDebt = async (debtId: string) => {
-    if (
-      !confirm(
-        'Are you sure you want to take back this pending agreement? This will cancel the transaction request before counterparty acceptance.'
-      )
-    ) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: 'Take Back Agreement?',
+      message: 'Cancel this pending transaction request before counterparty acceptance?',
+      confirmLabel: 'Take Back',
+      cancelLabel: 'Keep Pending',
+      variant: 'danger',
+    });
+    if (!ok) return;
+
     try {
       await cancelPendingDebt(supabase, debtId);
-      fetchDetails();
-    } catch (err: any) {
+      toast.success('Pending agreement cancelled.');
+      await fetchDetails();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to take back pending agreement';
       console.error('Error taking back pending debt:', err);
-      alert(err.message || 'Failed to take back pending agreement');
+      toast.error(msg);
     }
   };
 
-  const handleVerifyRepayment = async (paymentId: string, decision: 'verified' | 'disputed') => {
-    setVerifyingPaymentId(paymentId);
-    try {
-      const paymentItem = payments.find((p) => p.id === paymentId);
-      const targetDebt = paymentItem ? debts.find((d) => d.id === paymentItem.debt_id) : undefined;
-      let shouldSettle: boolean | null = null;
-      if (decision === 'verified' && targetDebt) {
-        const updatedPayments = payments.map((p) =>
-          p.id === paymentId ? { ...p, is_verified: true } : p
-        );
-        const targetDebtPayments = updatedPayments.filter((p) => p.debt_id === targetDebt.id);
-        const calc = calculateDebtBalance(targetDebt, targetDebtPayments);
-        shouldSettle = calc.currentBalance <= 0.01;
-      }
-
-      // Optimistic state update so UI immediately displays new status
-      setPayments((prev) =>
-        prev.map((p) =>
-          p.id === paymentId
-            ? {
-                ...p,
-                is_verified: decision === 'verified',
-                verified_at: new Date().toISOString(),
-                verified_by: currentUserId || p.verified_by,
-                note:
-                  decision === 'disputed'
-                    ? (p.note?.includes('[DISPUTED]')
-                        ? p.note
-                        : (p.note ? `${p.note} [DISPUTED]` : 'Disputed by lender [DISPUTED]'))
-                    : p.note,
-              }
-            : p
-        )
-      );
-
-      const rpcDecision = decision === 'verified' ? 'accepted' : 'declined';
-      let handled = false;
-      try {
-        const { data, error } = await supabase.rpc('verify_repayment', {
-          p_payment_id: paymentId,
-          p_decision: rpcDecision,
-          p_should_settle: shouldSettle,
-        });
-        if (!error && data?.success) {
-          handled = true;
-        } else if (error) {
-          console.warn('verify_repayment RPC returned error, using fallback:', error.message);
-        }
-      } catch (rpcErr) {
-        console.warn('verify_repayment RPC exception, using fallback:', rpcErr);
-      }
-
-      if (!handled) {
-        if (decision === 'verified') {
-          const { error: updateErr } = await supabase
-            .from('payments')
-            .update({
-              is_verified: true,
-              verified_at: new Date().toISOString(),
-              verified_by: currentUserId,
-            })
-            .eq('id', paymentId);
-
-          if (updateErr) {
-            console.error('Direct payment verification update failed:', updateErr);
-            throw updateErr;
-          }
-
-          if (targetDebt && currentUserId) {
-            await supabase.from('activity_log').insert({
-              user_id: currentUserId,
-              debt_id: targetDebt.id,
-              action: 'payment_verified',
-              details: {
-                payment_id: paymentId,
-                amount: paymentItem?.amount,
-                debt_settled: shouldSettle,
-                verified_by: currentUserId,
-              },
-            });
-          }
-
-          if (targetDebt && shouldSettle && targetDebt.status !== 'settled') {
-            await supabase
-              .from('debts')
-              .update({
-                status: 'settled',
-                settled_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', targetDebt.id);
-          }
-        } else {
-          // Lender disputes repayment
-          const existingNote = paymentItem?.note || '';
-          const disputedNote = existingNote.includes('[DISPUTED]')
-            ? existingNote
-            : (existingNote ? `${existingNote} [DISPUTED]` : 'Disputed by lender [DISPUTED]');
-
-          const { error: disputeErr } = await supabase
-            .from('payments')
-            .update({
-              is_verified: false,
-              verified_at: new Date().toISOString(),
-              verified_by: currentUserId,
-              note: disputedNote,
-            })
-            .eq('id', paymentId);
-
-          if (disputeErr) {
-            console.error('Direct payment dispute update failed:', disputeErr);
-            throw disputeErr;
-          }
-
-          if (paymentItem && currentUserId) {
-            await supabase.from('activity_log').insert({
-              user_id: currentUserId,
-              debt_id: paymentItem.debt_id,
-              action: 'payment_disputed',
-              details: {
-                amount: paymentItem.amount,
-                note: disputedNote,
-                disputed_by: currentUserId,
-              },
-            });
-          }
-        }
-      }
-
-      // Guaranteed post-verification check: if the debt's balance is cleared, ensure it is settled in DB & local state
-      if (decision === 'verified' && targetDebt && shouldSettle) {
-        await supabase
-          .from('debts')
-          .update({
-            status: 'settled',
-            settled_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', targetDebt.id);
-
-        setDebts((prev) =>
-          prev.map((d) => (d.id === targetDebt.id ? { ...d, status: 'settled', settled_at: new Date().toISOString() } : d))
-        );
-      }
-
-      invalidateLedgerCache();
-      window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      await fetchDetails();
-    } catch (err: any) {
-      console.error('Error verifying repayment:', err);
-      alert(err.message || 'Failed to process repayment verification');
-      await fetchDetails();
-    } finally {
-      setVerifyingPaymentId(null);
-    }
-  };
+  const getLoanLabel = useCallback(
+    (debtId: string) => {
+      const d = debts.find((item) => item.id === debtId);
+      if (!d) return `Loan #${String(debtId || '').slice(0, 6)}`;
+      const splitMeta = parseSplitDetails(d);
+      const cleanNotes = getCleanDebtNotes(d.notes);
+      return splitMeta?.title || cleanNotes || `Loan #${d.id.slice(0, 6)}`;
+    },
+    [debts]
+  );
 
   const handleVerifyAllRepayments = async (
     pendingPaymentList: Payment[],
@@ -410,11 +351,17 @@ function PersonDebtDetailContent() {
   ) => {
     if (!pendingPaymentList.length) return;
     if (decision === 'disputed') {
-      const msg =
-        pendingPaymentList.length > 1
-          ? `Dispute all ${pendingPaymentList.length} pending repayment receipts?`
-          : 'Dispute this unverified repayment?';
-      if (!confirm(msg)) return;
+      const ok = await confirmDialog({
+        title:
+          pendingPaymentList.length > 1
+            ? `Dispute ${pendingPaymentList.length} Receipts?`
+            : 'Dispute Repayment Receipt?',
+        message: 'Disputed receipts will NOT reduce the loan balance and will remain in the audit trail.',
+        confirmLabel: 'Dispute',
+        cancelLabel: 'Cancel',
+        variant: 'danger',
+      });
+      if (!ok) return;
     }
 
     setVerifyingAll(true);
@@ -428,53 +375,45 @@ function PersonDebtDetailContent() {
         const d = debts.find((item) => item.id === p.debt_id);
         const splitMeta = d ? parseSplitDetails(d) : null;
         const cleanNotes = d ? getCleanDebtNotes(d.notes) : '';
-        const label =
-          splitMeta?.title || cleanNotes || `Loan #${String(p.debt_id || '').slice(0, 6)}`;
+        const label = splitMeta?.title || cleanNotes || `Loan #${String(p.debt_id || '').slice(0, 6)}`;
         return {
           debt_id: p.debt_id,
           label,
           amount: round2(Number(p.amount) || 0),
+          allocated: round2(Number(p.amount) || 0),
           principal: Number(d?.principal || 0),
           interest_rate: Number(d?.interest_rate || 0),
         };
       });
 
       // Optimistic local state update
-      if (decision === 'verified') {
-        setPayments((prev) =>
-          prev.map((p) =>
-            pids.includes(p.id)
-              ? {
-                  ...p,
-                  is_verified: true,
-                  verified_at: nowIso,
-                  verified_by: currentUserId || p.verified_by,
-                }
-              : p
-          )
-        );
-      } else {
-        setPayments((prev) =>
-          prev.map((p) => {
-            if (!pids.includes(p.id)) return p;
-            const existingNote = p.note || '';
-            const disputedNote = existingNote.includes('[DISPUTED]')
-              ? existingNote
-              : existingNote
-                ? `${existingNote} [DISPUTED]`
-                : 'Disputed by lender [DISPUTED]';
+      setPayments((prev) =>
+        prev.map((p) => {
+          if (!pids.includes(p.id)) return p;
+          if (decision === 'verified') {
             return {
               ...p,
-              is_verified: false,
+              is_verified: true,
               verified_at: nowIso,
               verified_by: currentUserId || p.verified_by,
-              note: disputedNote,
             };
-          })
-        );
-      }
+          }
+          const existingNote = p.note || '';
+          const disputedNote = existingNote.includes('[DISPUTED]')
+            ? existingNote
+            : existingNote
+            ? `${existingNote} [DISPUTED]`
+            : 'Disputed by lender [DISPUTED]';
+          return {
+            ...p,
+            is_verified: false,
+            verified_at: nowIso,
+            verified_by: currentUserId || p.verified_by,
+            note: disputedNote,
+          };
+        })
+      );
 
-      // Try batch RPC first (or single RPC if 1 item)
       let handled = false;
       const rpcDecision = decision === 'verified' ? 'accepted' : 'declined';
       if (pids.length === 1) {
@@ -484,7 +423,7 @@ function PersonDebtDetailContent() {
             p_decision: rpcDecision,
           });
           if (!error && data?.success) handled = true;
-        } catch (_) {}
+        } catch {}
       } else {
         try {
           const { data, error } = await supabase.rpc('verify_all_repayments', {
@@ -492,7 +431,7 @@ function PersonDebtDetailContent() {
             p_decision: rpcDecision,
           });
           if (!error && data?.success) handled = true;
-        } catch (_) {}
+        } catch {}
       }
 
       if (!handled) {
@@ -529,27 +468,6 @@ function PersonDebtDetailContent() {
               });
             }
           }
-
-          // Check and settle any cleared debts
-          const affectedDebtIds = Array.from(new Set(pendingPaymentList.map((p) => p.debt_id)));
-          for (const dId of affectedDebtIds) {
-            const targetDebt = debts.find((d) => d.id === dId);
-            if (!targetDebt || targetDebt.status === 'settled') continue;
-            const updatedDebtPayments = payments
-              .filter((p) => p.debt_id === dId)
-              .map((p) => (pids.includes(p.id) ? { ...p, is_verified: true } : p));
-            const calc = calculateDebtBalance(targetDebt, updatedDebtPayments);
-            if (calc.currentBalance <= 0.01) {
-              await supabase
-                .from('debts')
-                .update({
-                  status: 'settled',
-                  settled_at: nowIso,
-                  updated_at: nowIso,
-                })
-                .eq('id', dId);
-            }
-          }
         } else {
           for (let i = 0; i < pendingPaymentList.length; i++) {
             const p = pendingPaymentList[i];
@@ -558,8 +476,8 @@ function PersonDebtDetailContent() {
             const disputedNote = existingNote.includes('[DISPUTED]')
               ? existingNote
               : existingNote
-                ? `${existingNote} [DISPUTED]`
-                : 'Disputed by lender [DISPUTED]';
+              ? `${existingNote} [DISPUTED]`
+              : 'Disputed by lender [DISPUTED]';
 
             const { error: dispErr } = await supabase
               .from('payments')
@@ -594,42 +512,58 @@ function PersonDebtDetailContent() {
         }
       }
 
-      // Unconditionally settle any affected debts that have reached 0.00 balance (<= 0.01)
+      // Fetch fresh payments for affected debts to avoid stale closure during auto-settlement
       if (decision === 'verified') {
         const affectedDebtIds = Array.from(new Set(pendingPaymentList.map((p) => p.debt_id)));
-        const newlySettledIds: string[] = [];
-        for (const dId of affectedDebtIds) {
-          const targetDebt = debts.find((d) => d.id === dId);
-          if (!targetDebt || targetDebt.status === 'settled') continue;
-          const updatedDebtPayments = payments
-            .filter((p) => p.debt_id === dId)
-            .map((p) => (pids.includes(p.id) ? { ...p, is_verified: true } : p));
-          const calc = calculateDebtBalance(targetDebt, updatedDebtPayments);
-          if (calc.currentBalance <= 0.01) {
-            newlySettledIds.push(dId);
-            await supabase
-              .from('debts')
-              .update({
-                status: 'settled',
-                settled_at: nowIso,
-                updated_at: nowIso,
-              })
-              .eq('id', dId);
+        if (affectedDebtIds.length > 0) {
+          const { data: freshPaymentRows } = await supabase
+            .from('payments')
+            .select('*')
+            .in('debt_id', affectedDebtIds);
+          const freshPayments: Payment[] = (freshPaymentRows as Payment[] | null) || [];
+
+          const newlySettledIds: string[] = [];
+          for (const dId of affectedDebtIds) {
+            const targetDebt = debts.find((d) => d.id === dId);
+            if (!targetDebt || targetDebt.status === 'settled') continue;
+            const debtPaymentsFresh = freshPayments.filter((p) => p.debt_id === dId);
+            const calc = calculateDebtBalance(targetDebt, debtPaymentsFresh);
+            if (calc.currentBalance <= SETTLEMENT_TOLERANCE) {
+              newlySettledIds.push(dId);
+              await supabase
+                .from('debts')
+                .update({
+                  status: 'settled',
+                  settled_at: nowIso,
+                  updated_at: nowIso,
+                })
+                .eq('id', dId);
+            }
           }
-        }
-        if (newlySettledIds.length > 0) {
-          setDebts((prev) =>
-            prev.map((d) => (newlySettledIds.includes(d.id) ? { ...d, status: 'settled', settled_at: nowIso } : d))
-          );
+          if (newlySettledIds.length > 0) {
+            setDebts((prev) =>
+              prev.map((d) =>
+                newlySettledIds.includes(d.id) ? { ...d, status: 'settled', settled_at: nowIso } : d
+              )
+            );
+          }
         }
       }
 
+      toast.success(
+        decision === 'verified'
+          ? pendingPaymentList.length > 1
+            ? `Verified ${pendingPaymentList.length} repayment receipts.`
+            : 'Repayment receipt verified.'
+          : 'Repayment receipt marked as disputed.'
+      );
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       await fetchDetails();
-    } catch (err: any) {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to process repayment verification';
       console.error('Error verifying repayments:', err);
-      alert(err.message || 'Failed to process repayment verification');
+      toast.error(msg);
       await fetchDetails();
     } finally {
       setVerifyingAll(false);
@@ -646,330 +580,375 @@ function PersonDebtDetailContent() {
         .eq('id', debtId);
       if (error) throw error;
 
+      toast.info('Declined entry hidden from your view.');
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      fetchDetails();
-    } catch (err: any) {
+      await fetchDetails();
+    } catch (err) {
       console.error('Failed to dismiss declined request:', err);
-      alert('Could not dismiss request from view');
+      toast.error('Could not hide request from view.');
     }
   };
 
-  useEffect(() => {
-    fetchDetails();
+  // Accurate per-direction and per-currency balance calculations
+  const financialSummary = useMemo(() => {
+    const netByCurrency: Record<string, number> = {};
+    const lentByCurrency: Record<string, number> = {};
+    const borrowedByCurrency: Record<string, number> = {};
 
-    const handleRefresh = () => fetchDetails();
-    window.addEventListener('debtsync:refresh', handleRefresh);
+    let totalOutstandingLent = 0;
+    let totalOutstandingBorrowed = 0;
 
-    const channel = supabase
-      .channel(`person-detail-${personId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        fetchDetails();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        fetchDetails();
-      })
-      .subscribe();
+    // Separate directional principal, accrued interest & paid so bilateral debts never corrupt 3-way math
+    let lentRemainingPrincipal = 0;
+    let lentRemainingInterest = 0;
+    let borrowedRemainingPrincipal = 0;
+    let borrowedRemainingInterest = 0;
+    let lentVerifiedPaid = 0;
+    let borrowedVerifiedPaid = 0;
 
-    return () => {
-      window.removeEventListener('debtsync:refresh', handleRefresh);
-      supabase.removeChannel(channel);
-    };
-  }, [fetchDetails, personId, supabase]);
+    const primaryCode = (currency || 'inr').toLowerCase();
 
-  // Calculations across all active/disputed debts with this person
-  let totalOutstandingLent = 0;
-  let totalOutstandingBorrowed = 0;
-  let totalPrincipal = 0;
-  let totalAccruedInterest = 0;
+    for (const d of debts) {
+      if (
+        d.status === 'settled' ||
+        d.status === 'declined' ||
+        d.status === 'pending' ||
+        d.status === 'purged' ||
+        isDebtPurgedByAdmin(d)
+      ) {
+        continue;
+      }
+      const debtPayments = payments.filter((p) => p.debt_id === d.id);
+      const calc = calculateDebtBalance(d, debtPayments);
+      const code = (d.currency || primaryCode).toLowerCase();
 
-  for (const d of debts) {
-    if (
-      d.status === 'settled' ||
-      d.status === 'declined' ||
-      d.status === 'pending' ||
-      d.status === 'purged' ||
-      isDebtPurgedByAdmin(d)
-    ) {
-      continue;
-    }
-    const debtPayments = payments.filter((p) => p.debt_id === d.id);
-    const calc = calculateDebtBalance(d, debtPayments);
+      const remPrincipal = Math.max(0, Math.min(calc.principal, calc.currentBalance));
+      const remInterest = Math.max(0, round2(calc.currentBalance - remPrincipal));
 
-    totalPrincipal = round2(totalPrincipal + calc.principal);
-    totalAccruedInterest = round2(totalAccruedInterest + calc.totalAccruedInterest);
-
-    if (d.lender_id === currentUserId) {
-      totalOutstandingLent = round2(totalOutstandingLent + calc.currentBalance);
-    } else {
-      totalOutstandingBorrowed = round2(totalOutstandingBorrowed + calc.currentBalance);
-    }
-  }
-
-  const netBalance = round2(totalOutstandingLent - totalOutstandingBorrowed);
-  const isNetPositive = netBalance > 0;
-  const contactTrust =
-    serverTrustBreakdown ||
-    calculateTrustScore(debts, payments, person?.id, {
-      isIsolated: Boolean((person as any)?.is_isolated),
-      isVerified: Boolean((person as any)?.is_verified),
-    });
-
-  // 3-way Financial Breakdown: Remaining Principal vs Accrued Interest vs Repaid
-  const totalPaid = round2(
-    payments
-      .filter((p) => p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]')))
-      .reduce((s, p) => s + (Number(p.amount) || 0), 0)
-  );
-  const totalOutstanding = Math.abs(netBalance) <= 0.005 ? 0 : round2(Math.abs(netBalance));
-  const remainingPrincipal = Math.max(0, Math.min(round2(totalPrincipal), totalOutstanding));
-  const accruedInterest = Math.max(0, round2(totalOutstanding - remainingPrincipal));
-  const grandTotal = Math.max(1, totalOutstanding + totalPaid);
-
-  const principalPct = Math.round((remainingPrincipal / grandTotal) * 100);
-  const interestPct = Math.round((accruedInterest / grandTotal) * 100);
-  const paidPct = Math.max(0, 100 - principalPct - interestPct);
-
-  // Directional Filtering & Counts (Declined agreements are void and excluded from active debtor counts)
-  // Exclude debts hidden by current user from UI (still persisted in activity_log for transparency)
-  const visibleDebts = debts.filter((d) => !d.hidden_by?.includes(currentUserId || ''));
-
-  const theyOweDebts = visibleDebts.filter((d) => d.lender_id === currentUserId && d.status !== 'declined');
-  const youOweDebts = visibleDebts.filter((d) => d.borrower_id === currentUserId && d.status !== 'declined');
-
-  const displayDebts = sortDebtsActiveFirst(
-    visibleDebts
-      .filter((d) => {
-        if (filterDirection === 'they_owe') return d.lender_id === currentUserId && d.status !== 'declined';
-        if (filterDirection === 'you_owe') return d.borrower_id === currentUserId && d.status !== 'declined';
-        return true;
-      })
-      .filter((d) => {
-        if (!searchQuery.trim()) return true;
-        const q = searchQuery.toLowerCase().trim();
-        return (
-          (d.notes && d.notes.toLowerCase().includes(q)) ||
-          (d.counterparty_notes && d.counterparty_notes.toLowerCase().includes(q)) ||
-          String(d.principal).includes(q) ||
-          (d.interest_type ? d.interest_type.toLowerCase().includes(q) : false) ||
-          (d.status ? d.status.toLowerCase().includes(q) : false)
-        );
-      }),
-    payments
-  );
-
-  const getLoanLabel = useCallback(
-    (debtId: string) => {
-      const d = debts.find((item) => item.id === debtId);
-      if (!d) return `Loan #${String(debtId || '').slice(0, 6)}`;
-      const splitMeta = parseSplitDetails(d);
-      const cleanNotes = getCleanDebtNotes(d.notes);
-      return splitMeta?.title || cleanNotes || `Loan #${d.id.slice(0, 6)}`;
-    },
-    [debts]
-  );
-
-  const sortedPayments = sortPaymentsPendingFirst(payments);
-  const pendingLenderPayments = sortedPayments.filter((p) => {
-    const matchedDebt = debts.find((d) => d.id === p.debt_id);
-    const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
-    const isDisputed =
-      (p as any).status === 'disputed' ||
-      ((p as any).is_verified === false && (p as any).verified_at != null) ||
-      (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
-    return (p as any).is_verified === false && !isDisputed && isLenderOfDebt;
-  });
-
-  const pendingBorrowerPayments = sortedPayments.filter((p) => {
-    const matchedDebt = debts.find((d) => d.id === p.debt_id);
-    const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
-    const isDisputed =
-      (p as any).status === 'disputed' ||
-      ((p as any).is_verified === false && (p as any).verified_at != null) ||
-      (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
-    return (p as any).is_verified === false && !isDisputed && !isLenderOfDebt;
-  });
-
-  const resolvedPayments = sortedPayments.filter((p) => {
-    const isDisputed =
-      (p as any).status === 'disputed' ||
-      ((p as any).is_verified === false && (p as any).verified_at != null) ||
-      (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
-    return (p as any).is_verified === true || isDisputed;
-  });
-
-  // Group resolved bulk payments (same status + created within 90s of each other) into consolidated receipt cards
-  const groupedResolvedPayments: {
-    id: string;
-    isDisputed: boolean;
-    isVerified: boolean;
-    totalAmount: number;
-    currency: string;
-    createdAt: string;
-    paymentMethod: string | null;
-    transactionRef: string | null;
-    note: string | null;
-    items: Payment[];
-  }[] = [];
-
-  for (const p of resolvedPayments) {
-    const isDisputed =
-      (p as any).status === 'disputed' ||
-      ((p as any).is_verified === false && (p as any).verified_at != null) ||
-      (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
-    const isVerified = (p as any).is_verified === true;
-    const pTime = new Date(p.created_at).getTime();
-    const isBulkNote =
-      typeof p.note === 'string' &&
-      (p.note.includes('Bulk Repayment') || p.note.includes('Smart Bulk'));
-
-    const prevGroup = groupedResolvedPayments[groupedResolvedPayments.length - 1];
-    const prevTime = prevGroup ? new Date(prevGroup.createdAt).getTime() : 0;
-    const prevIsBulkNote =
-      prevGroup &&
-      typeof prevGroup.note === 'string' &&
-      (prevGroup.note.includes('Bulk Repayment') || prevGroup.note.includes('Smart Bulk'));
-
-    if (
-      prevGroup &&
-      prevGroup.isDisputed === isDisputed &&
-      prevGroup.isVerified === isVerified &&
-      Math.abs(prevTime - pTime) <= 90_000 &&
-      (isBulkNote || prevIsBulkNote || prevGroup.items[0]?.transaction_ref === p.transaction_ref)
-    ) {
-      prevGroup.items.push(p);
-      prevGroup.totalAmount = round2(prevGroup.totalAmount + (Number(p.amount) || 0));
-      if (!prevGroup.paymentMethod && p.payment_method) prevGroup.paymentMethod = p.payment_method;
-      if (!prevGroup.transactionRef && p.transaction_ref) prevGroup.transactionRef = p.transaction_ref;
-    } else {
-      groupedResolvedPayments.push({
-        id: p.id,
-        isDisputed,
-        isVerified,
-        totalAmount: round2(Number(p.amount) || 0),
-        currency: p.currency || currency,
-        createdAt: p.created_at,
-        paymentMethod: p.payment_method || null,
-        transactionRef: p.transaction_ref || null,
-        note: p.note || null,
-        items: [p],
-      });
-    }
-  }
-
-  // Consolidate activity logs so bulk repayments/verifications appear as 1 unified audit trail event with breakdown
-  const consolidatedActivityLogs: {
-    id: string;
-    action: string;
-    created_at: string;
-    user_id: string;
-    debt_id: string | null;
-    totalAmount: number;
-    details: any;
-    breakdown: { label: string; amount: number; debt_id?: string }[];
-  }[] = [];
-
-  for (const log of activityLogs) {
-    const det = (log.details as any) || {};
-    if (det.suppress_notification === true) {
-      continue;
-    }
-
-    const isPaymentEvent =
-      log.action === 'repayment_reported' ||
-      log.action === 'payment_made' ||
-      log.action === 'payment_verified' ||
-      log.action === 'payment_disputed';
-
-    const logTime = new Date(log.created_at).getTime();
-    const prev = consolidatedActivityLogs[consolidatedActivityLogs.length - 1];
-    const prevTime = prev ? new Date(prev.created_at).getTime() : 0;
-
-    // If this log already carries an explicit bulk breakdown from migration 030 / updated modals:
-    if (isPaymentEvent && det.is_bulk && Array.isArray(det.breakdown) && det.breakdown.length > 0) {
-      consolidatedActivityLogs.push({
-        id: log.id,
-        action: log.action,
-        created_at: log.created_at,
-        user_id: log.user_id,
-        debt_id: log.debt_id,
-        totalAmount: round2(Number(det.total_bulk_amount || det.amount || 0)),
-        details: det,
-        breakdown: det.breakdown.map((b: any) => ({
-          label: b.label || getLoanLabel(b.debt_id || ''),
-          amount: round2(Number(b.amount || 0)),
-          debt_id: b.debt_id,
-        })),
-      });
-      continue;
-    }
-
-    // Group historical consecutive payment events (within 60s by same user & action) into one consolidated audit item
-    if (
-      isPaymentEvent &&
-      prev &&
-      prev.action === log.action &&
-      prev.user_id === log.user_id &&
-      !prev.details?.is_bulk &&
-      Math.abs(prevTime - logTime) <= 60_000
-    ) {
-      const amt = round2(Number(det.amount || 0));
-      prev.totalAmount = round2(prev.totalAmount + amt);
-      prev.breakdown.push({
-        label: getLoanLabel(log.debt_id || ''),
-        amount: amt,
-        debt_id: log.debt_id || undefined,
-      });
-    } else {
-      const amt = round2(Number(det.total_bulk_amount || det.amount || 0));
-      consolidatedActivityLogs.push({
-        id: log.id,
-        action: log.action,
-        created_at: log.created_at,
-        user_id: log.user_id,
-        debt_id: log.debt_id,
-        totalAmount: amt,
-        details: det,
-        breakdown: isPaymentEvent
-          ? [
-              {
-                label: getLoanLabel(log.debt_id || ''),
-                amount: round2(Number(det.amount || 0)),
-                debt_id: log.debt_id || undefined,
-              },
-            ]
-          : [],
-      });
-    }
-  }
-
-  let filteredBalance = 0;
-  for (const d of displayDebts) {
-    if (
-      d.status === 'settled' ||
-      d.status === 'declined' ||
-      d.status === 'pending' ||
-      d.status === 'purged' ||
-      isDebtPurgedByAdmin(d)
-    ) {
-      continue;
-    }
-    const debtPayments = payments.filter((p) => p.debt_id === d.id);
-    const calc = calculateDebtBalance(d, debtPayments);
-    if (filterDirection === 'they_owe') {
-      filteredBalance = round2(filteredBalance + calc.currentBalance);
-    } else if (filterDirection === 'you_owe') {
-      filteredBalance = round2(filteredBalance + calc.currentBalance);
-    } else {
       if (d.lender_id === currentUserId) {
-        filteredBalance = round2(filteredBalance + calc.currentBalance);
+        lentByCurrency[code] = round2((lentByCurrency[code] || 0) + calc.currentBalance);
+        netByCurrency[code] = round2((netByCurrency[code] || 0) + calc.currentBalance);
+        if (code === primaryCode) {
+          totalOutstandingLent = round2(totalOutstandingLent + calc.currentBalance);
+          lentRemainingPrincipal = round2(lentRemainingPrincipal + remPrincipal);
+          lentRemainingInterest = round2(lentRemainingInterest + remInterest);
+          lentVerifiedPaid = round2(lentVerifiedPaid + calc.totalPaid);
+        }
       } else {
-        filteredBalance = round2(filteredBalance - calc.currentBalance);
+        borrowedByCurrency[code] = round2((borrowedByCurrency[code] || 0) + calc.currentBalance);
+        netByCurrency[code] = round2((netByCurrency[code] || 0) - calc.currentBalance);
+        if (code === primaryCode) {
+          totalOutstandingBorrowed = round2(totalOutstandingBorrowed + calc.currentBalance);
+          borrowedRemainingPrincipal = round2(borrowedRemainingPrincipal + remPrincipal);
+          borrowedRemainingInterest = round2(borrowedRemainingInterest + remInterest);
+          borrowedVerifiedPaid = round2(borrowedVerifiedPaid + calc.totalPaid);
+        }
       }
     }
-  }
 
-  const hasActiveDebts = debts.some((d) => d.status === 'active');
+    // Total verified repaid across all non-declined/non-purged agreements in primary currency
+    const activeDebtMap = new Map(debts.map((d) => [d.id, d]));
+    const totalAllVerifiedPaid = round2(
+      payments
+        .filter((p) => {
+          if (!isVerifiedEffectivePayment(p)) return false;
+          const d = activeDebtMap.get(p.debt_id);
+          if (!d || d.status === 'declined' || isDebtPurgedByAdmin(d)) return false;
+          return (d.currency || primaryCode).toLowerCase() === primaryCode;
+        })
+        .reduce((s, p) => s + (Number(p.amount) || 0), 0)
+    );
+
+    const netBalance = round2(totalOutstandingLent - totalOutstandingBorrowed);
+    const hasBilateral = totalOutstandingLent > SETTLEMENT_TOLERANCE && totalOutstandingBorrowed > SETTLEMENT_TOLERANCE;
+
+    // For bilateral ledgers, align 3-way breakdown to dominant side so amounts match direction accurately
+    const isLentDominant = totalOutstandingLent >= totalOutstandingBorrowed;
+    const displayPrincipal = hasBilateral
+      ? (isLentDominant ? lentRemainingPrincipal : borrowedRemainingPrincipal)
+      : round2(lentRemainingPrincipal + borrowedRemainingPrincipal);
+    const displayInterest = hasBilateral
+      ? (isLentDominant ? lentRemainingInterest : borrowedRemainingInterest)
+      : round2(lentRemainingInterest + borrowedRemainingInterest);
+    const displayPaid = hasBilateral
+      ? (isLentDominant ? lentVerifiedPaid : borrowedVerifiedPaid)
+      : totalAllVerifiedPaid;
+
+    const grandTotal = Math.max(1, displayPrincipal + displayInterest + displayPaid);
+    const principalPct = Math.round((displayPrincipal / grandTotal) * 100);
+    const interestPct = Math.round((displayInterest / grandTotal) * 100);
+    const paidPct = Math.max(0, 100 - principalPct - interestPct);
+
+    return {
+      netBalance,
+      totalOutstandingLent,
+      totalOutstandingBorrowed,
+      netSummary: formatMultiCurrencySummary(netByCurrency, primaryCode, true),
+      lentSummary: formatMultiCurrencySummary(lentByCurrency, primaryCode),
+      borrowedSummary: formatMultiCurrencySummary(borrowedByCurrency, primaryCode),
+      hasBilateral,
+      isLentDominant,
+      displayPrincipal,
+      displayInterest,
+      displayPaid,
+      principalPct,
+      interestPct,
+      paidPct,
+      lentRemainingPrincipal,
+      lentRemainingInterest,
+      borrowedRemainingPrincipal,
+      borrowedRemainingInterest,
+    };
+  }, [debts, payments, currentUserId, currency]);
+
+  const contactTrust = useMemo(
+    () =>
+      serverTrustBreakdown ||
+      calculateTrustScore(debts, payments, person?.id, {
+        isIsolated: Boolean(person?.is_isolated),
+        isVerified: Boolean(person?.is_verified),
+      }),
+    [serverTrustBreakdown, debts, payments, person]
+  );
+
+  const visibleDebts = useMemo(
+    () => debts.filter((d) => !d.hidden_by?.includes(currentUserId || '')),
+    [debts, currentUserId]
+  );
+
+  const theyOweDebts = useMemo(
+    () => visibleDebts.filter((d) => d.lender_id === currentUserId && d.status !== 'declined'),
+    [visibleDebts, currentUserId]
+  );
+
+  const youOweDebts = useMemo(
+    () => visibleDebts.filter((d) => d.borrower_id === currentUserId && d.status !== 'declined'),
+    [visibleDebts, currentUserId]
+  );
+
+  const displayDebts = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return sortDebtsActiveFirst(
+      visibleDebts
+        .filter((d) => {
+          if (filterDirection === 'they_owe') return d.lender_id === currentUserId && d.status !== 'declined';
+          if (filterDirection === 'you_owe') return d.borrower_id === currentUserId && d.status !== 'declined';
+          return true;
+        })
+        .filter((d) => {
+          if (!q) return true;
+          return (
+            (d.notes && d.notes.toLowerCase().includes(q)) ||
+            (d.counterparty_notes && d.counterparty_notes.toLowerCase().includes(q)) ||
+            String(d.principal).includes(q) ||
+            (d.interest_type ? d.interest_type.toLowerCase().includes(q) : false) ||
+            (d.status ? d.status.toLowerCase().includes(q) : false)
+          );
+        }),
+      payments
+    );
+  }, [visibleDebts, filterDirection, currentUserId, searchQuery, payments]);
+
+  const sortedPayments = useMemo(() => sortPaymentsPendingFirst(payments), [payments]);
+
+  const pendingLenderPayments = useMemo(
+    () =>
+      sortedPayments.filter((p) => {
+        const matchedDebt = debts.find((d) => d.id === p.debt_id);
+        const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
+        return p.is_verified === false && !isDisputedPaymentRecord(p) && isLenderOfDebt;
+      }),
+    [sortedPayments, debts, currentUserId]
+  );
+
+  const pendingBorrowerPayments = useMemo(
+    () =>
+      sortedPayments.filter((p) => {
+        const matchedDebt = debts.find((d) => d.id === p.debt_id);
+        const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
+        return p.is_verified === false && !isDisputedPaymentRecord(p) && !isLenderOfDebt;
+      }),
+    [sortedPayments, debts, currentUserId]
+  );
+
+  const resolvedPayments = useMemo(
+    () =>
+      sortedPayments.filter((p) => p.is_verified === true || isDisputedPaymentRecord(p)),
+    [sortedPayments]
+  );
+
+  // Group resolved bulk payments (fixed: never merge cash payments with null === null transaction_ref!)
+  const groupedResolvedPayments = useMemo(() => {
+    const groups: {
+      id: string;
+      isDisputed: boolean;
+      isVerified: boolean;
+      totalAmount: number;
+      currency: string;
+      createdAt: string;
+      paymentMethod: string | null;
+      transactionRef: string | null;
+      note: string | null;
+      items: Payment[];
+    }[] = [];
+
+    for (const p of resolvedPayments) {
+      const isDisputed = isDisputedPaymentRecord(p);
+      const isVerified = p.is_verified === true;
+      const pTime = new Date(p.created_at).getTime();
+      const isBulkNote =
+        typeof p.note === 'string' &&
+        (p.note.includes('Bulk Repayment') || p.note.includes('Smart Bulk'));
+
+      const prevGroup = groups[groups.length - 1];
+      const prevTime = prevGroup ? new Date(prevGroup.createdAt).getTime() : 0;
+      const prevIsBulkNote =
+        prevGroup &&
+        typeof prevGroup.note === 'string' &&
+        (prevGroup.note.includes('Bulk Repayment') || prevGroup.note.includes('Smart Bulk'));
+
+      const sameNonEmptyRef =
+        Boolean(p.transaction_ref) && prevGroup?.items[0]?.transaction_ref === p.transaction_ref;
+
+      if (
+        prevGroup &&
+        prevGroup.isDisputed === isDisputed &&
+        prevGroup.isVerified === isVerified &&
+        Math.abs(prevTime - pTime) <= 90_000 &&
+        (isBulkNote || prevIsBulkNote || sameNonEmptyRef)
+      ) {
+        prevGroup.items.push(p);
+        prevGroup.totalAmount = round2(prevGroup.totalAmount + (Number(p.amount) || 0));
+        if (!prevGroup.paymentMethod && p.payment_method) prevGroup.paymentMethod = p.payment_method;
+        if (!prevGroup.transactionRef && p.transaction_ref) prevGroup.transactionRef = p.transaction_ref;
+      } else {
+        groups.push({
+          id: p.id,
+          isDisputed,
+          isVerified,
+          totalAmount: round2(Number(p.amount) || 0),
+          currency: p.currency || currency,
+          createdAt: p.created_at,
+          paymentMethod: p.payment_method || null,
+          transactionRef: p.transaction_ref || null,
+          note: p.note || null,
+          items: [p],
+        });
+      }
+    }
+    return groups;
+  }, [resolvedPayments, currency]);
+
+  // Consolidate activity logs with nullable user_id and b.allocated ?? b.amount ?? 0
+  const consolidatedActivityLogs = useMemo(() => {
+    const items: {
+      id: string;
+      action: string;
+      created_at: string;
+      user_id: string | null;
+      debt_id: string | null;
+      totalAmount: number;
+      details: ActivityDetailShape;
+      breakdown: { label: string; amount: number; debt_id?: string }[];
+    }[] = [];
+
+    for (const log of activityLogs) {
+      const det = (log.details as ActivityDetailShape | null) || {};
+      if (det.suppress_notification === true) continue;
+
+      const isPaymentEvent =
+        log.action === 'repayment_reported' ||
+        log.action === 'payment_made' ||
+        log.action === 'payment_verified' ||
+        log.action === 'payment_disputed';
+
+      const logTime = new Date(log.created_at).getTime();
+      const prev = items[items.length - 1];
+      const prevTime = prev ? new Date(prev.created_at).getTime() : 0;
+
+      if (isPaymentEvent && det.is_bulk && Array.isArray(det.breakdown) && det.breakdown.length > 0) {
+        items.push({
+          id: log.id,
+          action: log.action,
+          created_at: log.created_at,
+          user_id: log.user_id,
+          debt_id: log.debt_id,
+          totalAmount: round2(Number(det.total_bulk_amount ?? det.amount ?? 0)),
+          details: det,
+          breakdown: det.breakdown.map((b) => ({
+            label: b.label || getLoanLabel(b.debt_id || ''),
+            amount: round2(Number(b.allocated ?? b.amount ?? 0)),
+            debt_id: b.debt_id,
+          })),
+        });
+        continue;
+      }
+
+      if (
+        isPaymentEvent &&
+        prev &&
+        prev.action === log.action &&
+        prev.user_id === log.user_id &&
+        !prev.details?.is_bulk &&
+        Math.abs(prevTime - logTime) <= 60_000
+      ) {
+        const amt = round2(Number(det.amount ?? 0));
+        prev.totalAmount = round2(prev.totalAmount + amt);
+        prev.breakdown.push({
+          label: getLoanLabel(log.debt_id || ''),
+          amount: amt,
+          debt_id: log.debt_id || undefined,
+        });
+      } else {
+        const amt = round2(Number(det.total_bulk_amount ?? det.amount ?? 0));
+        items.push({
+          id: log.id,
+          action: log.action,
+          created_at: log.created_at,
+          user_id: log.user_id,
+          debt_id: log.debt_id,
+          totalAmount: amt,
+          details: det,
+          breakdown: isPaymentEvent
+            ? [
+                {
+                  label: getLoanLabel(log.debt_id || ''),
+                  amount: round2(Number(det.amount ?? 0)),
+                  debt_id: log.debt_id || undefined,
+                },
+              ]
+            : [],
+        });
+      }
+    }
+    return items;
+  }, [activityLogs, getLoanLabel]);
+
+  const filteredBalance = useMemo(() => {
+    let total = 0;
+    for (const d of displayDebts) {
+      if (
+        d.status === 'settled' ||
+        d.status === 'declined' ||
+        d.status === 'pending' ||
+        d.status === 'purged' ||
+        isDebtPurgedByAdmin(d)
+      ) {
+        continue;
+      }
+      const debtPayments = payments.filter((p) => p.debt_id === d.id);
+      const calc = calculateDebtBalance(d, debtPayments);
+      if (filterDirection === 'they_owe' || filterDirection === 'you_owe') {
+        total = round2(total + calc.currentBalance);
+      } else if (d.lender_id === currentUserId) {
+        total = round2(total + calc.currentBalance);
+      } else {
+        total = round2(total - calc.currentBalance);
+      }
+    }
+    return total;
+  }, [displayDebts, payments, filterDirection, currentUserId]);
 
   if (loading) {
     return (
@@ -982,83 +961,105 @@ function PersonDebtDetailContent() {
     );
   }
 
-  if (!personId) {
+  // Friendly unauthorized / unlinked / missing profile empty state
+  if (!personId || (!person && debts.length === 0)) {
     return (
-      <div className="py-20 text-center">
-        <p className="font-mono text-xs text-on-surface-variant">No person specified.</p>
-        <Link href="/directory" className="text-primary font-bold text-xs mt-2 inline-block">
-          Return to Directory
+      <div className="page-enter py-16 px-4 text-center max-w-md mx-auto space-y-4">
+        <div className="w-14 h-14 rounded-2xl bg-[var(--surface-container)] text-[var(--on-surface-variant)] flex items-center justify-center mx-auto">
+          <span className="material-symbols-outlined text-3xl">person_off</span>
+        </div>
+        <h2 className="font-heading text-xl font-bold text-[var(--on-surface)]">
+          Contact not found or access restricted
+        </h2>
+        <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+          {!personId
+            ? 'No contact identifier was provided.'
+            : 'This contact isn’t linked to your directory or you don’t have permission to view their ledger.'}
+        </p>
+        <Link
+          href="/directory"
+          className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 transition-opacity"
+        >
+          <span className="material-symbols-outlined text-[17px]">arrow_back</span>
+          <span>Back to Directory</span>
         </Link>
       </div>
     );
   }
 
+  const isNetPositive = financialSummary.netBalance > 0;
+  const isNewScore = contactTrust.score === -1;
+
   return (
-    <div className="page-enter space-y-6 md:space-y-8">
+    <div className="page-enter space-y-5 md:space-y-6">
       {/* Back Link */}
       <Link
         href="/directory"
-        className="inline-flex items-center gap-1 font-mono text-xs text-on-surface-variant hover:text-primary uppercase tracking-wider font-semibold transition-colors"
+        className="inline-flex items-center gap-1.5 min-h-[36px] text-xs text-[var(--on-surface-variant)] hover:text-[var(--primary)] font-semibold transition-colors"
       >
-        <span className="material-symbols-outlined text-[16px]">arrow_back</span>
+        <span className="material-symbols-outlined text-[17px]">arrow_back</span>
         <span>Back to Directory</span>
       </Link>
 
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-surface-container-lowest p-4 sm:p-6 rounded-2xl border border-outline-variant/30 shadow-sm overflow-hidden">
-        <div className="flex items-center gap-3 sm:gap-4 min-w-0 flex-1">
+      {/* Contact Header Card (uses h2 since TopBar renders desktop h1) */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[var(--surface-container-lowest)] p-4 sm:p-6 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm overflow-hidden">
+        <div className="flex items-center gap-3.5 sm:gap-4 min-w-0 flex-1">
           <Avatar
             src={person?.avatar_url}
             name={person?.full_name || person?.email || 'User'}
             size="lg"
-            className="rounded-2xl shadow-inner border border-outline-variant/20 shrink-0"
+            className="rounded-2xl shadow-inner border border-[var(--outline-variant)]/20 shrink-0"
           />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="font-heading text-lg sm:text-2xl font-bold text-on-surface truncate max-w-[200px] sm:max-w-none">
+              <h2 className="font-heading text-lg sm:text-2xl font-bold text-[var(--on-surface)] truncate max-w-[240px] sm:max-w-none">
                 {person?.full_name || person?.email || 'Contact Ledger'}
-              </h1>
+              </h2>
               <Chip
-                label={netBalance !== 0 ? 'Active' : 'Settled'}
-                variant={netBalance !== 0 ? 'active' : 'settled'}
+                label={financialSummary.netBalance !== 0 ? 'Active' : 'Settled'}
+                variant={financialSummary.netBalance !== 0 ? 'active' : 'settled'}
               />
-              <div
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-container)] border font-mono text-xs shadow-2xs shrink-0 ${
-                  contactTrust.score === -1
-                    ? 'border-[var(--outline-variant)]/30 text-[var(--outline)]'
-                    : 'border-[var(--outline-variant)]/30'
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 text-xs font-semibold shrink-0 ${
+                  isNewScore ? 'text-[var(--on-surface-variant)]' : 'text-[var(--on-surface)]'
                 }`}
                 title={
-                  contactTrust.score === -1
-                    ? 'Network Trust Score: -1 (No Score / No History)'
+                  isNewScore
+                    ? 'New contact — trust score builds after confirmed agreements'
                     : `Network Trust Score: ${contactTrust.score} (${contactTrust.rating})`
                 }
               >
                 <span
-                  className={`material-symbols-outlined text-[15px] ${
-                    contactTrust.score === -1 ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
+                  className={`material-symbols-outlined text-[14px] ${
+                    isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
                   }`}
                 >
-                  {contactTrust.score === -1 ? 'history_toggle_off' : 'verified_user'}
+                  {isNewScore ? 'sparkle' : 'verified_user'}
                 </span>
-                <span className="font-bold text-[var(--on-surface)]">
-                  {contactTrust.score === -1 ? '-1 (No Score)' : contactTrust.score}
-                </span>
-                {contactTrust.score !== -1 && (
-                  <span className={`text-[10px] font-semibold ${contactTrust.ratingColor}`}>• {contactTrust.rating}</span>
+                {isNewScore ? (
+                  <span>New</span>
+                ) : (
+                  <>
+                    <span className="font-mono tabular-nums font-bold">{contactTrust.score}</span>
+                    <span className={`text-[10px] font-semibold ${contactTrust.ratingColor}`}>
+                      • {contactTrust.rating}
+                    </span>
+                  </>
                 )}
-              </div>
+              </span>
               {person?.upi_id && (() => {
                 const detected = detectUPIApp(person.upi_id);
                 return (
                   <div
-                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 font-mono text-xs text-[var(--primary)] shadow-2xs shrink-0 max-w-full"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 text-xs text-[var(--primary)] shrink-0 max-w-full"
                     title={`UPI ID: ${person.upi_id} (${detected.name})`}
                   >
                     <span className="material-symbols-outlined text-[14px] shrink-0">{detected.icon}</span>
-                    <span className="font-semibold text-[11px] truncate max-w-[130px]">{person.upi_id}</span>
+                    <span className="font-mono text-[11px] font-semibold truncate max-w-[140px]">
+                      {person.upi_id}
+                    </span>
                     {detected.isKnownApp && (
-                      <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded border shrink-0 ${detected.badgeClass}`}>
+                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border shrink-0 ${detected.badgeClass}`}>
                         {detected.shortName}
                       </span>
                     )}
@@ -1066,11 +1067,11 @@ function PersonDebtDetailContent() {
                 );
               })()}
             </div>
-            <p className="font-mono text-xs text-on-surface-variant mt-1 truncate">
-              {person?.email} {person?.phone && `• ${person?.phone}`}
+            <p className="text-xs text-[var(--on-surface-variant)] mt-1 truncate">
+              {person?.email} {person?.phone ? `• ${person.phone}` : ''}
             </p>
             {person?.secondary_emails && person.secondary_emails.length > 0 && (
-              <p className="font-mono text-[11px] text-[var(--outline)] mt-0.5 flex items-center gap-1 truncate">
+              <p className="text-[11px] text-[var(--outline)] mt-0.5 flex items-center gap-1 truncate">
                 <span className="material-symbols-outlined text-[13px] shrink-0">school</span>
                 <span className="truncate">Secondary: {person.secondary_emails.join(', ')}</span>
               </p>
@@ -1078,23 +1079,24 @@ function PersonDebtDetailContent() {
           </div>
         </div>
 
-        <div className="flex gap-2.5 flex-wrap items-center">
-          {totalOutstandingBorrowed > 0 && (
+        <div className="flex gap-2.5 flex-wrap items-center shrink-0">
+          {financialSummary.totalOutstandingBorrowed > 0 && (
             <button
+              type="button"
               onClick={() => {
                 setSelectedDebtIdForPay(null);
                 setIsPayModalOpen(true);
               }}
-              className="py-2.5 px-4 rounded-xl bg-primary text-on-primary font-mono text-xs font-bold hover:opacity-95 shadow-sm active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
-              title={`Pay ${person?.full_name || 'Counterparty'}`}
+              className="min-h-[44px] sm:min-h-[40px] py-2 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 shadow-sm active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
             >
               <span className="material-symbols-outlined text-[18px]">payments</span>
               <span>Pay</span>
             </button>
           )}
           <button
+            type="button"
             onClick={() => setIsRecordDebtOpen(true)}
-            className="py-2.5 px-4 rounded-xl border border-outline-variant/30 bg-surface-container-low text-on-surface font-mono text-xs font-bold hover:bg-surface-container shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[44px] sm:min-h-[40px] py-2 px-4 rounded-xl border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] text-[var(--on-surface)] text-xs font-bold hover:bg-[var(--surface-container)] shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
           >
             <span className="material-symbols-outlined text-[18px]">add</span>
             <span>Record Debt</span>
@@ -1103,160 +1105,213 @@ function PersonDebtDetailContent() {
       </div>
 
       {/* Purged Account Alert Banner */}
-      {(person?.is_purged || person?.email?.includes('@purged.debtsync') || person?.id === '00000000-0000-0000-0000-000000000001') && (
+      {(person?.is_purged ||
+        person?.email?.includes('@purged.debtsync') ||
+        person?.id === '00000000-0000-0000-0000-000000000001') && (
         <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
-            <span className="material-symbols-outlined text-red-500 text-[26px] mt-0.5 shrink-0">
+            <span className="material-symbols-outlined text-red-500 text-[24px] mt-0.5 shrink-0">
               admin_panel_settings
             </span>
             <div>
-              <div className="font-heading font-bold text-sm text-red-700 dark:text-red-400 flex items-center gap-2">
-                <span>(Account Purged by Administrator)</span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-500/20 text-red-700 dark:text-red-300 font-mono font-bold">
-                  Purged
-                </span>
+              <div className="font-heading font-bold text-sm text-red-700 dark:text-red-400">
+                Account Purged by Administrator
               </div>
-              <p className="font-mono text-xs text-red-600/90 dark:text-red-300/90 mt-1 leading-relaxed">
-                This counterparty account was permanently purged by an administrator. Live transactions have been halted for audit record integrity.
-                If you have any questions or disputes, please contact support at{' '}
+              <p className="text-xs text-red-700/90 dark:text-red-300/90 mt-1 leading-relaxed">
+                This account was purged by an administrator. Live transactions have been halted for audit integrity. Contact{' '}
                 <a
                   href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Account%20${person?.id}`}
-                  className="font-bold underline text-red-800 dark:text-red-200 hover:opacity-80"
+                  className="font-bold underline"
                 >
                   support@satya-nayak.dev
-                </a>.
+                </a>{' '}
+                for assistance.
               </p>
             </div>
           </div>
-          <div className="shrink-0 self-end sm:self-center">
-            <a
-              href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Account%20${person?.id}&body=Hi%20DebtSync%20Support,%0A%0AMy%20ledger%20with%20counterparty%20${encodeURIComponent(person?.full_name || person?.email || '')}%20(${person?.id})%20shows%20the%20account%20was%20purged.%0A%0AProblem/Dispute%20details:%0A`}
-              className="py-2 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-mono text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-            >
-              <span className="material-symbols-outlined text-[15px]">mail</span>
-              <span>Contact Support</span>
-            </a>
-          </div>
+          <a
+            href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Account%20${person?.id}`}
+            className="min-h-[40px] py-2 px-3.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-xs transition-colors shrink-0 self-end sm:self-center"
+          >
+            <span className="material-symbols-outlined text-[15px]">mail</span>
+            <span>Contact Support</span>
+          </a>
         </div>
       )}
 
       {/* Main Details Grid */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-8 bg-surface-container-lowest rounded-2xl p-6 md:p-8 border border-outline-variant/30 shadow-sm flex flex-col justify-between">
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-8 bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
           <div>
             <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3">
               <div>
-                <span className="font-mono text-xs text-on-surface-variant uppercase tracking-wider font-semibold">
-                  Total Outstanding Balance
+                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                  Net Outstanding Balance
                 </span>
-                <div
-                  className={`font-heading text-3xl md:text-4xl font-bold mt-2 ${
-                    isNetPositive ? 'text-secondary' : netBalance < 0 ? 'text-error' : 'text-on-surface'
-                  }`}
-                >
-                  {isNetPositive ? '+' : ''}
-                  {formatCurrency(netBalance, currency, { showDecimals: true })}
+                <div className="flex items-baseline gap-2 flex-wrap mt-1.5">
+                  <div
+                    className={`font-mono tabular-nums text-3xl md:text-4xl font-bold ${
+                      isNetPositive
+                        ? 'text-[var(--secondary)]'
+                        : financialSummary.netBalance < 0
+                        ? 'text-[var(--error)]'
+                        : 'text-[var(--on-surface)]'
+                    }`}
+                  >
+                    {isNetPositive ? '+' : ''}
+                    {financialSummary.netSummary.primary}
+                  </div>
+                  {financialSummary.netSummary.secondary.map((sec, idx) => (
+                    <span
+                      key={idx}
+                      className="font-mono tabular-nums text-xs font-semibold px-2.5 py-0.5 rounded-full bg-[var(--surface-container)] text-[var(--on-surface)]"
+                    >
+                      {sec}
+                    </span>
+                  ))}
                 </div>
               </div>
 
-              <div className="sm:text-right">
-                <span className="font-mono text-xs text-on-surface-variant uppercase tracking-wider font-semibold block">
-                  Role Breakdown
+              <div className="sm:text-right text-xs space-y-1">
+                <span className="text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold block">
+                  Direction Breakdown
                 </span>
-                <div className="font-mono text-xs text-on-surface mt-1">
-                  <div>They owe you: <span className="font-bold text-secondary">{formatCurrency(totalOutstandingLent, currency)}</span></div>
-                  <div>You owe them: <span className="font-bold text-error">{formatCurrency(totalOutstandingBorrowed, currency)}</span></div>
+                <div className="text-[var(--on-surface)]">
+                  They owe you:{' '}
+                  <span className="font-mono tabular-nums font-bold text-[var(--secondary)]">
+                    {financialSummary.lentSummary.primary}
+                  </span>
+                  {financialSummary.lentSummary.secondary.length > 0 && (
+                    <span className="font-mono tabular-nums text-[var(--on-surface-variant)] ml-1">
+                      (+{financialSummary.lentSummary.secondary.join(', ')})
+                    </span>
+                  )}
+                </div>
+                <div className="text-[var(--on-surface)]">
+                  You owe them:{' '}
+                  <span className="font-mono tabular-nums font-bold text-[var(--error)]">
+                    {financialSummary.borrowedSummary.primary}
+                  </span>
+                  {financialSummary.borrowedSummary.secondary.length > 0 && (
+                    <span className="font-mono tabular-nums text-[var(--on-surface-variant)] ml-1">
+                      (+{financialSummary.borrowedSummary.secondary.join(', ')})
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* Financial Breakdown 3-Way Split Bar */}
-            <div className="mt-8">
-              <div className="flex flex-wrap justify-between gap-2 text-xs font-mono text-on-surface-variant mb-2">
-                <span>Principal: {formatCurrency(remainingPrincipal, currency)}</span>
-                <span>Interest: +{formatCurrency(accruedInterest, currency, { showDecimals: true })}</span>
-                <span>Repaid: {formatCurrency(totalPaid, currency)}</span>
+            {/* 3-Way Financial Breakdown */}
+            <div className="mt-7">
+              {financialSummary.hasBilateral && (
+                <p className="text-[11px] text-[var(--on-surface-variant)] mb-2">
+                  Showing dominant side ({financialSummary.isLentDominant ? 'They owe you' : 'You owe them'})
+                </p>
+              )}
+              <div className="flex flex-wrap justify-between gap-2 text-xs text-[var(--on-surface-variant)] mb-2">
+                <span>
+                  Principal:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                    {formatCurrency(financialSummary.displayPrincipal, currency)}
+                  </strong>
+                </span>
+                <span>
+                  Interest:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                    +{formatCurrency(financialSummary.displayInterest, currency, { showDecimals: true })}
+                  </strong>
+                </span>
+                <span>
+                  Repaid:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                    {formatCurrency(financialSummary.displayPaid, currency)}
+                  </strong>
+                </span>
               </div>
-              <div className="w-full h-3 bg-surface-container rounded-full overflow-hidden flex">
+              <div className="w-full h-3 bg-[var(--surface-container)] rounded-full overflow-hidden flex">
                 <div
-                  className="bg-primary h-full transition-all"
-                  style={{ width: `${principalPct}%` }}
-                  title={`Principal: ${principalPct}%`}
+                  className="bg-[var(--primary)] h-full transition-all"
+                  style={{ width: `${financialSummary.principalPct}%` }}
                 />
                 <div
-                  className="bg-secondary h-full transition-all"
-                  style={{ width: `${interestPct}%` }}
-                  title={`Interest: ${interestPct}%`}
+                  className="bg-[var(--secondary)] h-full transition-all"
+                  style={{ width: `${financialSummary.interestPct}%` }}
                 />
                 <div
                   className="bg-emerald-400 h-full transition-all"
-                  style={{ width: `${paidPct}%` }}
-                  title={`Repaid: ${paidPct}%`}
+                  style={{ width: `${financialSummary.paidPct}%` }}
                 />
               </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-mono text-on-surface-variant mt-2">
-                <span className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-primary" /> Principal ({principalPct}%)
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-[var(--on-surface-variant)] mt-2">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[var(--primary)]" />
+                  Principal (<span className="font-mono tabular-nums">{financialSummary.principalPct}%</span>)
                 </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-secondary" /> Interest ({interestPct}%)
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-[var(--secondary)]" />
+                  Interest (<span className="font-mono tabular-nums">{financialSummary.interestPct}%</span>)
                 </span>
-                <span className="flex items-center gap-1">
-                  <span className="w-2 h-2 rounded-full bg-emerald-400" /> Repaid ({paidPct}%)
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                  Repaid (<span className="font-mono tabular-nums">{financialSummary.paidPct}%</span>)
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="mt-8 pt-4 border-t border-outline-variant/20 flex items-center justify-between text-xs font-mono text-on-surface-variant">
-            <span>{debts.length} agreements recorded</span>
-            <span>{payments.length} repayments logged</span>
+          <div className="mt-7 pt-4 border-t border-[var(--outline-variant)]/20 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+            <span>
+              <strong className="font-mono tabular-nums text-[var(--on-surface)]">{debts.length}</strong> agreements recorded
+            </span>
+            <span>
+              <strong className="font-mono tabular-nums text-[var(--on-surface)]">{payments.length}</strong> repayments logged
+            </span>
           </div>
         </div>
 
-        {/* Right Col: Agreement Terms */}
-        <div className="lg:col-span-4 bg-surface-container-low rounded-2xl p-6 border border-outline-variant/20 shadow-sm flex flex-col justify-between">
+        {/* Agreement Terms Summary */}
+        <div className="lg:col-span-4 bg-[var(--surface-container-low)] rounded-2xl p-5 sm:p-6 border border-[var(--outline-variant)]/20 shadow-sm flex flex-col justify-between">
           <div>
-            <h3 className="font-mono text-xs uppercase tracking-wider font-semibold text-on-surface-variant mb-4">
-              Agreement Terms
+            <h3 className="text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)] mb-4">
+              Latest Agreement Terms
             </h3>
 
             {debts.length > 0 ? (() => {
               const primaryAgreement = debts.find((d) => d.status !== 'declined') || debts[0];
-              const primaryPayments = primaryAgreement ? payments.filter((p) => p.debt_id === primaryAgreement.id) : [];
-              const primaryEffectiveStatus = primaryAgreement ? getEffectiveDebtStatus(primaryAgreement, primaryPayments) : 'default';
+              const primaryPayments = payments.filter((p) => p.debt_id === primaryAgreement.id);
+              const primaryEffectiveStatus = getEffectiveDebtStatus(primaryAgreement, primaryPayments);
               return (
-                <div className="space-y-3 font-mono text-xs">
-                  <div className="flex justify-between pb-2 border-b border-outline-variant/10">
-                    <span className="text-on-surface-variant">Interest Engine</span>
-                    <span className="font-bold uppercase text-on-surface">
+                <div className="space-y-3 text-xs">
+                  <div className="flex justify-between pb-2 border-b border-[var(--outline-variant)]/15">
+                    <span className="text-[var(--on-surface-variant)]">Interest Type</span>
+                    <span className="font-bold uppercase text-[var(--on-surface)]">
                       {primaryAgreement.interest_type}
                     </span>
                   </div>
                   {primaryAgreement.interest_type !== 'none' && (
                     <>
-                      <div className="flex justify-between pb-2 border-b border-outline-variant/10">
-                        <span className="text-on-surface-variant">Rate (APR)</span>
-                        <span className="font-bold text-primary">
+                      <div className="flex justify-between pb-2 border-b border-[var(--outline-variant)]/15">
+                        <span className="text-[var(--on-surface-variant)]">Rate (APR)</span>
+                        <span className="font-mono tabular-nums font-bold text-[var(--primary)]">
                           {primaryAgreement.interest_rate}%
                         </span>
                       </div>
-                      <div className="flex justify-between pb-2 border-b border-outline-variant/10">
-                        <span className="text-on-surface-variant">Compounding</span>
-                        <span className="font-bold uppercase text-on-surface">
+                      <div className="flex justify-between pb-2 border-b border-[var(--outline-variant)]/15">
+                        <span className="text-[var(--on-surface-variant)]">Compounding</span>
+                        <span className="font-bold uppercase text-[var(--on-surface)]">
                           {primaryAgreement.compound_freq || 'Monthly'}
                         </span>
                       </div>
                     </>
                   )}
-                  <div className="flex justify-between pb-2 border-b border-outline-variant/10">
-                    <span className="text-on-surface-variant">Origination</span>
-                    <span className="font-semibold text-on-surface">
+                  <div className="flex justify-between pb-2 border-b border-[var(--outline-variant)]/15">
+                    <span className="text-[var(--on-surface-variant)]">Origination</span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--on-surface)]">
                       {new Date(primaryAgreement.created_at).toLocaleDateString()}
                     </span>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="text-on-surface-variant">Agreement Status</span>
+                  <div className="flex justify-between items-center">
+                    <span className="text-[var(--on-surface-variant)]">Status</span>
                     <Chip
                       label={primaryEffectiveStatus}
                       variant={
@@ -1275,19 +1330,18 @@ function PersonDebtDetailContent() {
                 </div>
               );
             })() : (
-              <p className="font-mono text-xs text-on-surface-variant">
-                No active agreements found
-              </p>
+              <p className="text-xs text-[var(--on-surface-variant)]">No agreements recorded yet.</p>
             )}
           </div>
 
-          <div className="mt-6 pt-4 border-t border-outline-variant/20">
+          <div className="mt-6 pt-4 border-t border-[var(--outline-variant)]/20">
             <button
+              type="button"
               onClick={() => setIsRecordDebtOpen(true)}
-              className="w-full py-2.5 px-4 rounded-xl border border-outline-variant/30 font-mono text-xs font-bold text-on-surface hover:bg-surface-container transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/35 bg-[var(--surface-container-lowest)] text-xs font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[16px]">add</span>
-              <span>Add Another Loan</span>
+              <span className="material-symbols-outlined text-[17px]">add</span>
+              <span>Record New Loan</span>
             </button>
           </div>
         </div>
@@ -1303,20 +1357,20 @@ function PersonDebtDetailContent() {
       />
 
       {/* Individual Debts Listing */}
-      <section className="bg-surface-container-lowest rounded-2xl p-6 md:p-8 border border-outline-variant/30 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+      <section className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
           <div>
-            <h3 className="font-heading text-lg font-bold text-on-surface">
-              Individual Debts with Counterparty
+            <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+              Individual Agreements
             </h3>
-            <p className="font-mono text-xs text-on-surface-variant mt-0.5">
-              Filter by direction or execute automated batch repayments
+            <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+              Filter by direction or open any row to view receipts and audit trail
             </p>
           </div>
 
           <div className="flex items-center gap-2.5 flex-wrap">
-            <div className="relative">
-              <span className="material-symbols-outlined absolute left-3 top-2.5 text-[16px] text-on-surface-variant">
+            <div className="relative flex-1 sm:flex-none">
+              <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[var(--on-surface-variant)] pointer-events-none">
                 search
               </span>
               <input
@@ -1324,19 +1378,30 @@ function PersonDebtDetailContent() {
                 placeholder="Search notes, terms, amounts..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-9 pr-3 py-1.5 rounded-xl border border-outline-variant/30 bg-surface-container-low text-xs text-on-surface outline-none focus:border-primary w-52 sm:w-64 font-mono"
+                aria-label="Search agreements"
+                className="pl-9 pr-9 py-2 rounded-xl border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] text-base md:text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] w-full sm:w-64 min-h-[44px] md:min-h-[38px]"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[16px]">close</span>
+                </button>
+              )}
             </div>
-            {totalOutstandingBorrowed > 0 && (
+            {financialSummary.totalOutstandingBorrowed > 0 && (
               <button
+                type="button"
                 onClick={() => {
                   setSelectedDebtIdForPay(null);
                   setIsPayModalOpen(true);
                 }}
-                className="py-2 px-3.5 rounded-xl bg-primary text-on-primary font-mono text-xs font-bold hover:opacity-95 shadow-sm active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer"
-                title={`Pay ${person?.full_name || 'Counterparty'}`}
+                className="min-h-[44px] md:min-h-[38px] py-2 px-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
               >
-                <span className="material-symbols-outlined text-[16px]">payments</span>
+                <span className="material-symbols-outlined text-[17px]">payments</span>
                 <span>Pay</span>
               </button>
             )}
@@ -1344,53 +1409,58 @@ function PersonDebtDetailContent() {
         </div>
 
         {/* Directional Tabs and Dynamic Sum Pill */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6 pb-4 border-b border-outline-variant/20">
-          <div className="flex bg-surface-container p-1 rounded-xl border border-outline-variant/20 self-start">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 pb-4 border-b border-[var(--outline-variant)]/20">
+          <div className="flex bg-[var(--surface-container)] p-1 rounded-xl border border-[var(--outline-variant)]/20 self-start overflow-x-auto max-w-full">
             <button
+              type="button"
               onClick={() => setFilterDirection('all')}
-              className={`px-3 py-1.5 font-mono text-xs font-bold rounded-lg tracking-wider transition-all cursor-pointer ${
+              className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
                 filterDirection === 'all'
-                  ? 'bg-surface-container-lowest text-primary shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface'
+                  ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
+                  : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
               }`}
             >
-              All ({visibleDebts.length})
+              All (<span className="font-mono tabular-nums">{visibleDebts.length}</span>)
             </button>
             <button
+              type="button"
               onClick={() => setFilterDirection('they_owe')}
-              className={`px-3 py-1.5 font-mono text-xs font-bold rounded-lg tracking-wider transition-all cursor-pointer ${
+              className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
                 filterDirection === 'they_owe'
-                  ? 'bg-surface-container-lowest text-secondary shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface'
+                  ? 'bg-[var(--surface-container-lowest)] text-[var(--secondary)] shadow-xs'
+                  : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
               }`}
             >
-              They Owe ({theyOweDebts.length})
+              They Owe (<span className="font-mono tabular-nums">{theyOweDebts.length}</span>)
             </button>
             <button
+              type="button"
               onClick={() => setFilterDirection('you_owe')}
-              className={`px-3 py-1.5 font-mono text-xs font-bold rounded-lg tracking-wider transition-all cursor-pointer ${
+              className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
                 filterDirection === 'you_owe'
-                  ? 'bg-surface-container-lowest text-error shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface'
+                  ? 'bg-[var(--surface-container-lowest)] text-[var(--error)] shadow-xs'
+                  : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
               }`}
             >
-              You Owe ({youOweDebts.length})
+              You Owe (<span className="font-mono tabular-nums">{youOweDebts.length}</span>)
             </button>
           </div>
 
-          <div className="flex items-center gap-2 font-mono text-xs px-3 py-1.5 rounded-xl bg-surface-container-low border border-outline-variant/20">
-            <span className="text-on-surface-variant">Balance:</span>
-            <span className={`font-bold ${
-              filterDirection === 'they_owe'
-                ? 'text-secondary'
-                : filterDirection === 'you_owe'
-                ? 'text-error'
-                : filteredBalance > 0
-                ? 'text-secondary'
-                : filteredBalance < 0
-                ? 'text-error'
-                : 'text-on-surface'
-            }`}>
+          <div className="flex items-center gap-2 text-xs px-3 py-2 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 self-start sm:self-auto">
+            <span className="text-[var(--on-surface-variant)]">Filtered Balance:</span>
+            <span
+              className={`font-mono tabular-nums font-bold ${
+                filterDirection === 'they_owe'
+                  ? 'text-[var(--secondary)]'
+                  : filterDirection === 'you_owe'
+                  ? 'text-[var(--error)]'
+                  : filteredBalance > 0
+                  ? 'text-[var(--secondary)]'
+                  : filteredBalance < 0
+                  ? 'text-[var(--error)]'
+                  : 'text-[var(--on-surface)]'
+              }`}
+            >
               {filterDirection === 'all' && filteredBalance > 0 ? '+' : ''}
               {formatCurrency(filteredBalance, currency, { showDecimals: true })}
             </span>
@@ -1398,7 +1468,9 @@ function PersonDebtDetailContent() {
         </div>
 
         {displayDebts.length === 0 ? (
-          <p className="text-xs font-mono text-on-surface-variant py-4">No records found for this filter.</p>
+          <p className="text-xs text-[var(--on-surface-variant)] py-6 text-center">
+            No agreements found for this filter.
+          </p>
         ) : (
           <div className="space-y-3 sm:space-y-4">
             {displayDebts.map((d) => {
@@ -1406,7 +1478,8 @@ function PersonDebtDetailContent() {
               const debtPayments = payments.filter((p) => p.debt_id === d.id);
               const calc = calculateDebtBalance(d, debtPayments);
               const effectiveStatus = getEffectiveDebtStatus(d, debtPayments);
-              const isIncomingPending = effectiveStatus === 'pending' && d.created_by !== currentUserId;
+              const isIncomingPending =
+                effectiveStatus === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
               const isOutgoingPending = effectiveStatus === 'pending' && d.created_by === currentUserId;
               const dueDateInfo = getDueDateInfo(d.due_date, effectiveStatus, calc.currentBalance);
               const split = parseSplitDetails(d);
@@ -1415,37 +1488,40 @@ function PersonDebtDetailContent() {
               const isPurged =
                 d.status === 'purged' ||
                 effectiveStatus === 'purged' ||
-                (typeof d.notes === 'string' && d.notes.includes('[TRANSACTION PURGED BY ADMIN')) ||
+                isDebtPurgedByAdmin(d) ||
                 Boolean(person?.is_purged);
 
               return (
                 <div
                   key={d.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelectedDebtForDetail(d)}
-                  className={`p-4 rounded-xl border transition-colors cursor-pointer ${
+                  onKeyDown={(e) => handleCardKeyDown(e, () => setSelectedDebtForDetail(d))}
+                  className={`p-4 rounded-xl border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)] ${
                     isPurged
                       ? 'border-red-500/30 bg-red-500/5 hover:bg-red-500/10'
                       : isIncomingPending
                       ? 'border-amber-500/40 bg-amber-500/5 hover:bg-amber-500/10'
                       : effectiveStatus === 'declined'
-                      ? 'border-red-500/20 bg-surface-container-low/40 opacity-85'
-                      : 'border-outline-variant/20 bg-surface-container-low hover:bg-surface-container-high/70'
+                      ? 'border-red-500/20 bg-[var(--surface-container-low)]/40 opacity-85'
+                      : 'border-[var(--outline-variant)]/20 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)]/60'
                   } flex flex-col sm:flex-row sm:items-center justify-between gap-4`}
                 >
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       {isPurged ? (
-                        <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-600 dark:text-red-400">
+                        <span className="text-xs font-bold inline-flex items-center gap-1 text-red-700 dark:text-red-400">
                           <span className="material-symbols-outlined text-[14px]">admin_panel_settings</span>
-                          (Transaction purged by admin)
+                          Purged by admin
                         </span>
                       ) : effectiveStatus === 'declined' ? (
-                        <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-500 dark:text-red-400">
+                        <span className="text-xs font-bold inline-flex items-center gap-1 text-[var(--error)]">
                           <span className="material-symbols-outlined text-[14px]">block</span>
                           Declined
                         </span>
                       ) : (
-                        <span className={`font-mono text-xs font-bold ${isLender ? 'text-secondary' : 'text-error'}`}>
+                        <span className={`text-xs font-bold ${isLender ? 'text-[var(--secondary)]' : 'text-[var(--error)]'}`}>
                           {isLender ? 'You Lent' : 'You Borrowed'}
                         </span>
                       )}
@@ -1467,22 +1543,22 @@ function PersonDebtDetailContent() {
                         icon={isPurged ? 'admin_panel_settings' : undefined}
                       />
                       {split && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-primary/15 text-primary border border-primary/25 flex items-center gap-1">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/25 flex items-center gap-1">
                           <span className="material-symbols-outlined text-[12px]">call_split</span>
                           <span>Split: {split.title}</span>
                         </span>
                       )}
                       {shareMeta?.globalEnabled && (
                         <span
-                          className="px-1.5 py-0.5 rounded text-[9px] font-mono text-on-surface-variant bg-surface-container-high/70 border border-outline-variant/25 flex items-center gap-0.5"
+                          className="px-1.5 py-0.5 rounded text-[10px] text-[var(--on-surface-variant)] bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/25 flex items-center gap-0.5"
                           title="Global public link enabled"
                         >
-                          <span className="material-symbols-outlined text-[10px]">public</span>
+                          <span className="material-symbols-outlined text-[11px]">public</span>
                           <span>Public</span>
                         </span>
                       )}
                       {dueDateInfo && d.status !== 'declined' && !isPurged && (
-                        <span className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
                           <span className="material-symbols-outlined text-[12px]">
                             {dueDateInfo.isOverdue ? 'warning' : 'event'}
                           </span>
@@ -1490,53 +1566,54 @@ function PersonDebtDetailContent() {
                         </span>
                       )}
                       {isIncomingPending && (
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-500 font-semibold uppercase">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold uppercase">
                           Action Required
                         </span>
                       )}
                     </div>
 
-                    <div className="font-mono text-sm font-bold text-on-surface mt-1">
-                      {isPurged ? (
-                        <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
-                          Purged
-                        </span>
-                      ) : d.status === 'declined' ? (
-                        <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
-                          Void
-                        </span>
-                      ) : (
-                        formatCurrency(calc.currentBalance, d.currency || currency, { showDecimals: true })
-                      )}
-                      <span className="text-xs font-normal text-on-surface-variant ml-2">
-                        (Orig: {d.status === 'declined' || isPurged ? (
-                          <span className="line-through">{formatCurrency(d.principal, d.currency || currency)}</span>
+                    <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
+                      <span className="font-mono tabular-nums text-base font-bold text-[var(--on-surface)]">
+                        {isPurged ? (
+                          <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
+                            Purged
+                          </span>
+                        ) : d.status === 'declined' ? (
+                          <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
+                            Void
+                          </span>
                         ) : (
-                          formatCurrency(d.principal, d.currency || currency)
-                        )})
+                          formatCurrency(calc.currentBalance, d.currency || currency, { showDecimals: true })
+                        )}
+                      </span>
+                      <span className="text-xs text-[var(--on-surface-variant)]">
+                        (Original:{' '}
+                        <span className={`font-mono tabular-nums ${d.status === 'declined' || isPurged ? 'line-through' : ''}`}>
+                          {formatCurrency(d.principal, d.currency || currency)}
+                        </span>
+                        )
                       </span>
                     </div>
 
-                    {/* Two-Sided Notes Display */}
                     {(cleanNotes.trim() || d.counterparty_notes) && (
-                      <div className="space-y-1 mt-2 pt-2 border-t border-outline-variant/10 text-xs">
+                      <div className="space-y-1 mt-2 pt-2 border-t border-[var(--outline-variant)]/15 text-xs">
                         {cleanNotes.trim() && (
-                          <div className="flex items-start gap-1.5 text-on-surface-variant">
-                            <span className="material-symbols-outlined text-[15px] text-primary shrink-0 mt-0.5">
+                          <div className="flex items-start gap-1.5 text-[var(--on-surface-variant)]">
+                            <span className="material-symbols-outlined text-[15px] text-[var(--primary)] shrink-0 mt-0.5">
                               edit_note
                             </span>
                             <span>
-                              <strong className="text-on-surface">Creator:</strong> {cleanNotes.trim()}
+                              <strong className="text-[var(--on-surface)]">Creator:</strong> {cleanNotes.trim()}
                             </span>
                           </div>
                         )}
                         {d.counterparty_notes && (
-                          <div className="flex items-start gap-1.5 text-on-surface-variant">
-                            <span className="material-symbols-outlined text-[15px] text-secondary shrink-0 mt-0.5">
+                          <div className="flex items-start gap-1.5 text-[var(--on-surface-variant)]">
+                            <span className="material-symbols-outlined text-[15px] text-[var(--secondary)] shrink-0 mt-0.5">
                               quick_reference_all
                             </span>
                             <span>
-                              <strong className="text-on-surface">Counterparty:</strong> {d.counterparty_notes}
+                              <strong className="text-[var(--on-surface)]">Counterparty:</strong> {d.counterparty_notes}
                             </span>
                           </div>
                         )}
@@ -1544,7 +1621,7 @@ function PersonDebtDetailContent() {
                     )}
 
                     {isOutgoingPending && (
-                      <p className="text-[11px] font-mono text-on-surface-variant mt-2 flex items-center gap-1.5">
+                      <p className="text-[11px] text-[var(--on-surface-variant)] mt-2 flex items-center gap-1.5">
                         <span className="material-symbols-outlined text-[14px] text-amber-500">schedule</span>
                         Waiting for {person?.full_name || 'counterparty'} to review &amp; accept
                       </p>
@@ -1552,103 +1629,94 @@ function PersonDebtDetailContent() {
                   </div>
 
                   <div
-                    className="flex items-center gap-2 self-end sm:self-auto flex-wrap"
+                    className="flex items-center gap-2 self-end sm:self-auto flex-wrap shrink-0"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    {/* Support Button for Purged Transactions */}
                     {isPurged && (
                       <a
                         href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
-                        className="py-1.5 px-2.5 rounded-lg border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        title="Contact support at support@satya-nayak.dev"
+                        className="min-h-[40px] sm:min-h-[34px] py-1.5 px-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-500/20 text-xs font-bold transition-colors flex items-center gap-1 whitespace-nowrap"
                       >
                         <span className="material-symbols-outlined text-[14px]">mail</span>
                         <span>Support</span>
                       </a>
                     )}
 
-                    {/* Details Button */}
                     <button
                       type="button"
                       onClick={() => setSelectedDebtForDetail(d)}
-                      className="py-1.5 px-2.5 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary font-mono text-xs font-bold flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
-                      title="View full agreement details, audit trail, and share link"
+                      className="min-h-[40px] sm:min-h-[34px] py-1.5 px-3 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 text-[var(--primary)] text-xs font-bold flex items-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
                     >
-                      <span className="material-symbols-outlined text-[14px]">receipt_long</span>
+                      <span className="material-symbols-outlined text-[15px]">receipt_long</span>
                       <span>Details</span>
                     </button>
 
-                    {/* Two-sided Note Button */}
                     <button
+                      type="button"
                       onClick={() => setSelectedDebtForNote(d)}
-                      className="py-1.5 px-2.5 rounded-lg border border-outline-variant/30 text-on-surface-variant hover:text-on-surface hover:bg-surface-container font-mono text-xs flex items-center gap-1 transition-colors cursor-pointer"
-                      title="View or edit 2-sided notes"
+                      className="min-h-[40px] sm:min-h-[34px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                     >
-                      <span className="material-symbols-outlined text-[14px]">
+                      <span className="material-symbols-outlined text-[15px]">
                         {cleanNotes || d.counterparty_notes ? 'note' : 'add_comment'}
                       </span>
-                      <span>{cleanNotes || d.counterparty_notes ? 'Notes' : '+ Note'}</span>
+                      <span>{cleanNotes || d.counterparty_notes ? 'Notes' : 'Note'}</span>
                     </button>
 
-                    {/* Dismiss Declined Debt from active UI */}
                     {d.status === 'declined' && (
                       <button
-                        onClick={() => handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
-                        className="py-1.5 px-2.5 rounded-lg border border-outline-variant/30 text-on-surface-variant hover:text-error hover:border-error/30 font-mono text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
-                        title="Dismiss from your view (persists in activity log audit trail)"
+                        type="button"
+                        onClick={() => void handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
+                        className="min-h-[40px] sm:min-h-[34px] py-1.5 px-2.5 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--error)] hover:border-[var(--error)]/30 text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
                       >
-                        <span className="material-symbols-outlined text-[14px]">visibility_off</span>
-                        <span>Dismiss</span>
+                        <span className="material-symbols-outlined text-[15px]">visibility_off</span>
+                        <span>Hide</span>
                       </button>
                     )}
 
                     {isOutgoingPending && (
-                      <div className="flex items-center gap-1.5">
+                      <>
                         <button
                           type="button"
                           onClick={() => setSelectedDebtForEdit(d)}
-                          className="py-1.5 px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-500 border border-amber-500/30 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"
-                          title="Edit pending agreement details"
+                          className="min-h-[40px] sm:min-h-[34px] py-1.5 px-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-400 border border-amber-500/30 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"
                         >
                           <span className="material-symbols-outlined text-[14px]">edit</span>
                           <span>Edit</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleTakeBackPendingDebt(d.id)}
-                          className="py-1.5 px-2.5 rounded-lg border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"
-                          title="Take back and cancel this pending request"
+                          onClick={() => void handleTakeBackPendingDebt(d.id)}
+                          className="min-h-[40px] sm:min-h-[34px] py-1.5 px-2.5 rounded-xl border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"
                         >
                           <span className="material-symbols-outlined text-[14px]">undo</span>
                           <span>Take Back</span>
                         </button>
-                      </div>
+                      </>
                     )}
 
                     {isIncomingPending && (
-                      <div className="flex items-center gap-2">
+                      <>
                         <button
-                          onClick={() => handleAcceptDebt(d.id, 'active')}
-                          className="py-1.5 px-3 rounded-lg bg-primary text-on-primary font-mono text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer shadow-sm flex items-center gap-1"
+                          type="button"
+                          onClick={() => void handleAcceptDebt(d.id, 'active')}
+                          className="min-h-[40px] sm:min-h-[34px] py-1.5 px-3 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer shadow-sm flex items-center gap-1"
                         >
-                          <span className="material-symbols-outlined text-[14px]">check_circle</span>
+                          <span className="material-symbols-outlined text-[15px]">check_circle</span>
                           Accept
                         </button>
                         <button
-                          onClick={() => {
-                            if (confirm('Are you sure you want to decline this agreement?')) {
-                              handleAcceptDebt(d.id, 'declined');
-                            }
-                          }}
-                          className="py-1.5 px-3 rounded-lg border border-error/30 text-error font-mono text-xs font-bold hover:bg-error/10 transition-colors cursor-pointer"
+                          type="button"
+                          onClick={() => void handleAcceptDebt(d.id, 'declined')}
+                          className="min-h-[40px] sm:min-h-[34px] py-1.5 px-3 rounded-xl border border-[var(--error)]/30 text-[var(--error)] text-xs font-bold hover:bg-[var(--error)]/10 transition-colors cursor-pointer"
                         >
                           Decline
                         </button>
-                      </div>
+                      </>
                     )}
 
-                    {effectiveStatus === 'active' && calc.currentBalance > 0 && (
+                    {effectiveStatus === 'active' && !isPurged && calc.currentBalance > 0 && (
                       <button
+                        type="button"
                         onClick={() => {
                           if (d.borrower_id === currentUserId && person) {
                             setSelectedDebtIdForPay(d.id);
@@ -1657,13 +1725,13 @@ function PersonDebtDetailContent() {
                             setActiveDebtForPayment({ debt: d, balance: calc.currentBalance });
                           }
                         }}
-                        className={`py-1.5 px-3 rounded-lg font-mono text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer shadow-sm ${
+                        className={`min-h-[40px] sm:min-h-[34px] py-1.5 px-3.5 rounded-xl text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer shadow-sm ${
                           d.borrower_id === currentUserId
-                            ? 'bg-primary text-on-primary'
-                            : 'bg-secondary text-on-secondary'
+                            ? 'bg-[var(--primary)] text-[var(--on-primary)]'
+                            : 'bg-[var(--secondary)] text-[var(--on-secondary)]'
                         }`}
                       >
-                        {d.borrower_id === currentUserId ? 'Pay' : 'Record Payment'}
+                        {d.borrower_id === currentUserId ? 'Pay' : 'Record Pay'}
                       </button>
                     )}
                   </div>
@@ -1674,143 +1742,131 @@ function PersonDebtDetailContent() {
         )}
       </section>
 
-      {/* Repayments & Verification Section */}
+      {/* Repayments & Verification Section (natural page scroll, no nested scroll trap) */}
       {payments.length > 0 && (
-        <section className="bg-surface-container-lowest rounded-2xl p-4 sm:p-6 md:p-8 border border-outline-variant/30 shadow-sm">
+        <section className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
           <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
             <div>
-              <h3 className="font-heading text-lg font-bold text-on-surface">
+              <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
                 Repayment Receipts &amp; Verifications
               </h3>
-              <p className="font-mono text-xs text-on-surface-variant mt-0.5">
-                Two-way receipt verification log for all payments made on these debts
+              <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                Two-way receipt verification log for all payments on these agreements
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-xs px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant">
-                {payments.length} payment{payments.length > 1 ? 's' : ''}
-              </span>
-            </div>
+            <span className="text-xs px-2.5 py-1 rounded-full bg-[var(--surface-container)] text-[var(--on-surface-variant)] font-semibold">
+              <span className="font-mono tabular-nums">{payments.length}</span>{' '}
+              {payments.length === 1 ? 'payment' : 'payments'}
+            </span>
           </div>
 
-          <div className="max-h-[460px] overflow-y-auto overscroll-contain modal-scroll-container pr-1 sm:pr-2 space-y-3.5">
-            {/* 1. Consolidated Pending Lender Verification Card (Strictly ONE Verify button + ONE Dispute button with Breakdown) */}
+          <div className="space-y-3.5">
+            {/* 1. Consolidated Pending Lender Verification */}
             {pendingLenderPayments.length > 0 && (() => {
               const totalPendingAmount = round2(
                 pendingLenderPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
               );
               const firstPayment = pendingLenderPayments[0];
-              const commonMethod =
-                pendingLenderPayments.find((p) => p.payment_method)?.payment_method || null;
-              const commonRef =
-                pendingLenderPayments.find((p) => p.transaction_ref)?.transaction_ref || null;
-              const commonNote =
-                pendingLenderPayments.find((p) => p.note)?.note || null;
+              const commonMethod = pendingLenderPayments.find((p) => p.payment_method)?.payment_method || null;
+              const commonRef = pendingLenderPayments.find((p) => p.transaction_ref)?.transaction_ref || null;
+              const commonNote = pendingLenderPayments.find((p) => p.note)?.note || null;
 
               return (
                 <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-500/5 space-y-3.5 shadow-xs">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-base sm:text-lg font-bold text-on-surface">
-                          {formatCurrency(totalPendingAmount, firstPayment.currency || currency, {
-                            showDecimals: true,
-                          })}
+                        <span className="font-mono tabular-nums text-base sm:text-lg font-bold text-[var(--on-surface)]">
+                          {formatCurrency(totalPendingAmount, firstPayment.currency || currency, { showDecimals: true })}
                         </span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[12px]">schedule</span>
-                          Pending Lender Verification
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[13px]">schedule</span>
+                          Pending Verification
                         </span>
                         {pendingLenderPayments.length > 1 && (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-primary/15 text-primary border border-primary/25">
-                            {pendingLenderPayments.length} Loans Breakdown
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/25">
+                            <span className="font-mono tabular-nums">{pendingLenderPayments.length}</span> Loans
                           </span>
                         )}
                       </div>
 
-                      <div className="text-xs text-on-surface-variant mt-1 flex items-center gap-3 flex-wrap">
-                        <span>{new Date(firstPayment.created_at).toLocaleString()}</span>
+                      <div className="text-xs text-[var(--on-surface-variant)] mt-1 flex items-center gap-3 flex-wrap">
+                        <span className="font-mono tabular-nums">{new Date(firstPayment.created_at).toLocaleString()}</span>
                         {commonMethod && (() => {
                           const disp = formatPaymentMethodDisplay(commonMethod, commonRef);
                           return (
-                            <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
+                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
                               <span className="material-symbols-outlined text-[12px]">{disp.icon}</span>
                               <span>{disp.fullLabel}</span>
                             </span>
                           );
                         })()}
                         {commonRef && (
-                          <span className="font-mono text-[11px] text-primary flex items-center gap-1">
-                            <span>UTR: {commonRef}</span>
+                          <span className="font-mono tabular-nums text-[11px] text-[var(--primary)]">
+                            UTR: {commonRef}
                           </span>
                         )}
-                        {commonNote && <span className="font-mono text-[11px] italic">&quot;{commonNote}&quot;</span>}
+                        {commonNote && <span className="text-[11px] italic">&quot;{commonNote}&quot;</span>}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
                       <button
                         type="button"
-                        onClick={() => handleVerifyAllRepayments(pendingLenderPayments, 'verified')}
+                        onClick={() => void handleVerifyAllRepayments(pendingLenderPayments, 'verified')}
                         disabled={verifyingAll}
-                        className="py-2 px-3.5 min-h-[38px] rounded-xl bg-emerald-600 text-white font-mono text-xs font-bold hover:bg-emerald-700 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
+                        className="min-h-[44px] sm:min-h-[38px] py-2 px-3.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-sm"
                       >
-                        <span className="material-symbols-outlined text-[15px]">
+                        <span className="material-symbols-outlined text-[16px]">
                           {verifyingAll ? 'hourglass_top' : 'done_all'}
                         </span>
                         <span>
                           {verifyingAll
                             ? 'Verifying...'
                             : pendingLenderPayments.length > 1
-                              ? `Verify Receipt (${pendingLenderPayments.length})`
-                              : 'Verify Receipt'}
+                            ? `Verify (${pendingLenderPayments.length})`
+                            : 'Verify Receipt'}
                         </span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleVerifyAllRepayments(pendingLenderPayments, 'disputed')}
+                        onClick={() => void handleVerifyAllRepayments(pendingLenderPayments, 'disputed')}
                         disabled={verifyingAll}
-                        className="py-2 px-3 min-h-[38px] rounded-xl border border-red-500/30 text-red-600 dark:text-red-400 font-mono text-xs font-semibold hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                        className="min-h-[44px] sm:min-h-[38px] py-2 px-3 rounded-xl border border-red-500/35 text-red-700 dark:text-red-400 text-xs font-semibold hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         Dispute
                       </button>
                     </div>
                   </div>
 
-                  {/* Itemized Breakdown Table */}
-                  <div className="rounded-xl bg-surface-container-lowest/90 border border-outline-variant/25 divide-y divide-outline-variant/15 overflow-hidden">
-                    <div className="px-3 py-1.5 bg-surface-container-low flex items-center justify-between text-[10px] font-mono font-bold uppercase tracking-wider text-on-surface-variant">
-                      <span>Payment Breakdown ({pendingLenderPayments.length} {pendingLenderPayments.length === 1 ? 'Loan' : 'Loans'})</span>
-                      <span>Allocated Amount</span>
+                  <div className="rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/25 divide-y divide-[var(--outline-variant)]/15 overflow-hidden">
+                    <div className="px-3 py-1.5 bg-[var(--surface-container-low)] flex items-center justify-between text-[11px] font-bold text-[var(--on-surface-variant)]">
+                      <span>Payment Breakdown ({pendingLenderPayments.length})</span>
+                      <span>Allocated</span>
                     </div>
                     {pendingLenderPayments.map((p) => {
                       const d = debts.find((item) => item.id === p.debt_id);
                       const loanLabel = getLoanLabel(p.debt_id);
                       return (
-                        <div
-                          key={p.id}
-                          className="px-3 py-2 flex items-center justify-between gap-3 text-xs font-mono"
-                        >
+                        <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-bold text-on-surface truncate">{loanLabel}</span>
+                              <span className="font-semibold text-[var(--on-surface)] truncate">{loanLabel}</span>
                               {d && d.interest_type !== 'none' && d.interest_rate ? (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary font-semibold">
+                                <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-[var(--primary)]/10 text-[var(--primary)] font-semibold">
                                   {d.interest_rate}% APR
                                 </span>
                               ) : null}
                             </div>
-                            <div className="text-[10px] text-on-surface-variant flex items-center gap-2 flex-wrap mt-0.5">
-                              <span>{new Date(p.created_at).toLocaleTimeString()}</span>
+                            <div className="text-[11px] text-[var(--on-surface-variant)] flex items-center gap-2 flex-wrap mt-0.5">
+                              <span className="font-mono tabular-nums">{new Date(p.created_at).toLocaleTimeString()}</span>
                               {p.note && pendingLenderPayments.length > 1 && (
                                 <span className="italic truncate max-w-[240px]">&quot;{p.note}&quot;</span>
                               )}
                             </div>
                           </div>
-                          <span className="font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
-                            {formatCurrency(Number(p.amount), p.currency || currency, {
-                              showDecimals: true,
-                            })}
+                          <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                            {formatCurrency(Number(p.amount), p.currency || currency, { showDecimals: true })}
                           </span>
                         </div>
                       );
@@ -1820,76 +1876,57 @@ function PersonDebtDetailContent() {
               );
             })()}
 
-            {/* 2. Consolidated Pending Borrower Repayments Card (When current user is the borrower awaiting lender verification) */}
+            {/* 2. Consolidated Pending Borrower Repayments */}
             {pendingBorrowerPayments.length > 0 && (() => {
               const totalBorrowerPending = round2(
                 pendingBorrowerPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
               );
               const firstPayment = pendingBorrowerPayments[0];
-              const commonMethod =
-                pendingBorrowerPayments.find((p) => p.payment_method)?.payment_method || null;
-              const commonRef =
-                pendingBorrowerPayments.find((p) => p.transaction_ref)?.transaction_ref || null;
-              const commonNote =
-                pendingBorrowerPayments.find((p) => p.note)?.note || null;
+              const commonMethod = pendingBorrowerPayments.find((p) => p.payment_method)?.payment_method || null;
+              const commonRef = pendingBorrowerPayments.find((p) => p.transaction_ref)?.transaction_ref || null;
+              const commonNote = pendingBorrowerPayments.find((p) => p.note)?.note || null;
 
               return (
                 <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-base font-bold text-on-surface">
-                          {formatCurrency(totalBorrowerPending, firstPayment.currency || currency, {
-                            showDecimals: true,
-                          })}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-amber-500/20 text-amber-600 dark:text-amber-400 border border-amber-500/30 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[12px]">schedule</span>
-                          Awaiting Lender Verification
-                        </span>
-                        {pendingBorrowerPayments.length > 1 && (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-primary/15 text-primary border border-primary/25">
-                            {pendingBorrowerPayments.length} Loans
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono tabular-nums text-base font-bold text-[var(--on-surface)]">
+                        {formatCurrency(totalBorrowerPending, firstPayment.currency || currency, { showDecimals: true })}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[13px]">schedule</span>
+                        Awaiting Lender Verification
+                      </span>
+                    </div>
+                    <div className="text-xs text-[var(--on-surface-variant)] mt-1 flex items-center gap-3 flex-wrap">
+                      <span className="font-mono tabular-nums">{new Date(firstPayment.created_at).toLocaleString()}</span>
+                      {commonMethod && (() => {
+                        const disp = formatPaymentMethodDisplay(commonMethod, commonRef);
+                        return (
+                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
+                            <span className="material-symbols-outlined text-[12px]">{disp.icon}</span>
+                            <span>{disp.fullLabel}</span>
                           </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-on-surface-variant mt-1 flex items-center gap-3 flex-wrap">
-                        <span>{new Date(firstPayment.created_at).toLocaleString()}</span>
-                        {commonMethod && (() => {
-                          const disp = formatPaymentMethodDisplay(commonMethod, commonRef);
-                          return (
-                            <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
-                              <span className="material-symbols-outlined text-[12px]">{disp.icon}</span>
-                              <span>{disp.fullLabel}</span>
-                            </span>
-                          );
-                        })()}
-                        {commonRef && (
-                          <span className="font-mono text-[11px] text-primary">UTR: {commonRef}</span>
-                        )}
-                        {commonNote && <span className="font-mono text-[11px] italic">&quot;{commonNote}&quot;</span>}
-                      </div>
+                        );
+                      })()}
+                      {commonRef && (
+                        <span className="font-mono tabular-nums text-[11px] text-[var(--primary)]">
+                          UTR: {commonRef}
+                        </span>
+                      )}
+                      {commonNote && <span className="text-[11px] italic">&quot;{commonNote}&quot;</span>}
                     </div>
                   </div>
 
                   {pendingBorrowerPayments.length > 1 && (
-                    <div className="rounded-xl bg-surface-container-lowest/90 border border-outline-variant/25 divide-y divide-outline-variant/15 overflow-hidden">
-                      <div className="px-3 py-1.5 bg-surface-container-low flex items-center justify-between text-[10px] font-mono font-bold uppercase tracking-wider text-on-surface-variant">
-                        <span>Payment Breakdown ({pendingBorrowerPayments.length} Loans)</span>
-                        <span>Allocated</span>
-                      </div>
+                    <div className="rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/25 divide-y divide-[var(--outline-variant)]/15 overflow-hidden">
                       {pendingBorrowerPayments.map((p) => (
-                        <div
-                          key={p.id}
-                          className="px-3 py-1.5 flex items-center justify-between gap-3 text-xs font-mono"
-                        >
-                          <span className="text-on-surface font-medium truncate">
+                        <div key={p.id} className="px-3 py-1.5 flex items-center justify-between gap-3 text-xs">
+                          <span className="text-[var(--on-surface)] font-medium truncate">
                             {getLoanLabel(p.debt_id)}
                           </span>
-                          <span className="font-bold text-on-surface shrink-0">
-                            {formatCurrency(Number(p.amount), p.currency || currency, {
-                              showDecimals: true,
-                            })}
+                          <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] shrink-0">
+                            {formatCurrency(Number(p.amount), p.currency || currency, { showDecimals: true })}
                           </span>
                         </div>
                       ))}
@@ -1899,78 +1936,71 @@ function PersonDebtDetailContent() {
               );
             })()}
 
-            {/* 3. Resolved (Verified or Disputed) Receipts (Consolidated for Bulk Payments) */}
+            {/* 3. Resolved Receipts */}
             {groupedResolvedPayments.map((grp) => (
               <div
                 key={grp.id}
                 className={`p-3.5 rounded-xl border ${
                   grp.isDisputed
-                    ? 'border-red-500/20 bg-red-500/5'
-                    : 'border-outline-variant/20 bg-surface-container-low'
+                    ? 'border-red-500/25 bg-red-500/5'
+                    : 'border-[var(--outline-variant)]/20 bg-[var(--surface-container-low)]'
                 } space-y-2.5`}
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-sm font-bold text-on-surface">
-                        {formatCurrency(grp.totalAmount, grp.currency, { showDecimals: true })}
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)]">
+                      {formatCurrency(grp.totalAmount, grp.currency, { showDecimals: true })}
+                    </span>
+                    {grp.isDisputed && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-500/15 text-red-700 dark:text-red-400 border border-red-500/30 flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[13px]">error</span>
+                        {grp.items.length > 1 ? 'Bulk Receipt Disputed' : 'Disputed by Lender'}
                       </span>
-                      {grp.isDisputed && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[12px]">error</span>
-                          {grp.items.length > 1 ? 'Bulk Receipt Disputed' : 'Receipt Disputed by Lender'}
-                        </span>
-                      )}
-                      {grp.isVerified && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[12px]">verified</span>
-                          {grp.items.length > 1
-                            ? `Verified Bulk Receipt (${grp.items.length} Loans)`
-                            : 'Verified Receipt'}
-                        </span>
-                      )}
-                      {grp.items.length === 1 && (
-                        <span className="text-[11px] font-mono text-on-surface-variant">
-                          • {getLoanLabel(grp.items[0].debt_id)}
-                        </span>
-                      )}
-                    </div>
+                    )}
+                    {grp.isVerified && (
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[13px]">verified</span>
+                        {grp.items.length > 1
+                          ? `Verified Bulk (${grp.items.length} Loans)`
+                          : 'Verified Receipt'}
+                      </span>
+                    )}
+                    {grp.items.length === 1 && (
+                      <span className="text-xs text-[var(--on-surface-variant)]">
+                        • {getLoanLabel(grp.items[0].debt_id)}
+                      </span>
+                    )}
+                  </div>
 
-                    <div className="text-xs text-on-surface-variant mt-1 flex items-center gap-3 flex-wrap">
-                      <span>{new Date(grp.createdAt).toLocaleString()}</span>
-                      {grp.paymentMethod && (() => {
-                        const disp = formatPaymentMethodDisplay(grp.paymentMethod, grp.transactionRef);
-                        return (
-                          <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
-                            <span className="material-symbols-outlined text-[12px]">{disp.icon}</span>
-                            <span>{disp.fullLabel}</span>
-                          </span>
-                        );
-                      })()}
-                      {grp.transactionRef && (
-                        <span className="font-mono text-[11px] text-primary flex items-center gap-1">
-                          <span>UTR: {grp.transactionRef}</span>
+                  <div className="text-xs text-[var(--on-surface-variant)] mt-1 flex items-center gap-3 flex-wrap">
+                    <span className="font-mono tabular-nums">{new Date(grp.createdAt).toLocaleString()}</span>
+                    {grp.paymentMethod && (() => {
+                      const disp = formatPaymentMethodDisplay(grp.paymentMethod, grp.transactionRef);
+                      return (
+                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${disp.badgeClass} flex items-center gap-1`}>
+                          <span className="material-symbols-outlined text-[12px]">{disp.icon}</span>
+                          <span>{disp.fullLabel}</span>
                         </span>
-                      )}
-                      {grp.note && <span className="font-mono text-[11px] italic">&quot;{grp.note}&quot;</span>}
-                    </div>
+                      );
+                    })()}
+                    {grp.transactionRef && (
+                      <span className="font-mono tabular-nums text-[11px] text-[var(--primary)]">
+                        UTR: {grp.transactionRef}
+                      </span>
+                    )}
+                    {grp.note && <span className="text-[11px] italic">&quot;{grp.note}&quot;</span>}
                   </div>
                 </div>
 
                 {grp.items.length > 1 && (
-                  <div className="rounded-lg bg-surface-container-lowest/80 border border-outline-variant/20 divide-y divide-outline-variant/10 overflow-hidden">
+                  <div className="rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 divide-y divide-[var(--outline-variant)]/10 overflow-hidden">
                     {grp.items.map((item) => (
-                      <div
-                        key={item.id}
-                        className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono"
-                      >
-                        <span className="text-on-surface-variant truncate">
+                      <div key={item.id} className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[var(--on-surface-variant)] truncate">
                           {getLoanLabel(item.debt_id)}
                         </span>
-                        <span className="font-bold text-on-surface shrink-0">
-                          {formatCurrency(Number(item.amount), item.currency || currency, {
-                            showDecimals: true,
-                          })}
+                        <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] shrink-0">
+                          {formatCurrency(Number(item.amount), item.currency || currency, { showDecimals: true })}
                         </span>
                       </div>
                     ))}
@@ -1982,141 +2012,136 @@ function PersonDebtDetailContent() {
         </section>
       )}
 
-      {/* Activity Log Stepper */}
-      <section className="bg-surface-container-lowest rounded-2xl p-4 sm:p-6 md:p-8 border border-outline-variant/30 shadow-sm">
+      {/* Activity Log Stepper (natural page scroll, no nested scroll trap) */}
+      <section className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
         <div className="flex items-center justify-between mb-4">
-          <h3 className="font-heading text-lg font-bold text-on-surface">
+          <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
             Activity Log &amp; Audit Trail
           </h3>
           {consolidatedActivityLogs.length > 0 && (
-            <span className="font-mono text-[11px] text-on-surface-variant bg-surface-container px-2 py-0.5 rounded-full">
-              {consolidatedActivityLogs.length} events
+            <span className="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container)] px-2.5 py-0.5 rounded-full font-semibold">
+              <span className="font-mono tabular-nums">{consolidatedActivityLogs.length}</span> events
             </span>
           )}
         </div>
 
         {consolidatedActivityLogs.length === 0 ? (
-          <p className="font-mono text-xs text-on-surface-variant py-4">
-            No activity logged yet.
-          </p>
+          <p className="text-xs text-[var(--on-surface-variant)] py-4">No activity logged yet.</p>
         ) : (
-          <div className="max-h-[320px] overflow-y-auto overscroll-contain modal-scroll-container pr-2">
-            <div className="relative pl-6 space-y-5 before:content-[''] before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-outline-variant/30">
-              {consolidatedActivityLogs.map((log) => {
-                let dotColor = 'bg-outline';
-                let title = log.action;
-                const isMultiLoan = log.breakdown.length > 1;
+          <div className="relative pl-6 space-y-5 before:content-[''] before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-[var(--outline-variant)]/30">
+            {consolidatedActivityLogs.map((log) => {
+              let dotColor = 'bg-[var(--outline)]';
+              let title = log.action;
+              const isMultiLoan = log.breakdown.length > 1;
+              const fmtAmt = formatCurrency(log.totalAmount, currency, { showDecimals: true });
 
-                if (log.action === 'payment_made') {
-                  dotColor = 'bg-secondary';
-                  title = isMultiLoan
-                    ? `Bulk Payment Received (${formatCurrency(log.totalAmount, currency, { showDecimals: true })} across ${log.breakdown.length} loans)`
-                    : `Payment Received (${formatCurrency(log.totalAmount, currency, { showDecimals: true })})`;
-                } else if (log.action === 'repayment_reported') {
-                  dotColor = 'bg-amber-500';
-                  title = isMultiLoan
-                    ? `Bulk Repayment Reported (${formatCurrency(log.totalAmount, currency, { showDecimals: true })} across ${log.breakdown.length} loans)`
-                    : `Repayment Reported (${formatCurrency(log.totalAmount, currency, { showDecimals: true })})`;
-                } else if (log.action === 'payment_verified') {
-                  dotColor = 'bg-emerald-500';
-                  title = isMultiLoan
-                    ? `Bulk Repayment Verified by Lender (${formatCurrency(log.totalAmount, currency, { showDecimals: true })} across ${log.breakdown.length} loans)`
-                    : `Repayment Verified by Lender${log.totalAmount > 0 ? ` (${formatCurrency(log.totalAmount, currency, { showDecimals: true })})` : ''}`;
-                } else if (log.action === 'creator_note_updated') {
-                  dotColor = 'bg-primary';
-                  title = 'Creator Note Updated';
-                } else if (log.action === 'counterparty_note_updated') {
-                  dotColor = 'bg-secondary';
-                  title = 'Counterparty Note Updated';
-                } else if (log.action === 'debt_created') {
-                  dotColor = 'bg-primary';
-                  title = `Debt Record Created (Principal: ${formatCurrency(Number(log.details?.principal || 0), currency)})`;
-                } else if (log.action === 'debt_accepted') {
-                  dotColor = 'bg-success';
-                  title = 'Agreement Accepted by Counterparty';
-                } else if (log.action === 'payment_disputed') {
-                  dotColor = 'bg-red-500';
-                  title = isMultiLoan
-                    ? `Bulk Repayment Disputed by Lender (${formatCurrency(log.totalAmount, currency, { showDecimals: true })} across ${log.breakdown.length} loans)`
-                    : `Repayment Disputed by Lender (${formatCurrency(log.totalAmount, currency, { showDecimals: true })})`;
-                } else if (log.action === 'debt_settled') {
-                  dotColor = 'bg-emerald-500';
-                  title = 'Debt Agreement Fully Settled';
-                } else if (log.action === 'global_share_enabled') {
-                  dotColor = 'bg-amber-500';
-                  title = `Global Public Link Enabled by ${log.details?.actorName || 'Participant'}`;
-                } else if (log.action === 'global_share_disabled') {
-                  dotColor = 'bg-outline';
-                  title = `Global Public Link Disabled by ${log.details?.actorName || 'Participant'}`;
-                } else if (log.action === 'global_share_regenerated') {
-                  dotColor = 'bg-amber-500';
-                  title = `Global Public Link Rotated by ${log.details?.actorName || 'Participant'}`;
-                }
+              if (log.action === 'payment_made') {
+                dotColor = 'bg-[var(--secondary)]';
+                title = isMultiLoan
+                  ? `Bulk Payment Received (${fmtAmt} across ${log.breakdown.length} loans)`
+                  : `Payment Received (${fmtAmt})`;
+              } else if (log.action === 'repayment_reported') {
+                dotColor = 'bg-amber-500';
+                title = isMultiLoan
+                  ? `Bulk Repayment Reported (${fmtAmt} across ${log.breakdown.length} loans)`
+                  : `Repayment Reported (${fmtAmt})`;
+              } else if (log.action === 'payment_verified') {
+                dotColor = 'bg-emerald-500';
+                title = isMultiLoan
+                  ? `Bulk Repayment Verified (${fmtAmt} across ${log.breakdown.length} loans)`
+                  : `Repayment Verified${log.totalAmount > 0 ? ` (${fmtAmt})` : ''}`;
+              } else if (log.action === 'creator_note_updated') {
+                dotColor = 'bg-[var(--primary)]';
+                title = 'Creator Note Updated';
+              } else if (log.action === 'counterparty_note_updated') {
+                dotColor = 'bg-[var(--secondary)]';
+                title = 'Counterparty Note Updated';
+              } else if (log.action === 'debt_created') {
+                dotColor = 'bg-[var(--primary)]';
+                title = `Agreement Created (${formatCurrency(Number(log.details?.principal || 0), currency)})`;
+              } else if (log.action === 'debt_accepted') {
+                dotColor = 'bg-[var(--success)]';
+                title = 'Agreement Accepted';
+              } else if (log.action === 'payment_disputed') {
+                dotColor = 'bg-red-500';
+                title = isMultiLoan
+                  ? `Bulk Repayment Disputed (${fmtAmt} across ${log.breakdown.length} loans)`
+                  : `Repayment Disputed (${fmtAmt})`;
+              } else if (log.action === 'debt_settled') {
+                dotColor = 'bg-emerald-500';
+                title = 'Agreement Fully Settled';
+              } else if (log.action === 'global_share_enabled') {
+                dotColor = 'bg-amber-500';
+                title = `Public Link Enabled by ${log.details?.actorName || 'Participant'}`;
+              } else if (log.action === 'global_share_disabled') {
+                dotColor = 'bg-[var(--outline)]';
+                title = `Public Link Disabled by ${log.details?.actorName || 'Participant'}`;
+              } else if (log.action === 'global_share_regenerated') {
+                dotColor = 'bg-amber-500';
+                title = `Public Link Rotated by ${log.details?.actorName || 'Participant'}`;
+              }
 
-                return (
-                  <div key={log.id} className="relative group">
-                    <div
-                      className={`absolute -left-[23px] top-1 w-3 h-3 rounded-full ${dotColor} ring-4 ring-surface-container-lowest`}
-                    />
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-                      <div className="font-heading font-semibold text-sm text-on-surface">
-                        {title}
-                      </div>
-                      <div className="font-mono text-[11px] text-on-surface-variant">
-                        {new Date(log.created_at).toLocaleString()}
-                      </div>
+              return (
+                <div key={log.id} className="relative">
+                  <div
+                    className={`absolute -left-[23px] top-1 w-3 h-3 rounded-full ${dotColor} ring-4 ring-[var(--surface-container-lowest)]`}
+                  />
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <div className="font-heading font-semibold text-sm text-[var(--on-surface)]">
+                      {title}
                     </div>
-                    {isMultiLoan && (
-                      <div className="mt-1.5 flex flex-wrap gap-1.5">
-                        {log.breakdown.map((b, idx) => (
-                          <span
-                            key={`${log.id}-b-${idx}`}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-surface-container text-[10px] font-mono text-on-surface-variant border border-outline-variant/20"
-                          >
-                            <span className="truncate max-w-[140px]">{b.label}:</span>
-                            <strong className="text-on-surface">
-                              {formatCurrency(b.amount, currency, { showDecimals: true })}
-                            </strong>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {log.details?.note && (
-                      <p className="text-xs text-on-surface-variant mt-0.5">
-                        {log.details.note}
-                      </p>
-                    )}
+                    <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] shrink-0">
+                      {new Date(log.created_at).toLocaleString()}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                  {isMultiLoan && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {log.breakdown.map((b, idx) => (
+                        <span
+                          key={`${log.id}-b-${idx}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--surface-container)] text-[11px] text-[var(--on-surface-variant)] border border-[var(--outline-variant)]/20"
+                        >
+                          <span className="truncate max-w-[140px]">{b.label}:</span>
+                          <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                            {formatCurrency(b.amount, currency, { showDecimals: true })}
+                          </strong>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {log.details?.note && (
+                    <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                      {log.details.note}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* Payment Modal */}
+      {/* Modals */}
       {activeDebtForPayment && (
         <PaymentModal
-          isOpen={!!activeDebtForPayment}
+          isOpen={Boolean(activeDebtForPayment)}
           debt={activeDebtForPayment.debt}
           currentBalance={activeDebtForPayment.balance}
           onClose={() => setActiveDebtForPayment(null)}
-          onPaymentRecorded={fetchDetails}
+          onPaymentRecorded={() => void fetchDetails()}
         />
       )}
 
-      {/* Counterparty Note Modal */}
       {selectedDebtForNote && (
         <CounterpartyNoteModal
           isOpen={Boolean(selectedDebtForNote)}
           debt={selectedDebtForNote}
           currentUserId={currentUserId || ''}
           onClose={() => setSelectedDebtForNote(null)}
-          onNoteUpdated={fetchDetails}
+          onNoteUpdated={() => void fetchDetails()}
         />
       )}
 
-      {/* Detailed Debt Agreement & Share Modal */}
       {selectedDebtForDetail && (
         <DebtDetailModal
           isOpen={Boolean(selectedDebtForDetail)}
@@ -2124,11 +2149,10 @@ function PersonDebtDetailContent() {
           currentUserId={currentUserId || ''}
           currency={currency}
           onClose={() => setSelectedDebtForDetail(null)}
-          onDebtUpdated={fetchDetails}
+          onDebtUpdated={() => void fetchDetails()}
         />
       )}
 
-      {/* Record Debt Modal */}
       <RecordDebtModal
         isOpen={isRecordDebtOpen}
         preselectedContactId={personId}
@@ -2140,20 +2164,20 @@ function PersonDebtDetailContent() {
                 email: person.email || '',
                 phone: person.phone,
                 avatar_url: person.avatar_url,
-                isPlatformUser: true,
+                isShadow: person.is_shadow,
               }
             : null
         }
         onClose={() => setIsRecordDebtOpen(false)}
-        onDebtCreated={fetchDetails}
+        onDebtCreated={() => void fetchDetails()}
       />
 
-      {/* Person Repayment Modal */}
       {isPayModalOpen && person && (
         <PersonRepaymentModal
-          isOpen={isPayModalOpen}
+          isOpen={effectivePayModalOpen}
           onClose={() => {
             setIsPayModalOpen(false);
+            setPayParamDismissedFor(personId);
             setSelectedDebtIdForPay(null);
           }}
           person={person}
@@ -2162,19 +2186,16 @@ function PersonDebtDetailContent() {
           currentUserId={currentUserId || ''}
           currency={currency}
           initialSelectedDebtId={selectedDebtIdForPay}
-          onPaymentRecorded={() => {
-            fetchDetails();
-          }}
+          onPaymentRecorded={() => void fetchDetails()}
         />
       )}
 
-      {/* Edit Pending Debt Modal */}
       {selectedDebtForEdit && (
         <EditPendingDebtModal
           isOpen={Boolean(selectedDebtForEdit)}
           debt={selectedDebtForEdit}
           onClose={() => setSelectedDebtForEdit(null)}
-          onDebtUpdated={fetchDetails}
+          onDebtUpdated={() => void fetchDetails()}
         />
       )}
     </div>
@@ -2183,7 +2204,14 @@ function PersonDebtDetailContent() {
 
 export default function PersonDebtDetailPage() {
   return (
-    <Suspense fallback={<div className="py-20 text-center font-mono text-xs text-on-surface-variant">Loading...</div>}>
+    <Suspense
+      fallback={
+        <div className="page-enter space-y-6">
+          <SkeletonBalanceCards />
+          <SkeletonTableRows rows={6} />
+        </div>
+      }
+    >
       <PersonDebtDetailContent />
     </Suspense>
   );

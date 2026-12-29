@@ -1,73 +1,96 @@
+import { SupabaseClient } from '@supabase/supabase-js';
 import { Debt, Payment } from '@/lib/types/database';
-import { calculateDebtBalance } from './interest';
+import { calculateDebtBalance, SETTLEMENT_TOLERANCE } from './interest';
 
 /**
  * Detects any active debts whose verified payments have cleared the balance (<= 0.01),
- * updates them to 'settled' in Supabase, and inserts an audit log entry.
- * Returns the array of debt IDs that were updated.
+ * updates them to 'settled' via the server RPC first (avoiding duplicate updates and
+ * duplicate activity_log entries), and only falls back to client updates for remaining IDs.
  */
 export async function autoSettleClearedDebts(
-  supabase: any,
+  supabase: SupabaseClient,
   debts: Debt[],
   payments: Payment[]
 ): Promise<string[]> {
   if (!debts || debts.length === 0) return [];
 
-  const settledIds: string[] = [];
-  const nowIso = new Date().toISOString();
-
+  const candidateIds: string[] = [];
   for (const d of debts) {
     if (d.status === 'active') {
       const dPayments = (payments || []).filter((p) => p.debt_id === d.id);
       const calc = calculateDebtBalance(d, dPayments);
-      if (calc.currentBalance <= 0.01) {
-        settledIds.push(d.id);
+      if (calc.currentBalance <= SETTLEMENT_TOLERANCE) {
+        candidateIds.push(d.id);
       }
     }
   }
 
-  if (settledIds.length === 0) return [];
+  if (candidateIds.length === 0) return [];
+
+  const settledByRpc = new Set<string>();
+  const nowIso = new Date().toISOString();
 
   try {
-    // Try fast server RPC first if available
+    // 1. Prefer server RPC (uses unified declining-balance math and scopes to auth.uid())
+    let rpcSucceeded = false;
     try {
-      await supabase.rpc('auto_settle_cleared_debts');
-    } catch (_) {}
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('auto_settle_cleared_debts');
+      if (!rpcErr && rpcData?.success) {
+        rpcSucceeded = true;
+        if (Array.isArray(rpcData.settled_debt_ids)) {
+          for (const id of rpcData.settled_debt_ids) {
+            if (typeof id === 'string') settledByRpc.add(id);
+          }
+        }
+      }
+    } catch {}
 
-    const { error: updErr } = await supabase
+    // 2. If RPC succeeded, return without issuing duplicate updates or duplicate activity logs
+    if (rpcSucceeded) {
+      return candidateIds.filter((id) => settledByRpc.has(id));
+    }
+
+    // 3. Fallback only if RPC is unavailable: update unsettled candidates and log once
+    const { data: updatedRows, error: updErr } = await supabase
       .from('debts')
       .update({
         status: 'settled',
         settled_at: nowIso,
         updated_at: nowIso,
       })
-      .in('id', settledIds);
+      .in('id', candidateIds)
+      .eq('status', 'active')
+      .select('id');
 
     if (updErr) {
       console.warn('Auto-settle update warning:', updErr.message);
+      return [];
     }
 
-    const { data: authData } = await supabase.auth.getUser();
-    const userId = authData?.user?.id;
-    if (userId) {
-      for (const debtId of settledIds) {
-        await supabase
-          .from('activity_log')
-          .insert({
-            user_id: userId,
-            debt_id: debtId,
-            action: 'debt_settled',
-            details: {
-              reason: 'Zero balance remaining - automatically settled in full',
-              settled_at: nowIso,
-            },
-          })
-          .then(() => {}, () => {});
+    const actuallySettledIds = (updatedRows || []).map((r: { id: string }) => r.id);
+    if (actuallySettledIds.length > 0) {
+      const { data: authData } = await supabase.auth.getUser();
+      const userId = authData?.user?.id;
+      if (userId) {
+        for (const debtId of actuallySettledIds) {
+          try {
+            await supabase.from('activity_log').insert({
+              user_id: userId,
+              debt_id: debtId,
+              action: 'debt_settled',
+              details: {
+                reason: 'Zero balance remaining - automatically settled in full',
+                settled_at: nowIso,
+              },
+            });
+          } catch {}
+        }
       }
     }
+
+    return actuallySettledIds;
   } catch (err) {
     console.warn('Auto-settle background sync warning:', err);
+    return Array.from(settledByRpc);
   }
-
-  return settledIds;
 }

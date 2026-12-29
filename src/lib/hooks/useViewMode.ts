@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { getCachedUserProfile } from '@/lib/utils/auth-session';
 
 export type ViewMode = 'admin' | 'user';
@@ -18,83 +18,140 @@ function readStoredMode(): ViewMode | null {
   }
 }
 
-function resolveIsAdmin(isAdmin: boolean | undefined): boolean {
-  // The DB-backed prop is authoritative once known.
-  if (isAdmin !== undefined) return Boolean(isAdmin);
-  // While the profile is still loading, trust only the cached profile.
+function readCachedIsAdmin(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean(getCachedUserProfile()?.is_admin);
 }
 
+let eventIsAdminOverride: boolean | null = null;
+let eventViewModeOverride: ViewMode | null = null;
+const listeners = new Set<() => void>();
+let isSubscribedToWindow = false;
+
+function notifyListeners() {
+  listeners.forEach((listener) => listener());
+}
+
+function handleModeChange(e: Event) {
+  const mode = (e as CustomEvent<{ mode?: unknown }>).detail?.mode;
+  if ((mode === 'admin' || mode === 'user') && eventViewModeOverride !== mode) {
+    eventViewModeOverride = mode;
+    notifyListeners();
+  }
+}
+
+function handleUserUpdated(e: Event) {
+  const flag = (e as CustomEvent<{ isAdmin?: unknown }>).detail?.isAdmin;
+  if (flag !== undefined) {
+    const nextAdmin = Boolean(flag);
+    eventIsAdminOverride = nextAdmin;
+    eventViewModeOverride = nextAdmin ? (readStoredMode() ?? 'admin') : 'user';
+    notifyListeners();
+  }
+}
+
+function handleClearCaches() {
+  eventIsAdminOverride = false;
+  eventViewModeOverride = null;
+  notifyListeners();
+}
+
+function handleStorage(e: StorageEvent) {
+  if (e.key === VIEW_MODE_STORAGE_KEY || e.key === null) {
+    eventViewModeOverride =
+      e.newValue === 'admin' || e.newValue === 'user' ? e.newValue : null;
+    notifyListeners();
+  }
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  if (typeof window !== 'undefined' && !isSubscribedToWindow) {
+    isSubscribedToWindow = true;
+    window.addEventListener(VIEW_MODE_EVENT, handleModeChange);
+    window.addEventListener('debtsync:user_updated', handleUserUpdated);
+    window.addEventListener('debtsync:clear_memory_caches', handleClearCaches);
+    window.addEventListener('storage', handleStorage);
+  }
+  return () => {
+    listeners.delete(listener);
+    if (typeof window !== 'undefined' && listeners.size === 0 && isSubscribedToWindow) {
+      isSubscribedToWindow = false;
+      window.removeEventListener(VIEW_MODE_EVENT, handleModeChange);
+      window.removeEventListener('debtsync:user_updated', handleUserUpdated);
+      window.removeEventListener('debtsync:clear_memory_caches', handleClearCaches);
+      window.removeEventListener('storage', handleStorage);
+    }
+  };
+}
+
+function getIsAdminSnapshot(isAdminProp: boolean | undefined): boolean {
+  if (eventIsAdminOverride === true) return true;
+  if (eventIsAdminOverride === false) {
+    return isAdminProp === true && readCachedIsAdmin();
+  }
+  if (isAdminProp !== undefined) return Boolean(isAdminProp);
+  return readCachedIsAdmin();
+}
+
+function getServerIsAdminSnapshot(): boolean {
+  return false;
+}
+
+function getViewModeSnapshot(): ViewMode {
+  if (eventViewModeOverride !== null) return eventViewModeOverride;
+  return readStoredMode() ?? 'admin';
+}
+
+function getServerViewModeSnapshot(): ViewMode {
+  return 'user';
+}
+
 /**
  * Shared admin/user view-mode state for layout chrome (Sidebar, TopBar, BottomNav).
- *
- * - `isAdmin`: true only when the signed-in account actually has `profiles.is_admin`.
- * - `viewMode`: the admin's chosen view. Always 'user' for non-admins.
- * - `inAdminMode`: `isAdmin && viewMode === 'admin'`.
+ * Uses useSyncExternalStore with neutral SSR snapshots ('user' / false) to eliminate
+ * React hydration mismatches and avoid synchronous setState in useEffect.
  */
 export function useViewMode(isAdminProp: boolean | undefined) {
-  const [isAdmin, setIsAdmin] = useState<boolean>(() => resolveIsAdmin(isAdminProp));
-  const [viewMode, setViewModeState] = useState<ViewMode>(() => {
-    if (!resolveIsAdmin(isAdminProp)) return 'user';
-    return readStoredMode() ?? 'admin';
-  });
+  const isAdmin = useSyncExternalStore(
+    subscribe,
+    () => getIsAdminSnapshot(isAdminProp),
+    getServerIsAdminSnapshot
+  );
 
-  // Sync privilege with the authoritative prop.
+  const storedViewMode = useSyncExternalStore(
+    subscribe,
+    getViewModeSnapshot,
+    getServerViewModeSnapshot
+  );
+
+  // Clean up persisted mode when the authoritative prop explicitly revokes admin status
   useEffect(() => {
-    const next = resolveIsAdmin(isAdminProp);
-    setIsAdmin(next);
-    if (!next) {
-      setViewModeState('user');
-      // Remove any stale admin preference left on this device by another account.
-      if (isAdminProp === false && typeof window !== 'undefined') {
-        try {
-          localStorage.removeItem(VIEW_MODE_STORAGE_KEY);
-        } catch {}
-      }
-    } else {
-      setViewModeState(readStoredMode() ?? 'admin');
+    if (isAdminProp === false && typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(VIEW_MODE_STORAGE_KEY);
+      } catch {}
     }
   }, [isAdminProp]);
 
-  // Listen for cross-component changes.
-  useEffect(() => {
-    const handleModeChange = (e: Event) => {
-      const mode = (e as CustomEvent).detail?.mode;
-      if (mode === 'admin' || mode === 'user') setViewModeState(mode);
-    };
-    const handleUserUpdated = (e: Event) => {
-      const flag = (e as CustomEvent).detail?.isAdmin;
-      if (flag !== undefined) {
-        setIsAdmin(Boolean(flag));
-        if (!flag) setViewModeState('user');
-      }
-    };
-    window.addEventListener(VIEW_MODE_EVENT, handleModeChange);
-    window.addEventListener('debtsync:user_updated', handleUserUpdated);
-    return () => {
-      window.removeEventListener(VIEW_MODE_EVENT, handleModeChange);
-      window.removeEventListener('debtsync:user_updated', handleUserUpdated);
-    };
-  }, []);
+  const effectiveMode: ViewMode = isAdmin ? storedViewMode : 'user';
 
   const setViewMode = useCallback(
     (mode: ViewMode) => {
       if (!isAdmin) return;
-      setViewModeState(mode);
       try {
         localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
       } catch {}
+      eventViewModeOverride = mode;
+      notifyListeners();
       window.dispatchEvent(new CustomEvent(VIEW_MODE_EVENT, { detail: { mode } }));
     },
     [isAdmin]
   );
 
   const toggleViewMode = useCallback(() => {
-    setViewMode(viewMode === 'admin' ? 'user' : 'admin');
-  }, [setViewMode, viewMode]);
-
-  const effectiveMode: ViewMode = isAdmin ? viewMode : 'user';
+    setViewMode(effectiveMode === 'admin' ? 'user' : 'admin');
+  }, [setViewMode, effectiveMode]);
 
   return {
     isAdmin,

@@ -1,30 +1,43 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { getCachedUserProfile } from '@/lib/utils/auth-session';
-import { createClient } from '@/lib/supabase/client';
+import { getSharedAuthSession } from '@/components/public/LandingSessionHandler';
 
 interface LandingAuthCtasProps {
   variant: 'hero' | 'footer' | 'showcase';
   samplePublicShareUrl: string;
 }
 
+function subscribeStorage(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('storage', callback);
+  return () => window.removeEventListener('storage', callback);
+}
+
+function getHasCachedProfileSnapshot(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(localStorage.getItem('debtsync_cached_profile'));
+  } catch {
+    return false;
+  }
+}
+
 export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCtasProps) {
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const hasCachedUser = useSyncExternalStore(
+    subscribeStorage,
+    getHasCachedProfileSnapshot,
+    () => false
+  );
+  const [sessionLoggedIn, setSessionLoggedIn] = useState(false);
+  const isLoggedIn = hasCachedUser || sessionLoggedIn;
 
   useEffect(() => {
     let active = true;
-    const cached = getCachedUserProfile();
-    if (cached) {
-      Promise.resolve().then(() => {
-        if (active) setIsLoggedIn(true);
-      });
-    }
-    const supabase = createClient();
-    supabase.auth.getSession().then((res: { data?: { session?: { user?: unknown } | null } }) => {
-      if (active && res?.data?.session?.user) {
-        setIsLoggedIn(true);
+    getSharedAuthSession().then((user) => {
+      if (active && user) {
+        setSessionLoggedIn(true);
       }
     });
     return () => {
@@ -46,28 +59,28 @@ export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCt
             href="/dash"
             rel="nofollow"
             onClick={clearPublicSession}
-            className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
+            className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
           >
-            <span className="material-symbols-outlined text-[15px]">dashboard</span>
-            <span>Open Your Dashboard</span>
+            <span className="material-symbols-outlined text-[16px]">dashboard</span>
+            <span>Open Dashboard</span>
           </Link>
         ) : (
           <Link
             href="/signup"
-            className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
+            className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
           >
-            <span>Try DebtSync Now</span>
-            <span className="material-symbols-outlined text-[15px]">arrow_forward</span>
+            <span>Try DebtSync Free</span>
+            <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
           </Link>
         )}
         <a
           href={samplePublicShareUrl}
           target="_blank"
           rel="noopener noreferrer"
-          className="px-4 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] font-mono text-xs font-semibold text-[var(--on-surface)] min-h-[44px] inline-flex items-center gap-1.5"
+          className="px-4 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] min-h-[44px] inline-flex items-center gap-1.5"
         >
-          <span className="material-symbols-outlined text-[15px]">receipt_long</span>
-          <span>Sample Public Receipt</span>
+          <span className="material-symbols-outlined text-[16px]">receipt_long</span>
+          <span>Sample Receipt</span>
         </a>
       </div>
     );
@@ -81,23 +94,23 @@ export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCt
             href="/dash"
             rel="nofollow"
             onClick={clearPublicSession}
-            className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
+            className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
           >
             <span className="material-symbols-outlined text-[18px]">dashboard</span>
-            <span>Return to Your Dashboard</span>
+            <span>Return to Dashboard</span>
           </Link>
         ) : (
           <>
             <Link
               href="/signup"
-              className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
+              className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md min-h-[48px] flex items-center justify-center gap-2"
             >
               <span>Get Started Free</span>
-              <span className="material-symbols-outlined text-[18px]">rocket_launch</span>
+              <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
             </Link>
             <Link
               href="/login"
-              className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] font-mono text-sm font-semibold text-[var(--on-surface)] min-h-[48px] flex items-center justify-center"
+              className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--outline-variant)]/45 hover:bg-[var(--surface-container)] text-sm font-semibold text-[var(--on-surface)] min-h-[48px] flex items-center justify-center"
             >
               Sign In
             </Link>
@@ -107,6 +120,7 @@ export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCt
     );
   }
 
+  // Streamlined Hero: 1 primary CTA ("Get Started Free") + 1 secondary ("Try Live Demo")
   return (
     <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3.5">
       {isLoggedIn ? (
@@ -114,39 +128,28 @@ export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCt
           href="/dash"
           rel="nofollow"
           onClick={clearPublicSession}
-          className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
+          className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
         >
           <span className="material-symbols-outlined text-[18px]">dashboard</span>
-          <span>Open Your Dashboard</span>
+          <span>Open Dashboard</span>
         </Link>
       ) : (
-        <>
-          <Link
-            href="/signup"
-            className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
-          >
-            <span>Create Free Account</span>
-            <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
-          </Link>
-          <a
-            href="#screenshots"
-            className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] font-mono text-sm font-semibold transition-colors flex items-center justify-center gap-2 min-h-[48px]"
-          >
-            <span className="material-symbols-outlined text-[18px]">play_circle</span>
-            <span>Explore Live Preview</span>
-          </a>
-        </>
+        <Link
+          href="/signup"
+          className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-90 active:scale-95 transition-all shadow-md flex items-center justify-center gap-2 min-h-[48px]"
+        >
+          <span>Get Started Free</span>
+          <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
+        </Link>
       )}
-
       <a
-        href={samplePublicShareUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        title="Open a read-only sample of a public share receipt"
-        className="w-full sm:w-auto px-6 py-3.5 rounded-xl border border-[var(--primary)]/30 bg-[var(--primary)]/10 hover:bg-[var(--primary)]/15 text-[var(--primary)] font-mono text-sm font-bold transition-colors flex items-center justify-center gap-2 min-h-[48px]"
+        href="#screenshots"
+        className="w-full sm:w-auto px-7 py-3.5 rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-sm font-semibold transition-colors flex items-center justify-center gap-2 min-h-[48px] shadow-2xs"
       >
-        <span className="material-symbols-outlined text-[18px]">receipt_long</span>
-        <span>View Sample Receipt</span>
+        <span className="material-symbols-outlined text-[19px] text-[var(--primary)]">
+          play_circle
+        </span>
+        <span>Try Live Demo</span>
       </a>
     </div>
   );

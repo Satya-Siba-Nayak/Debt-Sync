@@ -42,7 +42,7 @@ export function sendWebNotification(
   try {
     const notif = new Notification(title, {
       body: options?.body,
-      icon: options?.icon || '/icons/icon-192x192.png',
+      icon: options?.icon || '/icons/icon-192.png',
       tag: options?.tag,
     });
 

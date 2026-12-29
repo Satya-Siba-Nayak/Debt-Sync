@@ -4,13 +4,12 @@ import React, { useState, useEffect } from 'react';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { BottomNav } from './BottomNav';
-import { RecordDebtModal } from '../debts/RecordDebtModal';
+import { RecordDebtModal, type PersonOption } from '../debts/RecordDebtModal';
 import { SplitBillModal } from '../debts/SplitBillModal';
 import { AddPersonModal } from '../directory/AddPersonModal';
 import { BugReportModal, ReportCategory } from '../feedback/BugReportModal';
 import { PWAInstallPrompt } from '../ui/PWAInstallPrompt';
 import { createClient } from '@/lib/supabase/client';
-
 import { useRouter } from 'next/navigation';
 import { getLocalRecentAvatars } from '@/lib/utils/avatar-storage';
 import { initErrorTracker } from '@/lib/utils/error-tracker';
@@ -22,6 +21,11 @@ import {
   CachedProfile,
 } from '@/lib/utils/auth-session';
 
+interface RecordModalParams {
+  contactId?: string;
+  person?: PersonOption | null;
+}
+
 export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
   const [isSplitModalOpen, setIsSplitModalOpen] = useState(false);
@@ -31,10 +35,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     error?: string | null;
     category?: ReportCategory;
   } | null>(null);
-  const [recordModalParams, setRecordModalParams] = useState<{
-    contactId?: string;
-    person?: any;
-  } | null>(null);
+  const [recordModalParams, setRecordModalParams] = useState<RecordModalParams | null>(null);
   // Instant frame-0 hydration from local cache
   const [userProfile, setUserProfile] = useState<CachedProfile | null>(() => getCachedUserProfile());
   const supabase = createClient();
@@ -43,8 +44,9 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     initErrorTracker();
 
-    const handleOpenRecordModal = (e: any) => {
-      setRecordModalParams(e.detail || null);
+    const handleOpenRecordModal = (e: Event) => {
+      const custom = e as CustomEvent<RecordModalParams>;
+      setRecordModalParams(custom.detail || null);
       setIsSplitModalOpen(false);
       setIsAddPersonOpen(false);
       setIsRecordModalOpen(true);
@@ -62,8 +64,9 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       setIsAddPersonOpen(true);
     };
 
-    const handleOpenBugReport = (e: any) => {
-      setBugReportParams(e.detail || null);
+    const handleOpenBugReport = (e: Event) => {
+      const custom = e as CustomEvent<{ error?: string | null; category?: ReportCategory }>;
+      setBugReportParams(custom.detail || null);
       setIsBugReportOpen(true);
     };
 
@@ -80,43 +83,39 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Background automated check for 1-day due date reminders (runs every 4 hours per client)
-  useEffect(() => {
-    try {
-      const KEY = 'debtsync_last_due_date_reminder_check';
-      const last = localStorage.getItem(KEY);
-      const FOUR_HOURS = 4 * 60 * 60 * 1000;
-      if (!last || Date.now() - Number(last) > FOUR_HOURS) {
-        localStorage.setItem(KEY, String(Date.now()));
-        supabase.rpc('check_and_send_due_date_reminders').catch(() => {});
-      }
-    } catch (_) {}
-  }, [supabase]);
-
   useEffect(() => {
     async function loadUser() {
-      // 0ms lookup from persistent session cookie / storage
       const user = await getCurrentUserFast(supabase);
       if (!user) {
         clearAuthSessionData();
-        const currentPath = typeof window !== 'undefined'
-          ? window.location.pathname + window.location.search
-          : '';
-        const nextQuery = currentPath && currentPath !== '/' && currentPath !== '/dash'
-          ? `?next=${encodeURIComponent(currentPath)}`
-          : '';
+        const currentPath =
+          typeof window !== 'undefined'
+            ? window.location.pathname + window.location.search
+            : '';
+        const nextQuery =
+          currentPath && currentPath !== '/' && currentPath !== '/dash'
+            ? `?next=${encodeURIComponent(currentPath)}`
+            : '';
         router.replace(`/login${nextQuery}`);
         return;
       }
 
-      // Cached profile belongs to another account on this device -> discard it right away
+      // Discard stale profile cache if it belongs to another user on this device
       const cached = getCachedUserProfile();
       if (cached && cached.id !== user.id) {
         clearAuthSessionData();
         setUserProfile({ id: user.id, email: user.email, is_admin: false });
       }
 
-      let profile: any = null;
+      let profile: {
+        id?: string;
+        full_name?: string | null;
+        email?: string | null;
+        avatar_url?: string | null;
+        recent_custom_avatars?: string[] | null;
+        is_admin?: boolean | null;
+      } | null = null;
+
       const { data: p1, error: p1Err } = await supabase
         .from('profiles')
         .select('id, full_name, email, avatar_url, recent_custom_avatars, is_admin')
@@ -152,16 +151,23 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     }
     loadUser();
 
-    // Listen for avatar / name updates from settings
-    const handleUserUpdated = (e: any) => {
-      const detail = e.detail;
+    const handleUserUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        fullName?: string;
+        avatarUrl?: string | null;
+        recentCustomAvatars?: string[];
+        isAdmin?: boolean;
+      }>).detail || {};
       setUserProfile((prev) => {
         const updated: CachedProfile = {
           id: prev?.id || '',
           full_name: detail.fullName !== undefined ? detail.fullName : prev?.full_name,
           email: prev?.email,
           avatar_url: detail.avatarUrl !== undefined ? detail.avatarUrl : prev?.avatar_url,
-          recent_custom_avatars: detail.recentCustomAvatars !== undefined ? detail.recentCustomAvatars : prev?.recent_custom_avatars,
+          recent_custom_avatars:
+            detail.recentCustomAvatars !== undefined
+              ? detail.recentCustomAvatars
+              : prev?.recent_custom_avatars,
           is_admin: detail.isAdmin !== undefined ? detail.isAdmin : prev?.is_admin,
         };
         setCachedUserProfile(updated);
@@ -170,10 +176,10 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener('debtsync:user_updated', handleUserUpdated);
     return () => window.removeEventListener('debtsync:user_updated', handleUserUpdated);
-  }, [router]);
+  }, [router, supabase]);
 
   return (
-    <div className="flex h-[100dvh] max-h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] text-[var(--on-background)] font-body-md">
+    <div className="flex h-[100dvh] max-h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] text-[var(--on-background)] font-sans">
       {/* Desktop Sidebar */}
       <Sidebar
         isAdmin={userProfile?.is_admin}
@@ -184,7 +190,10 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       />
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col md:ml-60 h-[100dvh] max-h-[100dvh] overflow-y-auto overflow-x-hidden min-w-0 max-w-full pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-8">
+      <div
+        id="dashboard-scroll-container"
+        className="flex-1 flex flex-col md:ml-60 h-[100dvh] max-h-[100dvh] overflow-y-auto overflow-x-hidden min-w-0 max-w-full pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-8"
+      >
         <TopBar
           userId={userProfile?.id}
           userName={userProfile?.full_name}

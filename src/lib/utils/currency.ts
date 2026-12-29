@@ -1,19 +1,21 @@
-// Currency symbols map taken from user's Flux-Extension
 export const CURRENCY_SYMBOLS: Record<string, string> = {
-  inr: "₹",
-  usd: "$",
-  eur: "€",
-  gbp: "£",
-  jpy: "¥",
-  cad: "C$",
-  aud: "A$",
-  chf: "CHF",
-  cny: "CN¥",
-  sgd: "S$",
-  aed: "AED",
-  rub: "₽",
-  thb: "฿",
+  inr: '₹',
+  usd: '$',
+  eur: '€',
+  gbp: '£',
+  jpy: '¥',
+  krw: '₩',
+  cad: 'C$',
+  aud: 'A$',
+  chf: 'CHF ',
+  cny: 'CN¥',
+  sgd: 'S$',
+  aed: 'AED ',
+  rub: '₽',
+  thb: '฿',
 };
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['jpy', 'krw']);
 
 export const SUPPORTED_CURRENCIES = [
   { code: 'inr', name: 'Indian Rupee', symbol: '₹' },
@@ -36,7 +38,7 @@ function getApiUrls(baseCurrency: string): string[] {
 }
 
 const ratesCache: Record<string, { timestamp: number; rates: Record<string, number> }> = {};
-const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const CACHE_TTL_MS = 60 * 60 * 1000;
 
 /**
  * Fetches exchange rates for a given base currency with local caching.
@@ -44,25 +46,21 @@ const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 export async function fetchExchangeRates(baseCurrency: string = 'inr'): Promise<Record<string, number>> {
   const base = baseCurrency.toLowerCase();
 
-  // Check in-memory cache
   if (ratesCache[base] && Date.now() - ratesCache[base].timestamp < CACHE_TTL_MS) {
     return ratesCache[base].rates;
   }
 
-  // Check browser localStorage cache
   if (typeof window !== 'undefined') {
     try {
       const stored = localStorage.getItem(`rates_${base}`);
       if (stored) {
         const parsed = JSON.parse(stored);
-        if (Date.now() - parsed.timestamp < CACHE_TTL_MS) {
+        if (parsed?.rates && Date.now() - parsed.timestamp < CACHE_TTL_MS) {
           ratesCache[base] = parsed;
           return parsed.rates;
         }
       }
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 
   const urls = getApiUrls(base);
@@ -75,62 +73,70 @@ export async function fetchExchangeRates(baseCurrency: string = 'inr'): Promise<
         data = await res.json();
         break;
       }
-    } catch {
-      // fallback to next URL
-    }
+    } catch {}
   }
 
-  if (data && typeof data[base] === 'object') {
+  if (data && typeof data[base] === 'object' && data[base] !== null) {
     const rates = data[base] as Record<string, number>;
     ratesCache[base] = { timestamp: Date.now(), rates };
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(`rates_${base}`, JSON.stringify(ratesCache[base]));
-      } catch {
-        // ignore
-      }
+      } catch {}
     }
     return rates;
   }
 
-  // Hardcoded approximate fallbacks if network fails
-  const fallbackRates: Record<string, number> = {
+  // Approximate fallback rates anchored to INR
+  const inrFallback: Record<string, number> = {
     inr: 1,
     usd: 0.012,
     eur: 0.011,
     gbp: 0.0094,
     jpy: 1.82,
+    krw: 16.4,
     cad: 0.016,
     aud: 0.018,
     sgd: 0.016,
+    aed: 0.044,
   };
 
-  return fallbackRates;
+  if (base === 'inr') return inrFallback;
+  const baseFactor = inrFallback[base];
+  if (!baseFactor || baseFactor <= 0) return inrFallback;
+  const converted: Record<string, number> = {};
+  for (const [code, rate] of Object.entries(inrFallback)) {
+    converted[code] = rate / baseFactor;
+  }
+  return converted;
 }
 
 /**
- * Converts an amount from source currency to target currency.
+ * Converts an amount from source currency to target currency given rates relative to baseCurrency.
  */
 export function convertAmount(
   amount: number,
   fromCurrency: string,
   toCurrency: string,
-  ratesFromBase?: Record<string, number>
+  rates?: Record<string, number>,
+  baseCurrency: string = 'inr'
 ): number {
-  const from = fromCurrency.toLowerCase();
-  const to = toCurrency.toLowerCase();
+  const from = (fromCurrency || baseCurrency).toLowerCase();
+  const to = (toCurrency || baseCurrency).toLowerCase();
   if (from === to) return amount;
+  if (!rates) return amount;
 
-  if (ratesFromBase && ratesFromBase[to]) {
-    return amount * ratesFromBase[to];
-  }
+  const base = baseCurrency.toLowerCase();
+  const fromRate = from === base ? 1 : rates[from];
+  const toRate = to === base ? 1 : rates[to];
 
-  // If we don't have rates available synchronously, return amount
-  return amount;
+  if (!fromRate || !toRate || fromRate <= 0) return amount;
+  return (amount / fromRate) * toRate;
 }
 
 /**
- * Formats a currency value with appropriate symbol and commas (Indian grouping for INR, standard for others).
+ * Formats a currency value with `-` BEFORE the currency symbol (`-₹500`, never `₹-500`),
+ * Indian grouping for INR, and zero decimals for JPY/KRW.
  */
 export function formatCurrency(
   amount: number,
@@ -138,18 +144,54 @@ export function formatCurrency(
   options: { includeSymbol?: boolean; showDecimals?: boolean } = {}
 ): string {
   const { includeSymbol = true, showDecimals = false } = options;
-  const code = currencyCode.toLowerCase();
-  const symbol = CURRENCY_SYMBOLS[code] || code.toUpperCase();
+  const code = (currencyCode || 'inr').toLowerCase();
+  const symbol = CURRENCY_SYMBOLS[code] || `${code.toUpperCase()} `;
 
-  const num = Number(amount) || 0;
-  const formattedNumber = showDecimals
-    ? num.toLocaleString(code === 'inr' ? 'en-IN' : 'en-US', {
+  const rawNum = Number(amount);
+  const num = Number.isFinite(rawNum) ? rawNum : 0;
+  const isNegative = num < 0;
+  const absNum = Math.abs(num);
+  const useDecimals = showDecimals && !ZERO_DECIMAL_CURRENCIES.has(code);
+
+  const locale =
+    code === 'inr' ? 'en-IN' : code === 'jpy' ? 'ja-JP' : code === 'krw' ? 'ko-KR' : 'en-US';
+
+  const formattedNumber = useDecimals
+    ? absNum.toLocaleString(locale, {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
       })
-    : num.toLocaleString(code === 'inr' ? 'en-IN' : 'en-US', {
+    : Math.round(absNum).toLocaleString(locale, {
         maximumFractionDigits: 0,
       });
 
-  return includeSymbol ? `${symbol}${formattedNumber}` : formattedNumber;
+  const sign = isNegative ? '-' : '';
+  return includeSymbol ? `${sign}${symbol}${formattedNumber}` : `${sign}${formattedNumber}`;
+}
+
+/**
+ * Formats multi-currency totals without improperly summing unlike currencies.
+ * Returns the primary currency display string and secondary formatted non-zero entries.
+ */
+export function formatMultiCurrencySummary(
+  totalsByCurrency: Record<string, number>,
+  primaryCurrency: string,
+  showDecimals: boolean = false
+): { primary: string; secondary: string[] } {
+  const primaryCode = (primaryCurrency || 'inr').toLowerCase();
+  const primaryTotal = totalsByCurrency[primaryCode] ?? 0;
+  const secondary: string[] = [];
+
+  for (const [rawCode, total] of Object.entries(totalsByCurrency)) {
+    const code = rawCode.toLowerCase();
+    if (code === primaryCode) continue;
+    if (Math.abs(total) > 0.01) {
+      secondary.push(formatCurrency(total, code, { showDecimals }));
+    }
+  }
+
+  return {
+    primary: formatCurrency(primaryTotal, primaryCode, { showDecimals }),
+    secondary,
+  };
 }

@@ -30,27 +30,28 @@ const supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-const CURRENCY_SYMBOLS: Record<string, string> = {
-  inr: '₹',
-  usd: '$',
-  eur: '€',
-  gbp: '£',
-  jpy: '¥',
-  aud: 'A$',
-  cad: 'C$',
-  sgd: 'S$',
-  aed: 'AED ',
+const CURRENCY_CONFIG: Record<string, { symbol: string; locale: string; digits: number }> = {
+  inr: { symbol: '₹', locale: 'en-IN', digits: 2 },
+  usd: { symbol: '$', locale: 'en-US', digits: 2 },
+  eur: { symbol: '€', locale: 'de-DE', digits: 2 },
+  gbp: { symbol: '£', locale: 'en-GB', digits: 2 },
+  jpy: { symbol: '¥', locale: 'ja-JP', digits: 0 },
+  krw: { symbol: '₩', locale: 'ko-KR', digits: 0 },
+  aud: { symbol: 'A$', locale: 'en-AU', digits: 2 },
+  cad: { symbol: 'C$', locale: 'en-CA', digits: 2 },
+  sgd: { symbol: 'S$', locale: 'en-SG', digits: 2 },
+  aed: { symbol: 'AED ', locale: 'en-AE', digits: 2 },
 };
 
 function formatAmount(amount: unknown, currency = 'inr'): string {
   const n = Number(amount);
   if (!Number.isFinite(n)) return '';
   const code = (currency || 'inr').toLowerCase();
-  const symbol = CURRENCY_SYMBOLS[code] ?? `${code.toUpperCase()} `;
-  const digits = code === 'jpy' ? 0 : 2;
-  return `${symbol}${n.toLocaleString('en-IN', {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
+  const cfg = CURRENCY_CONFIG[code] ?? { symbol: `${code.toUpperCase()} `, locale: 'en-US', digits: 2 };
+  const sign = n < 0 ? '-' : '';
+  return `${sign}${cfg.symbol}${Math.abs(n).toLocaleString(cfg.locale, {
+    minimumFractionDigits: cfg.digits,
+    maximumFractionDigits: cfg.digits,
   })}`;
 }
 
@@ -129,6 +130,51 @@ interface Message {
   breakdown?: BreakdownItem[];
 }
 
+interface DebtRecord {
+  id: string;
+  lender_id: string | null;
+  borrower_id: string | null;
+  created_by: string | null;
+  principal: number | string | null;
+  currency: string | null;
+  status: string | null;
+  notes: string | null;
+  due_date: string | null;
+}
+
+interface NotificationDetails {
+  currency?: string;
+  principal?: number | string;
+  amount?: number | string;
+  total_bulk_amount?: number | string;
+  is_bulk?: boolean;
+  breakdown?: BreakdownItem[];
+  batch_id?: string;
+  strategy?: string;
+  allocations_count?: number;
+  transaction_ref?: string;
+  payment_method?: string;
+  due_date?: string;
+  lender_id?: string;
+  borrower_id?: string;
+  channel?: string;
+  debt_id?: string;
+  [key: string]: unknown;
+}
+
+interface PushSubscriptionRow {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  user_id: string;
+}
+
+interface WebPushError {
+  statusCode?: number;
+  body?: unknown;
+  message?: string;
+}
+
 function displayName(p?: Profile | null): string {
   if (!p) return 'Someone';
   return p.full_name?.trim() || p.email?.split('@')[0] || 'Someone';
@@ -137,8 +183,8 @@ function displayName(p?: Profile | null): string {
 function buildMessage(
   event: string,
   actorName: string,
-  debt: any | null,
-  details: Record<string, any>,
+  debt: DebtRecord | null,
+  details: NotificationDetails,
   recipientIsGhost: boolean,
   actorId?: string | null
 ): Message {
@@ -322,8 +368,9 @@ function buildMessage(
         cta: recipientIsGhost ? 'Sign Up to Repay' : 'View & Submit Repayment',
       };
     case 'due_date_reminder': {
-      const dueStr = debt?.due_date
-        ? new Date(debt.due_date).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+      const effectiveDueDate = debt?.due_date || details.due_date;
+      const dueStr = effectiveDueDate
+        ? new Date(effectiveDueDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
         : 'tomorrow';
       return {
         title: `Payment Due Tomorrow (${debtAmount})`,
@@ -550,7 +597,7 @@ async function checkEmailRateLimit(userId: string): Promise<{ allowed: boolean; 
     }
 
     return { allowed: true };
-  } catch (_) {
+  } catch {
     // If table not migrated yet, allow send gracefully
     return { allowed: true };
   }
@@ -565,12 +612,14 @@ async function sendEmail(to: Profile, msg: Message, ghost: boolean, event: strin
   const rateLimit = await checkEmailRateLimit(to.id);
   if (!rateLimit.allowed) {
     console.warn(`[notify] Rate limit active for ${to.email}: ${rateLimit.reason}. Email skipped.`);
-    await supabase.from('email_logs').insert({
-      user_id: to.id,
-      recipient_email: to.email,
-      event,
-      status: 'rate_limited',
-    }).catch(() => {});
+    try {
+      await supabase.from('email_logs').insert({
+        user_id: to.id,
+        recipient_email: to.email,
+        event,
+        status: 'rate_limited',
+      });
+    } catch {}
     return false;
   }
 
@@ -620,22 +669,26 @@ async function sendEmail(to: Profile, msg: Message, ghost: boolean, event: strin
 
   if (!res.ok) {
     console.warn('[notify] Brevo error', res.status, await res.text().catch(() => ''));
-    await supabase.from('email_logs').insert({
-      user_id: to.id,
-      recipient_email: to.email,
-      event,
-      status: 'failed',
-    }).catch(() => {});
+    try {
+      await supabase.from('email_logs').insert({
+        user_id: to.id,
+        recipient_email: to.email,
+        event,
+        status: 'failed',
+      });
+    } catch {}
     return false;
   }
 
   // Record successful dispatch in email_logs
-  await supabase.from('email_logs').insert({
-    user_id: to.id,
-    recipient_email: to.email,
-    event,
-    status: 'sent',
-  }).catch(() => {});
+  try {
+    await supabase.from('email_logs').insert({
+      user_id: to.id,
+      recipient_email: to.email,
+      event,
+      status: 'sent',
+    });
+  } catch {}
 
   return true;
 }
@@ -661,7 +714,7 @@ async function sendPush(recipientIds: string[], msg: Message): Promise<number> {
   const dead: string[] = [];
 
   await Promise.all(
-    subs.map(async (s: any) => {
+    subs.map(async (s: PushSubscriptionRow) => {
       try {
         await webpush.sendNotification(
           { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
@@ -669,11 +722,12 @@ async function sendPush(recipientIds: string[], msg: Message): Promise<number> {
           { TTL: 60 * 60 * 24, urgency: 'high' }
         );
         sent++;
-      } catch (err: any) {
-        if (err?.statusCode === 404 || err?.statusCode === 410) {
+      } catch (err: unknown) {
+        const pushErr = err && typeof err === 'object' ? (err as WebPushError) : null;
+        if (pushErr?.statusCode === 404 || pushErr?.statusCode === 410) {
           dead.push(s.endpoint); // browser unsubscribed / expired
         } else {
-          console.warn('[notify] push failed', err?.statusCode, err?.body || err?.message);
+          console.warn('[notify] push failed', pushErr?.statusCode, pushErr?.body || pushErr?.message || err);
         }
       }
     })
@@ -698,7 +752,7 @@ Deno.serve(async (req: Request) => {
 
   const url = new URL(req.url);
 
-  // 1. One-click GET/POST Unsubscribe handler (RFC 8058 compliant)
+  // 1. Unsubscribe handler (RFC 8058 POST immediate, GET confirmation page to protect against mail scanners)
   if (url.searchParams.get('action') === 'unsubscribe') {
     const uid = url.searchParams.get('uid') || '';
     const sig = url.searchParams.get('sig') || '';
@@ -711,22 +765,22 @@ Deno.serve(async (req: Request) => {
       return new Response('Invalid or expired unsubscribe link.', { status: 403, headers: corsHeaders });
     }
 
-    // Turn off notify_email in database
-    await supabase.from('profiles').update({ notify_email: false }).eq('id', uid);
-
-    // Record in email_logs
-    await supabase.from('email_logs').insert({
-      user_id: uid,
-      recipient_email: 'unsubscribed',
-      event: 'user_unsubscribed',
-      status: 'unsubscribed',
-    }).catch(() => {});
-
     if (req.method === 'POST') {
-      return Response.json({ ok: true, message: 'Unsubscribed from transactional emails.' }, { headers: corsHeaders });
-    }
+      try {
+        await supabase.from('profiles').update({ notify_email: false }).eq('id', uid);
+      } catch {}
+      try {
+        await supabase.from('email_logs').insert({
+          user_id: uid,
+          recipient_email: 'unsubscribed',
+          event: 'user_unsubscribed',
+          status: 'unsubscribed',
+        });
+      } catch {}
 
-    const html = `<!DOCTYPE html>
+      const contentType = req.headers.get('content-type') || '';
+      if (contentType.includes('application/x-www-form-urlencoded') || req.headers.get('accept')?.includes('text/html')) {
+        const doneHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -746,12 +800,50 @@ Deno.serve(async (req: Request) => {
     <div class="icon">🔕</div>
     <h1>Email Receipts Disabled</h1>
     <p>You have successfully turned off transactional email receipts. Your shared ledgers and balances remain active, and you can re-enable emails anytime in Settings.</p>
-    <a href="${APP_URL}/settings" class="btn">Open DebtSync Settings</a>
+    <a href="${escapeHtml(APP_URL)}/settings" class="btn">Open DebtSync Settings</a>
+  </div>
+</body>
+</html>`;
+        return new Response(doneHtml, {
+          status: 200,
+          headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }
+
+      return Response.json({ ok: true, message: 'Unsubscribed from transactional emails.' }, { headers: corsHeaders });
+    }
+
+    const postAction = `${url.origin}${url.pathname}?action=unsubscribe&uid=${encodeURIComponent(uid)}&sig=${encodeURIComponent(sig)}`;
+    const confirmHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Confirm Unsubscribe - DebtSync</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0b131f; color: #dae3f4; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }
+    .card { max-width: 440px; background: #131c28; border: 1px solid rgba(255,255,255,0.1); border-radius: 20px; padding: 32px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.4); }
+    .icon { width: 56px; height: 56px; background: rgba(248, 113, 113, 0.15); border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 16px; font-size: 26px; }
+    h1 { font-size: 20px; margin: 0 0 8px; color: #ffffff; }
+    p { font-size: 14px; line-height: 1.5; color: #8a93a0; margin: 0 0 24px; }
+    .btn { display: inline-block; border: 0; cursor: pointer; background: #dc2626; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 12px 24px; border-radius: 12px; width: 100%; }
+    .link { display: inline-block; margin-top: 14px; color: #38bdf8; font-size: 13px; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">✉️</div>
+    <h1>Turn Off Email Receipts?</h1>
+    <p>Confirm below to stop receiving transactional email notifications from DebtSync. You can still manage push alerts or re-enable emails anytime in Settings.</p>
+    <form method="POST" action="${escapeHtml(postAction)}">
+      <button type="submit" class="btn">Confirm Unsubscribe</button>
+    </form>
+    <a href="${escapeHtml(APP_URL)}/settings" class="link">Cancel and open Settings</a>
   </div>
 </body>
 </html>`;
 
-    return new Response(html, {
+    return new Response(confirmHtml, {
       status: 200,
       headers: { ...corsHeaders, 'Content-Type': 'text/html; charset=utf-8' },
     });
@@ -767,24 +859,34 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const payload = await req.json();
+    const payload = (await req.json()) as {
+      event: string;
+      actor_id?: string | null;
+      details?: NotificationDetails;
+      debt_id?: string | null;
+    };
     const event: string = payload.event;
     const actorId: string | null = payload.actor_id || null;
-    const details: Record<string, any> = payload.details || {};
+    const details: NotificationDetails = payload.details || {};
     const debtId: string | null = payload.debt_id || details.debt_id || null;
 
-    let debt: any = null;
+    let debt: DebtRecord | null = null;
     if (payload.debt_id) {
       const { data } = await supabase
         .from('debts')
-        .select('id, lender_id, borrower_id, created_by, principal, currency, status, notes')
+        .select('id, lender_id, borrower_id, created_by, principal, currency, status, notes, due_date')
         .eq('id', payload.debt_id)
         .maybeSingle();
       debt = data;
     }
 
-    const lenderId = debt?.lender_id ?? details.lender_id ?? null;
-    const borrowerId = debt?.borrower_id ?? details.borrower_id ?? null;
+    const isDebtEvent = event !== 'debt_cancelled_by_creator' && Boolean(payload.debt_id);
+    if (isDebtEvent && !debt) {
+      return Response.json({ ok: true, skipped: 'debt-not-found' });
+    }
+
+    const lenderId = debt?.lender_id ?? (event === 'debt_cancelled_by_creator' ? details.lender_id ?? null : null);
+    const borrowerId = debt?.borrower_id ?? (event === 'debt_cancelled_by_creator' ? details.borrower_id ?? null : null);
 
     // The counterparty of whoever acted
     const recipientIds = Array.from(
@@ -838,9 +940,10 @@ Deno.serve(async (req: Request) => {
     const pushSent = pushMessage ? await sendPush(pushTargets, pushMessage) : 0;
 
     return Response.json({ ok: true, event, emailsSent, pushSent });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[notify] error', err);
+    const errMsg = err instanceof Error ? err.message : 'unknown';
     // 200 so pg_net never retries/pollutes; the failure is in function logs.
-    return Response.json({ ok: false, error: err?.message || 'unknown' });
+    return Response.json({ ok: false, error: errMsg });
   }
 });

@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useId } from 'react';
 import Link from 'next/link';
 
 export type LogoVariant = 'monolith' | 'kinetic';
@@ -12,13 +12,14 @@ interface BrandIconProps {
 }
 
 /**
- * Modern vector emblem for DebtSync inspired by clean fintech marks (Revolut, Wise).
- * The Solid Monolith: A vibrant cyan-teal gradient squircle with a crisp, geometric
- * 'D' silhouette and a precision 35° diagonal synchronization slice.
- * 100% vector-pure, high visibility in light and dark themes on both mobile and desktop.
+ * Modern vector emblem for DebtSync inspired by clean fintech marks.
+ * Uses React.useId() for unique SVG gradient IDs to prevent collisions across
+ * responsive hidden/visible sidebar & header instances in WebKit.
  */
 export function BrandIcon({ size = 40, className = '' }: BrandIconProps) {
   const numericSize = typeof size === 'number' ? size : parseInt(String(size), 10) || 40;
+  const rawId = useId();
+  const gradientId = `ds-monolith-grad-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   return (
     <svg
@@ -31,13 +32,13 @@ export function BrandIcon({ size = 40, className = '' }: BrandIconProps) {
       aria-hidden="true"
     >
       <defs>
-        <linearGradient id="monolith-base-grad" x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#00F0FF" />
-          <stop offset="100%" stopColor="#00757F" />
+        <linearGradient id={gradientId} x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#14b8a6" />
+          <stop offset="100%" stopColor="#0f766e" />
         </linearGradient>
       </defs>
       {/* Vibrant Squircle Monolith Base */}
-      <rect width="40" height="40" rx="10.5" fill="url(#monolith-base-grad)" />
+      <rect width="40" height="40" rx="10.5" fill={`url(#${gradientId})`} />
       <rect x="0.75" y="0.75" width="38.5" height="38.5" rx="9.75" stroke="#FFFFFF" strokeOpacity="0.25" strokeWidth="1.5" />
 
       {/* Geometric 'D' Monolith Silhouette */}
@@ -56,7 +57,7 @@ export function BrandIcon({ size = 40, className = '' }: BrandIconProps) {
         height="32"
         rx="1.6"
         transform="rotate(35 20 20)"
-        fill="url(#monolith-base-grad)"
+        fill={`url(#${gradientId})`}
       />
     </svg>
   );
@@ -84,10 +85,10 @@ export function BrandLogo({
   className = '',
 }: BrandLogoProps) {
   const sizeConfig = {
-    sm: { iconSize: 32, textSize: 'text-base', tagSize: 'text-[9px]', maxTagWidth: 'max-w-[120px]' },
-    md: { iconSize: 40, textSize: 'text-lg', tagSize: 'text-[10px]', maxTagWidth: 'max-w-[140px]' },
-    lg: { iconSize: 48, textSize: 'text-2xl', tagSize: 'text-[11px]', maxTagWidth: 'max-w-[180px]' },
-    xl: { iconSize: 56, textSize: 'text-3xl', tagSize: 'text-xs', maxTagWidth: 'max-w-[220px]' },
+    sm: { iconSize: 32, textSize: 'text-base', tagSize: 'text-[10px]', maxTagWidth: 'max-w-[130px]' },
+    md: { iconSize: 40, textSize: 'text-lg', tagSize: 'text-[11px]', maxTagWidth: 'max-w-[150px]' },
+    lg: { iconSize: 48, textSize: 'text-2xl', tagSize: 'text-[11px]', maxTagWidth: 'max-w-[190px]' },
+    xl: { iconSize: 56, textSize: 'text-3xl', tagSize: 'text-xs', maxTagWidth: 'max-w-[230px]' },
   }[size];
 
   const content = (
@@ -102,11 +103,11 @@ export function BrandLogo({
         <div className="min-w-0 flex-1 flex flex-col justify-center overflow-hidden">
           <div className={`font-heading ${sizeConfig.textSize} font-extrabold tracking-tight text-[var(--on-surface)] leading-none flex items-center`}>
             <span>Debt</span>
-            <span className="text-[#00c4b4] dark:text-[#38d9d9]">Sync</span>
+            <span className="text-[#0f766e] dark:text-[#2dd4bf]">Sync</span>
           </div>
 
           {showTagline && (
-            <div className={`font-mono ${sizeConfig.tagSize} text-[var(--on-surface-variant)] tracking-wider uppercase font-semibold mt-1 truncate ${sizeConfig.maxTagWidth}`}>
+            <div className={`font-sans ${sizeConfig.tagSize} text-[var(--on-surface-variant)] tracking-wide font-medium mt-0.5 truncate ${sizeConfig.maxTagWidth}`}>
               {tagline}
             </div>
           )}

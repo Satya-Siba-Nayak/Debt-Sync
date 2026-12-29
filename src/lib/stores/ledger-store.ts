@@ -1,14 +1,22 @@
 'use client';
 
 import { Debt, Payment } from '../types/database';
-import { calculateDebtBalance, calculatePortfolioAccrualRates, isDebtPurgedByAdmin, round2 } from '../utils/interest';
+import {
+  calculateDebtBalance,
+  calculatePortfolioAccrualRates,
+  isDebtPurgedByAdmin,
+  round2,
+  SETTLEMENT_TOLERANCE,
+} from '../utils/interest';
 import { invalidateServerTrustCache } from '../utils/trust-score';
 
 export interface LedgerCacheData {
   userId: string;
   debts: Debt[];
   payments: Payment[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   contacts?: any[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   people?: any[];
   currency: string;
   timestamp: number;
@@ -38,18 +46,16 @@ export function computeDashboardStats(allDebts: Debt[], allPayments: Payment[], 
 
     if (d.lender_id === userId) {
       lentSum += calc.currentBalance;
-      if (calc.currentBalance > 0.01) lentCount++;
+      if (calc.currentBalance > SETTLEMENT_TOLERANCE) lentCount++;
       lenderInterestSum += calc.totalAccruedInterest;
     } else {
       owedSum += calc.currentBalance;
-      if (calc.currentBalance > 0.01) owedCount++;
+      if (calc.currentBalance > SETTLEMENT_TOLERANCE) owedCount++;
       borrowerInterestSum += calc.totalAccruedInterest;
     }
   }
 
-  const rates = calculatePortfolioAccrualRates(
-    allDebts.filter((d) => d.lender_id === userId)
-  );
+  const rates = calculatePortfolioAccrualRates(allDebts, allPayments, userId);
 
   return {
     totalLent: round2(lentSum),
@@ -60,18 +66,26 @@ export function computeDashboardStats(allDebts: Debt[], allPayments: Payment[], 
     totalInterestAccrued: round2(lenderInterestSum),
     borrowingInterestAccrued: round2(borrowerInterestSum),
     dailyAccrualRate: rates.dailyInterestGrowth,
+    borrowingDailyAccrualRate: rates.borrowingDailyInterestGrowth,
   };
 }
 
-// In-memory hot cache for frame-0 instant navigation
 let memoryCache: LedgerCacheData | null = null;
 
 const CACHE_KEY = 'debtsync_ledger_cache_v2';
-const CACHE_TTL_MS = 60 * 1000; // 1 minute fresh TTL before soft background revalidation
+const CACHE_TTL_MS = 60 * 1000;
+
+export function isCacheFresh(cache: LedgerCacheData | null): boolean {
+  if (!cache || typeof cache.timestamp !== 'number') return false;
+  return Date.now() - cache.timestamp < CACHE_TTL_MS;
+}
 
 export function getLedgerCache(userId?: string | null): LedgerCacheData | null {
   if (memoryCache && (!userId || memoryCache.userId === userId)) {
-    return memoryCache;
+    if (isCacheFresh(memoryCache)) {
+      return memoryCache;
+    }
+    memoryCache = null;
   }
 
   if (typeof window === 'undefined') return null;
@@ -80,27 +94,49 @@ export function getLedgerCache(userId?: string | null): LedgerCacheData | null {
     const raw = sessionStorage.getItem(CACHE_KEY);
     if (raw) {
       const parsed: LedgerCacheData = JSON.parse(raw);
-      if (!userId || parsed.userId === userId) {
+      if ((!userId || parsed.userId === userId) && isCacheFresh(parsed)) {
         memoryCache = parsed;
         return parsed;
       }
+      if (!isCacheFresh(parsed)) {
+        sessionStorage.removeItem(CACHE_KEY);
+      }
     }
-  } catch (_) {}
+  } catch {}
 
   return null;
 }
 
 export function setLedgerCache(data: LedgerCacheData): void {
-  // Preserve cached people list if new data doesn't supply it
-  if (!data.people && memoryCache?.people && memoryCache.userId === data.userId) {
-    data.people = memoryCache.people;
+  let peopleToKeep = data.people;
+
+  if (!peopleToKeep) {
+    if (memoryCache?.people && memoryCache.userId === data.userId) {
+      peopleToKeep = memoryCache.people;
+    } else if (typeof window !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem(CACHE_KEY);
+        if (raw) {
+          const existing: LedgerCacheData = JSON.parse(raw);
+          if (existing?.userId === data.userId && existing.people) {
+            peopleToKeep = existing.people;
+          }
+        }
+      } catch {}
+    }
   }
-  memoryCache = data;
+
+  const nextCache: LedgerCacheData = {
+    ...data,
+    ...(peopleToKeep ? { people: peopleToKeep } : {}),
+  };
+
+  memoryCache = nextCache;
   if (typeof window === 'undefined') return;
 
   try {
-    sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
-  } catch (_) {}
+    sessionStorage.setItem(CACHE_KEY, JSON.stringify(nextCache));
+  } catch {}
 }
 
 export function invalidateLedgerCache(): void {
@@ -109,13 +145,5 @@ export function invalidateLedgerCache(): void {
   if (typeof window === 'undefined') return;
   try {
     sessionStorage.removeItem(CACHE_KEY);
-  } catch (_) {}
-}
-
-/**
- * Checks if cache is fresh enough to skip background re-fetch if needed.
- */
-export function isCacheFresh(cache: LedgerCacheData | null): boolean {
-  if (!cache) return false;
-  return Date.now() - cache.timestamp < CACHE_TTL_MS;
+  } catch {}
 }

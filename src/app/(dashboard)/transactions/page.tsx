@@ -1,12 +1,19 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } from 'react';
+import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment } from '@/lib/types/database';
-import { calculateDebtBalance, sortDebtsActiveFirst, isDebtPurgedByAdmin, round2, getEffectiveDebtStatus } from '@/lib/utils/interest';
+import {
+  calculateDebtBalance,
+  sortDebtsActiveFirst,
+  isDebtPurgedByAdmin,
+  round2,
+  getEffectiveDebtStatus,
+} from '@/lib/utils/interest';
 import { autoSettleClearedDebts } from '@/lib/utils/auto-settle';
-import { formatCurrency } from '@/lib/utils/currency';
+import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { Chip } from '@/components/ui/Chip';
 import { Avatar } from '@/components/ui/Avatar';
 import { CounterpartyNoteModal } from '@/components/debts/CounterpartyNoteModal';
@@ -21,56 +28,85 @@ import { SkeletonTableRows } from '@/components/ui/Skeleton';
 import { parseSplitDetails, parseShareMetadata, getCleanDebtNotes } from '@/lib/utils/split-bills';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
 import { exportUserDataToCSV } from '@/lib/utils/export-csv';
-import Link from 'next/link';
+import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function extractDeepLinkedDebtId(searchParams: URLSearchParams | null): string | null {
-  let id: string | null = null;
+  let raw: string | null = null;
   if (searchParams) {
-    id =
+    raw =
       searchParams.get('debt') ||
       searchParams.get('id') ||
       searchParams.get('debt_id') ||
       searchParams.get('debtId') ||
-      searchParams.get('token') ||
       null;
   }
-  if (!id && typeof window !== 'undefined') {
+  if (!raw && typeof window !== 'undefined') {
     try {
       const urlParams = new URLSearchParams(window.location.search);
-      id =
+      raw =
         urlParams.get('debt') ||
         urlParams.get('id') ||
         urlParams.get('debt_id') ||
         urlParams.get('debtId') ||
-        urlParams.get('token') ||
         null;
-    } catch (_) {}
+    } catch {}
 
-    if (!id && window.location.hash) {
+    if (!raw && window.location.hash) {
       try {
         const hashParams = new URLSearchParams(window.location.hash.replace(/^[#?]+/, ''));
-        id =
+        raw =
           hashParams.get('debt') ||
           hashParams.get('id') ||
           hashParams.get('debt_id') ||
           hashParams.get('debtId') ||
-          hashParams.get('token') ||
           null;
-      } catch (_) {}
+      } catch {}
     }
   }
-  return id ? id.trim() : null;
+  const candidate = raw ? raw.trim() : '';
+  if (!candidate || candidate.startsWith('gsh_') || !UUID_REGEX.test(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+function handleRowKeyDown(e: React.KeyboardEvent, action: () => void) {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    action();
+  }
 }
 
 type FilterTab = 'all' | 'pending' | 'lent' | 'borrowed' | 'settled' | 'declined' | 'purged';
 const VALID_FILTERS: FilterTab[] = ['all', 'pending', 'lent', 'borrowed', 'settled', 'declined', 'purged'];
 
+function matchesFilterTab(
+  d: Debt,
+  tab: FilterTab,
+  effectiveStatus: ReturnType<typeof getEffectiveDebtStatus>,
+  isPurged: boolean,
+  currentUserId: string | null
+): boolean {
+  if (tab === 'all') return true;
+  if (tab === 'purged') return isPurged;
+  if (isPurged) return false;
+  if (tab === 'pending') return effectiveStatus === 'pending';
+  if (tab === 'settled') return effectiveStatus === 'settled';
+  if (tab === 'declined') return effectiveStatus === 'declined';
+  const isLender = d.lender_id === currentUserId;
+  const isOpen = effectiveStatus === 'active' || effectiveStatus === 'disputed' || effectiveStatus === 'pending';
+  if (tab === 'lent') return isLender && isOpen;
+  if (tab === 'borrowed') return !isLender && isOpen;
+  return true;
+}
+
 function TransactionsPageContent() {
   const supabase = createClient();
   const searchParams = useSearchParams();
-  const [deepLinkedDebtId, setDeepLinkedDebtId] = useState<string | null>(() =>
-    extractDeepLinkedDebtId(searchParams)
-  );
+  const { toast } = useToast();
+  const confirmDialog = useConfirm();
 
   const initialCache = getLedgerCache();
   const [loading, setLoading] = useState(!initialCache);
@@ -78,10 +114,33 @@ function TransactionsPageContent() {
   const [payments, setPayments] = useState<Payment[]>(initialCache?.payments || []);
   const [currentUserId, setCurrentUserId] = useState<string | null>(initialCache?.userId || null);
   const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
-  const [filter, setFilter] = useState<FilterTab>(() => {
-    const param = searchParams?.get('filter')?.toLowerCase() as FilterTab;
-    return VALID_FILTERS.includes(param) ? param : 'all';
-  });
+  const urlDeepLinkedDebtId = useMemo(
+    () => extractDeepLinkedDebtId(searchParams),
+    [searchParams]
+  );
+  const [dismissedDeepLinkId, setDismissedDeepLinkId] = useState<string | null>(null);
+  const deepLinkedDebtId =
+    urlDeepLinkedDebtId && urlDeepLinkedDebtId !== dismissedDeepLinkId
+      ? urlDeepLinkedDebtId
+      : null;
+
+  const urlFilterParam = (searchParams?.get('filter')?.toLowerCase() ?? '') as FilterTab | '';
+  const [userFilterChoice, setUserFilterChoice] = useState<{
+    forUrlParam: string;
+    value: FilterTab;
+  } | null>(null);
+  const filter = useMemo<FilterTab>(() => {
+    if (userFilterChoice && userFilterChoice.forUrlParam === urlFilterParam) {
+      return userFilterChoice.value;
+    }
+    return urlFilterParam && VALID_FILTERS.includes(urlFilterParam as FilterTab)
+      ? (urlFilterParam as FilterTab)
+      : 'all';
+  }, [userFilterChoice, urlFilterParam]);
+  const setFilter = (next: FilterTab) => {
+    setUserFilterChoice({ forUrlParam: urlFilterParam, value: next });
+  };
+
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDebtForNote, setSelectedDebtForNote] = useState<Debt | null>(null);
   const [selectedDebtForDetail, setSelectedDebtForDetail] = useState<Debt | null>(null);
@@ -89,63 +148,64 @@ function TransactionsPageContent() {
   const [activeDebtForPayment, setActiveDebtForPayment] = useState<{ debt: Debt; balance: number } | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
 
-  useEffect(() => {
-    setDeepLinkedDebtId(extractDeepLinkedDebtId(searchParams));
-    const param = searchParams?.get('filter')?.toLowerCase() as FilterTab;
-    if (param && VALID_FILTERS.includes(param)) {
-      setFilter(param);
-    }
-  }, [searchParams]);
-
+  const [deepLinkFetchedDebt, setDeepLinkFetchedDebt] = useState<Debt | null>(null);
   const handledDeepLinkRef = useRef<string | null>(null);
   const dismissedDeepLinkRef = useRef<string | null>(null);
+
+  const matchedDeepLinkedDebt = useMemo(() => {
+    if (!deepLinkedDebtId) return null;
+    const fromList = debts.find((d) => d.id === deepLinkedDebtId);
+    if (fromList) return fromList;
+    if (deepLinkFetchedDebt && deepLinkFetchedDebt.id === deepLinkedDebtId) {
+      return deepLinkFetchedDebt;
+    }
+    return null;
+  }, [deepLinkedDebtId, debts, deepLinkFetchedDebt]);
+
+  const effectiveSelectedDebtForDetail = selectedDebtForDetail || matchedDeepLinkedDebt;
 
   useEffect(() => {
     if (!deepLinkedDebtId) return;
     if (handledDeepLinkRef.current === deepLinkedDebtId || dismissedDeepLinkRef.current === deepLinkedDebtId) return;
 
-    if (debts.length > 0) {
-      const target = debts.find((d) => d.id === deepLinkedDebtId);
-      if (target) {
-        handledDeepLinkRef.current = deepLinkedDebtId;
-        setSelectedDebtForDetail(target);
-        return;
-      }
+    if (debts.length > 0 && debts.some((d) => d.id === deepLinkedDebtId)) {
+      handledDeepLinkRef.current = deepLinkedDebtId;
+      return;
     }
 
-    // Fallback: fetch individual debt by ID if not yet in cache or newly assigned
     if (!loading && handledDeepLinkRef.current !== deepLinkedDebtId) {
       handledDeepLinkRef.current = deepLinkedDebtId;
-      supabase
-        .from('debts')
-        .select(`
-          *,
-          lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-          borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
-        `)
-        .eq('id', deepLinkedDebtId)
-        .single()
-        .then((res: any) => {
-          if (res?.data && dismissedDeepLinkRef.current !== deepLinkedDebtId) {
-            setSelectedDebtForDetail(res.data as Debt);
+      void (async () => {
+        try {
+          const { data } = await supabase
+            .from('debts')
+            .select(`
+              *,
+              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
+              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
+            `)
+            .eq('id', deepLinkedDebtId)
+            .maybeSingle();
+          if (data && dismissedDeepLinkRef.current !== deepLinkedDebtId) {
+            setDeepLinkFetchedDebt(data as Debt);
           }
-        });
+        } catch {}
+      })();
     }
   }, [deepLinkedDebtId, debts, loading, supabase]);
 
   const handleCloseDetailModal = () => {
     if (deepLinkedDebtId) {
       dismissedDeepLinkRef.current = deepLinkedDebtId;
-      setDeepLinkedDebtId(null);
+      setDismissedDeepLinkId(deepLinkedDebtId);
+      setDeepLinkFetchedDebt(null);
       if (typeof window !== 'undefined') {
         const url = new URL(window.location.href);
         url.searchParams.delete('debt');
         url.searchParams.delete('id');
         url.searchParams.delete('debt_id');
         url.searchParams.delete('debtId');
-        url.searchParams.delete('token');
-        const cleanPath = url.pathname + (url.search ? url.search : '');
-        window.history.replaceState({}, '', cleanPath);
+        window.history.replaceState({}, '', url.pathname + (url.search || ''));
       }
     }
     setSelectedDebtForDetail(null);
@@ -168,17 +228,17 @@ function TransactionsPageContent() {
           .from('debts')
           .select(`
             *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
+            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
+            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
           `)
           .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
           .order('created_at', { ascending: false }),
       ]);
 
-      const activeCurrency = settingsRes.data?.default_currency || currency;
-      if (settingsRes.data?.default_currency) setCurrency(settingsRes.data.default_currency);
+      const activeCurrency = (settingsRes.data?.default_currency || 'inr').toLowerCase();
+      setCurrency(activeCurrency);
 
-      const allDebts: Debt[] = (debtRowsRes.data as any) || [];
+      const allDebts: Debt[] = (debtRowsRes.data as Debt[] | null) || [];
       setDebts(allDebts);
 
       const debtIds = allDebts.map((d) => d.id);
@@ -188,18 +248,24 @@ function TransactionsPageContent() {
           .from('payments')
           .select('*')
           .in('debt_id', debtIds);
-        allPayments = (paymentRows as any) || [];
+        allPayments = (paymentRows as Payment[] | null) || [];
       }
       setPayments(allPayments);
 
-      // Auto-heal: settle any active debts whose verified payments have cleared the balance (<= 0.01)
-      autoSettleClearedDebts(supabase, allDebts, allPayments).then((settledIds) => {
-        if (settledIds && settledIds.length > 0) {
-          setDebts((prev) =>
-            prev.map((d) => (settledIds.includes(d.id) ? { ...d, status: 'settled', settled_at: new Date().toISOString() } : d))
-          );
-        }
-      });
+      autoSettleClearedDebts(supabase, allDebts, allPayments).then(
+        (settledIds) => {
+          if (settledIds && settledIds.length > 0) {
+            setDebts((prev) =>
+              prev.map((d) =>
+                settledIds.includes(d.id)
+                  ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
+                  : d
+              )
+            );
+          }
+        },
+        () => {}
+      );
 
       setLedgerCache({
         userId: user.id,
@@ -213,56 +279,78 @@ function TransactionsPageContent() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currency]);
-
-  const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
-    try {
-      await respondToDebtAgreement(supabase, debtId, decision);
-      fetchTransactions();
-    } catch (err: any) {
-      console.error('Error updating debt:', err);
-      alert(err.message || 'Failed to update debt agreement');
-    }
-  };
-
-  const handleTakeBackDebt = async (debtId: string) => {
-    if (
-      !confirm(
-        'Are you sure you want to take back this pending agreement? This will cancel the transaction request before counterparty acceptance.'
-      )
-    ) {
-      return;
-    }
-    try {
-      await cancelPendingDebt(supabase, debtId);
-      fetchTransactions();
-    } catch (err: any) {
-      console.error('Error taking back debt:', err);
-      alert(err.message || 'Failed to take back pending agreement');
-    }
-  };
+  }, [supabase]);
 
   useEffect(() => {
-    fetchTransactions();
+    const initTimer = setTimeout(() => {
+      void fetchTransactions();
+    }, 0);
 
-    const handleRefresh = () => fetchTransactions();
+    const handleRefresh = () => {
+      void fetchTransactions();
+    };
     window.addEventListener('debtsync:refresh', handleRefresh);
 
     const channel = supabase
       .channel('transactions-realtime-updates')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        fetchTransactions();
+        void fetchTransactions();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        fetchTransactions();
+        void fetchTransactions();
       })
       .subscribe();
 
     return () => {
+      clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [fetchTransactions, supabase]);
+
+  const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
+    if (decision === 'declined') {
+      const ok = await confirmDialog({
+        title: 'Decline Agreement?',
+        message: 'Are you sure you want to decline this pending agreement?',
+        confirmLabel: 'Decline',
+        cancelLabel: 'Cancel',
+        variant: 'danger',
+      });
+      if (!ok) return;
+    }
+
+    try {
+      await respondToDebtAgreement(supabase, debtId, decision);
+      toast.success(decision === 'active' ? 'Agreement accepted.' : 'Agreement declined.');
+      await fetchTransactions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update debt agreement';
+      console.error('Error updating debt:', err);
+      toast.error(msg);
+    }
+  };
+
+  const handleTakeBackDebt = async (debtId: string) => {
+    const ok = await confirmDialog({
+      title: 'Take Back Agreement?',
+      message: 'Cancel this pending transaction request before counterparty acceptance?',
+      confirmLabel: 'Take Back',
+      cancelLabel: 'Keep Pending',
+      variant: 'danger',
+    });
+    if (!ok) return;
+
+    try {
+      await cancelPendingDebt(supabase, debtId);
+      toast.success('Pending agreement cancelled.');
+      await fetchTransactions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to take back pending agreement';
+      console.error('Error taking back debt:', err);
+      toast.error(msg);
+    }
+  };
 
   const handleDismissDeclinedDebt = async (debtId: string, currentHidden: string[] = []) => {
     if (!currentUserId) return;
@@ -274,11 +362,12 @@ function TransactionsPageContent() {
         .eq('id', debtId);
       if (error) throw error;
 
+      toast.info('Declined entry hidden from your view.');
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      fetchTransactions();
-    } catch (err: any) {
+      await fetchTransactions();
+    } catch (err) {
       console.error('Failed to dismiss declined request:', err);
-      alert('Could not dismiss request from view');
+      toast.error('Could not hide request from view.');
     }
   };
 
@@ -287,31 +376,59 @@ function TransactionsPageContent() {
     setExportingCsv(true);
     try {
       await exportUserDataToCSV(supabase, currentUserId);
+      toast.success('CSV archive downloaded.');
+    } catch {
+      toast.error('Could not export CSV archive.');
     } finally {
       setExportingCsv(false);
     }
   };
 
-  const visibleDebts = debts.filter((d) => !d.hidden_by?.includes(currentUserId || ''));
+  const visibleDebts = useMemo(
+    () => debts.filter((d) => !d.hidden_by?.includes(currentUserId || '')),
+    [debts, currentUserId]
+  );
 
-  const filteredDebts = sortDebtsActiveFirst(
-    visibleDebts
-      .filter((d) => {
-        const isLender = d.lender_id === currentUserId;
-        const isPurged = isDebtPurgedByAdmin(d);
+  // Precompute status and purged flag once so filterCounts and filteredDebts NEVER disagree
+  const enrichedDebts = useMemo(
+    () =>
+      visibleDebts.map((d) => {
         const dPayments = payments.filter((p) => p.debt_id === d.id);
-        const effectiveStatus = getEffectiveDebtStatus(d, dPayments);
-        if (filter === 'pending') return effectiveStatus === 'pending' && !isPurged;
-        if (filter === 'lent') return isLender && effectiveStatus !== 'declined' && effectiveStatus !== 'settled' && !isPurged;
-        if (filter === 'borrowed') return !isLender && effectiveStatus !== 'declined' && effectiveStatus !== 'settled' && !isPurged;
-        if (filter === 'settled') return effectiveStatus === 'settled' && !isPurged;
-        if (filter === 'declined') return effectiveStatus === 'declined' && !isPurged;
-        if (filter === 'purged') return isPurged;
-        return true;
-      })
+        return {
+          debt: d,
+          payments: dPayments,
+          isPurged: isDebtPurgedByAdmin(d),
+          effectiveStatus: getEffectiveDebtStatus(d, dPayments),
+        };
+      }),
+    [visibleDebts, payments]
+  );
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<FilterTab, number> = {
+      all: 0,
+      lent: 0,
+      borrowed: 0,
+      pending: 0,
+      settled: 0,
+      declined: 0,
+      purged: 0,
+    };
+    for (const tab of VALID_FILTERS) {
+      counts[tab] = enrichedDebts.filter((e) =>
+        matchesFilterTab(e.debt, tab, e.effectiveStatus, e.isPurged, currentUserId)
+      ).length;
+    }
+    return counts;
+  }, [enrichedDebts, currentUserId]);
+
+  const filteredDebts = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    const matched = enrichedDebts
+      .filter((e) => matchesFilterTab(e.debt, filter, e.effectiveStatus, e.isPurged, currentUserId))
+      .map((e) => e.debt)
       .filter((d) => {
-        if (!searchQuery.trim()) return true;
-        const q = searchQuery.toLowerCase().trim();
+        if (!q) return true;
         const isLender = d.lender_id === currentUserId;
         const otherPerson = isLender ? d.borrower : d.lender;
         const name = otherPerson?.full_name?.toLowerCase() || '';
@@ -332,61 +449,44 @@ function TransactionsPageContent() {
           (d.status ? d.status.toLowerCase().includes(q) : false) ||
           (d.interest_type ? d.interest_type.toLowerCase().includes(q) : false)
         );
-      }),
-    payments
-  );
+      });
 
-  // Compute live summary metrics for the currently filtered view
-  const filteredSummary = React.useMemo(() => {
-    let receivable = 0;
-    let payable = 0;
-    let settledPaid = 0;
+    return sortDebtsActiveFirst(matched, payments);
+  }, [enrichedDebts, filter, currentUserId, searchQuery, payments]);
+
+  // Multi-currency summary for currently displayed rows
+  const filteredSummary = useMemo(() => {
+    const recByCurr: Record<string, number> = {};
+    const payByCurr: Record<string, number> = {};
+    const repaidByCurr: Record<string, number> = {};
+    const primaryCode = (currency || 'inr').toLowerCase();
+
     for (const d of filteredDebts) {
       if (d.status === 'declined' || isDebtPurgedByAdmin(d)) continue;
       const debtPayments = payments.filter((p) => p.debt_id === d.id);
       const calc = calculateDebtBalance(d, debtPayments);
       const effectiveStatus = getEffectiveDebtStatus(d, debtPayments);
-      settledPaid += calc.totalPaid;
-      if (effectiveStatus === 'active') {
-        if (d.lender_id === currentUserId) receivable += calc.currentBalance;
-        else payable += calc.currentBalance;
-      }
-    }
-    return {
-      receivable: round2(receivable),
-      payable: round2(payable),
-      settledPaid: round2(settledPaid),
-    };
-  }, [filteredDebts, payments, currentUserId]);
+      const code = (d.currency || primaryCode).toLowerCase();
 
-  const filterCounts = React.useMemo(() => {
-    const counts: Record<FilterTab, number> = {
-      all: visibleDebts.length,
-      lent: 0,
-      borrowed: 0,
-      pending: 0,
-      settled: 0,
-      declined: 0,
-      purged: 0,
-    };
-    for (const d of visibleDebts) {
-      const purged = isDebtPurgedByAdmin(d);
-      if (purged) {
-        counts.purged++;
-        continue;
+      if (calc.totalPaid > 0) {
+        repaidByCurr[code] = round2((repaidByCurr[code] || 0) + calc.totalPaid);
       }
-      const dPayments = payments.filter((p) => p.debt_id === d.id);
-      const effectiveStatus = getEffectiveDebtStatus(d, dPayments);
-      if (effectiveStatus === 'pending') counts.pending++;
-      else if (effectiveStatus === 'settled') counts.settled++;
-      else if (effectiveStatus === 'declined') counts.declined++;
-      else if (effectiveStatus === 'active') {
-        if (d.lender_id === currentUserId) counts.lent++;
-        if (d.borrower_id === currentUserId) counts.borrowed++;
+      if (effectiveStatus === 'active' || effectiveStatus === 'disputed') {
+        if (d.lender_id === currentUserId) {
+          recByCurr[code] = round2((recByCurr[code] || 0) + calc.currentBalance);
+        } else {
+          payByCurr[code] = round2((payByCurr[code] || 0) + calc.currentBalance);
+        }
       }
     }
-    return counts;
-  }, [visibleDebts, payments, currentUserId]);
+
+    return {
+      receivable: formatMultiCurrencySummary(recByCurr, primaryCode),
+      payable: formatMultiCurrencySummary(payByCurr, primaryCode),
+      repaid: formatMultiCurrencySummary(repaidByCurr, primaryCode),
+      hasRepaid: Object.values(repaidByCurr).some((v) => v > 0.01),
+    };
+  }, [filteredDebts, payments, currentUserId, currency]);
 
   const filterLabels: Record<FilterTab, string> = {
     all: 'All',
@@ -399,21 +499,16 @@ function TransactionsPageContent() {
   };
 
   return (
-    <div className="page-enter space-y-6 md:space-y-8">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h1 className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
-            All Transactions
-          </h1>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-1">
-            Complete audit trail of all peer-to-peer loans, group splits, and repayments
-          </p>
-        </div>
+    <div className="page-enter space-y-5 md:space-y-6">
+      {/* Compact Controls Header (TopBar already renders desktop H1) */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <p className="text-xs sm:text-sm text-[var(--on-surface-variant)]">
+          Full audit trail of peer-to-peer loans, group splits, and verified repayments
+        </p>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-wrap">
-          {/* Instant Search Bar */}
-          <div className="relative">
-            <span className="material-symbols-outlined absolute left-3 top-2.5 text-[16px] text-[var(--on-surface-variant)]">
+          <div className="relative flex-1 sm:flex-none">
+            <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[var(--on-surface-variant)] pointer-events-none">
               search
             </span>
             <input
@@ -421,44 +516,54 @@ function TransactionsPageContent() {
               placeholder="Search notes, names, amounts..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full sm:w-56 pl-9 pr-3 py-1.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-base sm:text-xs text-[var(--on-surface)] font-mono outline-none focus:border-[var(--primary)]"
+              aria-label="Search transactions"
+              className="w-full sm:w-64 pl-9 pr-9 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-base md:text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] min-h-[44px] md:min-h-[38px]"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[16px]">close</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_record_modal'))}
-              className="md:hidden px-3.5 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 transition-opacity shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 transition-opacity shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[15px]">add_circle</span>
+              <span className="material-symbols-outlined text-[16px]">add_circle</span>
               <span>Record Debt</span>
             </button>
 
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
-              className="md:hidden px-3 py-1.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] font-mono text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">call_split</span>
+              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">call_split</span>
               <span>Split Bill</span>
             </button>
 
             <button
               type="button"
-              onClick={handleExportCSV}
+              onClick={() => void handleExportCSV()}
               disabled={exportingCsv || !currentUserId}
-              className="px-3 py-1.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] font-mono text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Export ledger to CSV"
+              className="min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">download</span>
+              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">download</span>
               <span>{exportingCsv ? 'Exporting...' : 'Export CSV'}</span>
             </button>
           </div>
         </div>
       </div>
 
-      {/* Filter Tabs & Live Summary Bar */}
+      {/* Filter Tabs & Multi-Currency Summary Bar */}
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 bg-[var(--surface-container-lowest)] p-3 rounded-2xl border border-[var(--outline-variant)]/30 shadow-2xs">
         <div className="flex bg-[var(--surface-container)] p-1 rounded-xl border border-[var(--outline-variant)]/20 overflow-x-auto no-scrollbar items-center gap-1">
           {VALID_FILTERS.map((tab) => {
@@ -466,8 +571,9 @@ function TransactionsPageContent() {
             return (
               <button
                 key={tab}
+                type="button"
                 onClick={() => setFilter(tab)}
-                className={`shrink-0 whitespace-nowrap px-3 py-1.5 font-mono text-xs font-bold rounded-lg tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                className={`shrink-0 whitespace-nowrap min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
                   filter === tab
                     ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                     : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -475,11 +581,11 @@ function TransactionsPageContent() {
               >
                 <span>{filterLabels[tab]}</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold leading-none shrink-0 ${
+                  className={`font-mono tabular-nums px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none shrink-0 ${
                     tab === 'pending' && count > 0
-                      ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                      ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
                       : tab === 'purged' && count > 0
-                      ? 'bg-red-500/20 text-red-600 dark:text-red-400'
+                      ? 'bg-red-500/20 text-red-700 dark:text-red-300'
                       : 'bg-[var(--surface-container-high)]/70 text-[var(--on-surface-variant)]'
                   }`}
                 >
@@ -490,39 +596,65 @@ function TransactionsPageContent() {
           })}
         </div>
 
-        <div className="flex items-center gap-3 sm:gap-4 flex-wrap text-xs font-mono text-[var(--on-surface-variant)] px-1">
+        <div className="flex items-center gap-x-3 gap-y-1.5 flex-wrap text-xs text-[var(--on-surface-variant)] px-1">
           <span className="whitespace-nowrap">
-            Showing <strong className="text-[var(--on-surface)]">{filteredDebts.length}</strong> {filteredDebts.length === 1 ? 'entry' : 'entries'}
+            Showing <strong className="font-mono tabular-nums text-[var(--on-surface)]">{filteredDebts.length}</strong>{' '}
+            {filteredDebts.length === 1 ? 'entry' : 'entries'}
           </span>
-          <span className="text-[var(--outline-variant)]">&bull;</span>
+          <span className="text-[var(--outline-variant)]">•</span>
           <span className="whitespace-nowrap">
-            Receivable: <strong className="text-[var(--secondary)]">{formatCurrency(filteredSummary.receivable, currency)}</strong>
+            Receivable:{' '}
+            <strong className="font-mono tabular-nums text-[var(--secondary)]">
+              {filteredSummary.receivable.primary}
+            </strong>
+            {filteredSummary.receivable.secondary.length > 0 && (
+              <span className="font-mono tabular-nums text-[11px] ml-1">
+                (+{filteredSummary.receivable.secondary.join(', ')})
+              </span>
+            )}
           </span>
-          <span className="text-[var(--outline-variant)]">&bull;</span>
+          <span className="text-[var(--outline-variant)]">•</span>
           <span className="whitespace-nowrap">
-            Payable: <strong className="text-[var(--error)]">{formatCurrency(filteredSummary.payable, currency)}</strong>
+            Payable:{' '}
+            <strong className="font-mono tabular-nums text-[var(--error)]">
+              {filteredSummary.payable.primary}
+            </strong>
+            {filteredSummary.payable.secondary.length > 0 && (
+              <span className="font-mono tabular-nums text-[11px] ml-1">
+                (+{filteredSummary.payable.secondary.join(', ')})
+              </span>
+            )}
           </span>
-          {filteredSummary.settledPaid > 0 && (
+          {filteredSummary.hasRepaid && (
             <>
-              <span className="text-[var(--outline-variant)]">&bull;</span>
+              <span className="text-[var(--outline-variant)]">•</span>
               <span className="whitespace-nowrap">
-                Repaid: <strong className="text-[var(--on-surface)]">{formatCurrency(filteredSummary.settledPaid, currency)}</strong>
+                Repaid:{' '}
+                <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                  {filteredSummary.repaid.primary}
+                </strong>
+                {filteredSummary.repaid.secondary.length > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] ml-1">
+                    (+{filteredSummary.repaid.secondary.join(', ')})
+                  </span>
+                )}
               </span>
             </>
           )}
         </div>
       </div>
 
-      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm overflow-x-auto">
+      {/* Main Content Container */}
+      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 border border-[var(--outline-variant)]/30 shadow-sm overflow-x-auto">
         {loading && debts.length === 0 ? (
           <SkeletonTableRows rows={8} />
         ) : filteredDebts.length === 0 ? (
-          <div className="py-12 text-center font-mono text-xs text-[var(--on-surface-variant)]">
+          <div className="py-12 text-center text-sm text-[var(--on-surface-variant)]">
             No transactions found for this filter.
           </div>
         ) : (
           <div>
-            {/* Mobile Card List (< md screens) */}
+            {/* Mobile Card List (< md) */}
             <div className="md:hidden space-y-3">
               {filteredDebts.map((d) => {
                 const isLender = d.lender_id === currentUserId;
@@ -539,12 +671,17 @@ function TransactionsPageContent() {
                 const split = parseSplitDetails(d);
                 const shareMeta = parseShareMetadata(d.notes);
                 const cleanNotes = getCleanDebtNotes(d.notes);
+                const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
+                const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
 
                 return (
                   <div
                     key={d.id}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedDebtForDetail(d)}
-                    className={`block p-4 rounded-xl border transition-all shadow-xs cursor-pointer ${
+                    onKeyDown={(e) => handleRowKeyDown(e, () => setSelectedDebtForDetail(d))}
+                    className={`block p-4 rounded-xl border transition-all shadow-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)] ${
                       isPurged
                         ? 'bg-red-500/5 border-red-500/30 hover:bg-red-500/10'
                         : effectiveStatus === 'declined'
@@ -556,39 +693,31 @@ function TransactionsPageContent() {
                       <Link
                         href={`/directory/detail?id=${otherPerson?.id || d.id}`}
                         onClick={(e) => e.stopPropagation()}
-                        className="flex items-center gap-3 min-w-0 hover:opacity-90 group cursor-pointer"
-                        title={`View ${name}'s contact ledger`}
+                        className="flex items-center gap-3 min-w-0 hover:opacity-90 group"
                       >
-                        <Avatar
-                          src={otherPerson?.avatar_url}
-                          name={name}
-                          size="md"
-                        />
+                        <Avatar src={otherPerson?.avatar_url} name={name} size="md" />
                         <div className="min-w-0">
-                          <div className="font-semibold text-sm text-[var(--on-surface)] group-hover:text-[var(--primary)] group-hover:underline transition-colors flex items-center gap-1.5 flex-wrap">
+                          <div className="font-semibold text-sm text-[var(--on-surface)] group-hover:text-[var(--primary)] group-hover:underline truncate flex items-center gap-1.5 flex-wrap">
                             <span className="truncate">{name}</span>
                             {split && (
-                              <span className="px-1.5 py-0.2 rounded text-[10px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/20 flex items-center gap-0.5 shrink-0">
-                                <span className="material-symbols-outlined text-[10px]">call_split</span>
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/20 flex items-center gap-0.5 shrink-0">
+                                <span className="material-symbols-outlined text-[11px]">call_split</span>
                                 <span>{split.title}</span>
                               </span>
                             )}
                             {shareMeta?.globalEnabled && (
-                              <span
-                                className="px-1.5 py-0.5 rounded text-[9px] font-mono text-[var(--on-surface-variant)] bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/25 flex items-center gap-0.5 shrink-0"
-                                title="Global public link enabled"
-                              >
-                                <span className="material-symbols-outlined text-[10px]">public</span>
+                              <span className="px-1.5 py-0.5 rounded text-[10px] text-[var(--on-surface-variant)] bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/25 flex items-center gap-0.5 shrink-0">
+                                <span className="material-symbols-outlined text-[11px]">public</span>
                                 <span>Public</span>
                               </span>
                             )}
                           </div>
-                          <p className="font-mono text-xs text-[var(--on-surface-variant)] truncate">
-                            {new Date(d.created_at).toLocaleDateString()} • {otherPerson?.email}
+                          <p className="text-xs text-[var(--on-surface-variant)] truncate">
+                            <span className="font-mono tabular-nums">{new Date(d.created_at).toLocaleDateString()}</span> • {otherPerson?.email}
                           </p>
                         </div>
                       </Link>
-                      <div className="flex flex-col items-end gap-1">
+                      <div className="flex flex-col items-end gap-1 shrink-0">
                         <Chip
                           label={isPurged ? 'purged' : effectiveStatus}
                           variant={
@@ -607,7 +736,7 @@ function TransactionsPageContent() {
                           icon={isPurged ? 'admin_panel_settings' : undefined}
                         />
                         {dueDateInfo && effectiveStatus !== 'declined' && !isPurged && (
-                          <span className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
                             <span className="material-symbols-outlined text-[11px]">
                               {dueDateInfo.isOverdue ? 'warning' : 'event'}
                             </span>
@@ -616,36 +745,36 @@ function TransactionsPageContent() {
                         )}
                         {unverifiedCount > 0 && effectiveStatus === 'active' && !isPurged && (
                           <span
-                            className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold border flex items-center gap-1 ${
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
                               isLender
-                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 animate-pulse'
-                                : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 animate-pulse'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30'
                             }`}
                           >
                             <span className="material-symbols-outlined text-[11px]">
                               {isLender ? 'fact_check' : 'hourglass_top'}
                             </span>
-                            <span>{isLender ? 'Verify Payment' : 'Payment Pending Check'}</span>
+                            <span>{isLender ? 'Verify' : 'Pending Check'}</span>
                           </span>
                         )}
                       </div>
                     </div>
 
-                    <div className="mt-3 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between">
+                    <div className="mt-3 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2">
                       <div>
                         {isPurged ? (
-                          <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-600 dark:text-red-400">
+                          <span className="text-xs font-bold inline-flex items-center gap-1 text-red-700 dark:text-red-400">
                             <span className="material-symbols-outlined text-[14px]">admin_panel_settings</span>
-                            (Transaction purged by admin)
+                            Purged by admin
                           </span>
                         ) : d.status === 'declined' ? (
-                          <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-500 dark:text-red-400">
+                          <span className="text-xs font-bold inline-flex items-center gap-1 text-[var(--error)]">
                             <span className="material-symbols-outlined text-[14px]">block</span>
                             Declined
                           </span>
                         ) : (
                           <span
-                            className={`font-mono text-xs font-bold inline-flex items-center gap-1 ${
+                            className={`text-xs font-bold inline-flex items-center gap-1 ${
                               isLender ? 'text-[var(--secondary)]' : 'text-[var(--error)]'
                             }`}
                           >
@@ -655,26 +784,26 @@ function TransactionsPageContent() {
                             {isLender ? 'You Lent' : 'You Borrowed'}
                           </span>
                         )}
-                        <div className="font-mono text-[11px] text-[var(--on-surface-variant)] mt-0.5">
-                          Principal: {d.status === 'declined' || isPurged ? (
-                            <span className="line-through">{formatCurrency(d.principal, d.currency || currency)}</span>
-                          ) : (
-                            formatCurrency(d.principal, d.currency || currency)
-                          )} • {d.interest_type === 'none' ? '0%' : `${d.interest_rate}% ${d.interest_type}`}
+                        <div className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                          Principal:{' '}
+                          <span className={`font-mono tabular-nums ${d.status === 'declined' || isPurged ? 'line-through' : ''}`}>
+                            {formatCurrency(d.principal, d.currency || currency)}
+                          </span>{' '}
+                          • {d.interest_type === 'none' ? '0%' : `${d.interest_rate}% ${d.interest_type}`}
                         </div>
                       </div>
 
                       <div className="text-right">
-                        <span className="font-mono text-xs text-[var(--on-surface-variant)] block">
+                        <span className="text-[11px] text-[var(--on-surface-variant)] block">
                           Remaining
                         </span>
-                        <span className="font-mono font-bold text-base text-[var(--on-surface)]">
+                        <span className="font-mono tabular-nums font-bold text-base text-[var(--on-surface)]">
                           {isPurged ? (
-                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
+                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged
                             </span>
                           ) : d.status === 'declined' ? (
-                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
+                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Void
                             </span>
                           ) : (
@@ -684,7 +813,6 @@ function TransactionsPageContent() {
                       </div>
                     </div>
 
-                    {/* Notes preview */}
                     {(cleanNotes || d.counterparty_notes) && (
                       <div className="mt-2.5 pt-2 border-t border-[var(--outline-variant)]/10 text-xs space-y-1">
                         {cleanNotes && (
@@ -702,153 +830,123 @@ function TransactionsPageContent() {
                       </div>
                     )}
 
-                    <div className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-2">
+                    <div
+                      className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2 flex-wrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         {effectiveStatus === 'active' && !isPurged && unverifiedCount > 0 && isLender ? (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSelectedDebtForDetail(d);
-                            }}
-                            className="py-1 px-2.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-mono text-xs font-bold flex items-center gap-1 hover:bg-emerald-500/25"
+                            onClick={() => setSelectedDebtForDetail(d)}
+                            className="min-h-[40px] py-1.5 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-xs font-bold flex items-center gap-1 hover:bg-emerald-500/25 cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[14px]">fact_check</span>
+                            <span className="material-symbols-outlined text-[15px]">fact_check</span>
                             <span>Verify</span>
                           </button>
                         ) : effectiveStatus === 'active' && !isPurged && calc.currentBalance > 0 ? (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setActiveDebtForPayment({ debt: d, balance: calc.currentBalance });
-                            }}
-                            className="py-1 px-2.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold flex items-center gap-1 hover:opacity-90 shadow-xs"
+                            onClick={() => setActiveDebtForPayment({ debt: d, balance: calc.currentBalance })}
+                            className="min-h-[40px] py-1.5 px-3 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold flex items-center gap-1 hover:opacity-90 shadow-xs cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[14px]">{isLender ? 'add' : 'payments'}</span>
+                            <span className="material-symbols-outlined text-[15px]">{isLender ? 'add' : 'payments'}</span>
                             <span>{isLender ? 'Record Pay' : 'Pay'}</span>
                           </button>
                         ) : null}
 
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setSelectedDebtForNote(d);
-                          }}
-                          className="py-1 px-2.5 rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] font-mono text-xs flex items-center gap-1"
+                          onClick={() => setSelectedDebtForNote(d)}
+                          className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] text-xs font-semibold flex items-center gap-1 cursor-pointer"
                         >
-                          <span className="material-symbols-outlined text-[14px]">
+                          <span className="material-symbols-outlined text-[15px]">
                             {cleanNotes || d.counterparty_notes ? 'note' : 'add_comment'}
                           </span>
-                          <span>{cleanNotes || d.counterparty_notes ? 'Notes' : '+ Note'}</span>
+                          <span>{cleanNotes || d.counterparty_notes ? 'Notes' : 'Note'}</span>
                         </button>
 
                         <Link
                           href={`/directory/detail?id=${otherPerson?.id || d.id}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="py-1 px-2.5 rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-[var(--primary)] font-mono text-xs flex items-center gap-1"
+                          className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--primary)] text-xs font-semibold flex items-center gap-1"
                         >
                           <span>Ledger</span>
                         </Link>
                       </div>
 
-                      <span className="font-mono text-xs text-[var(--primary)] font-bold flex items-center gap-0.5">
-                        <span>Details</span>
-                        <span className="material-symbols-outlined text-[14px]">chevron_right</span>
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {isPurged && (
+                          <a
+                            href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
+                            className="min-h-[40px] py-1.5 px-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400 text-xs font-bold flex items-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-[14px]">mail</span>
+                            <span>Support</span>
+                          </a>
+                        )}
 
-                      {isPurged && (
-                        <a
-                          href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="py-1 px-2.5 rounded-lg border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 font-mono text-xs font-bold flex items-center gap-1 hover:bg-red-500/20 transition-colors"
-                          title="Contact support at support@satya-nayak.dev"
-                        >
-                          <span className="material-symbols-outlined text-[13px]">mail</span>
-                          <span>Support</span>
-                        </a>
-                      )}
-
-                      {d.status === 'declined' && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            handleDismissDeclinedDebt(d.id, d.hidden_by || []);
-                          }}
-                          className="py-1 px-2.5 rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-red-500 font-mono text-xs flex items-center gap-1"
-                          title="Dismiss from your view"
-                        >
-                          <span className="material-symbols-outlined text-[14px]">visibility_off</span>
-                          <span>Dismiss</span>
-                        </button>
-                      )}
+                        {d.status === 'declined' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
+                            className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-red-600 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[15px]">visibility_off</span>
+                            <span>Hide</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    {d.status === 'pending' && d.created_by !== currentUserId && (
-                      <div className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-mono text-amber-500 font-medium">Awaiting your approval</span>
+                    {isIncoming && (
+                      <div
+                        className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <span className="text-xs text-amber-700 dark:text-amber-400 font-medium">Awaiting your approval</span>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              handleAcceptDebt(d.id, 'active');
-                            }}
-                            className="px-3 py-1 bg-[var(--primary)] text-[var(--on-primary)] rounded-lg font-mono text-xs font-bold hover:opacity-90 shadow-sm"
+                            onClick={() => void handleAcceptDebt(d.id, 'declined')}
+                            className="min-h-[40px] px-3 py-1.5 border border-[var(--error)]/30 text-[var(--error)] rounded-xl text-xs font-bold hover:bg-[var(--error)]/10 cursor-pointer"
                           >
-                            Accept
+                            Decline
                           </button>
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (confirm('Decline this agreement?')) handleAcceptDebt(d.id, 'declined');
-                            }}
-                            className="px-2.5 py-1 border border-[var(--error)]/30 text-[var(--error)] rounded-lg font-mono text-xs font-bold hover:bg-[var(--error)]/10"
+                            onClick={() => void handleAcceptDebt(d.id, 'active')}
+                            className="min-h-[40px] px-3.5 py-1.5 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl text-xs font-bold hover:opacity-90 shadow-sm cursor-pointer"
                           >
-                            Decline
+                            Accept
                           </button>
                         </div>
                       </div>
                     )}
 
-                    {d.status === 'pending' && d.created_by === currentUserId && (
-                      <div className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2 flex-wrap">
-                        <span className="text-[11px] font-mono text-amber-500/90 flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[13px]">schedule</span>
+                    {isOutgoing && (
+                      <div
+                        className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2 flex-wrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <span className="text-xs text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[14px]">schedule</span>
                           <span>Awaiting acceptance</span>
                         </span>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setSelectedDebtForEdit(d);
-                            }}
-                            className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-500 border border-amber-500/30 rounded-lg font-mono text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            onClick={() => setSelectedDebtForEdit(d)}
+                            className="min-h-[40px] px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-400 border border-amber-500/30 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[14px]">edit</span>
+                            <span className="material-symbols-outlined text-[15px]">edit</span>
                             <span>Edit</span>
                           </button>
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              handleTakeBackDebt(d.id);
-                            }}
-                            className="px-2.5 py-1 border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 rounded-lg font-mono text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                            onClick={() => void handleTakeBackDebt(d.id)}
+                            className="min-h-[40px] px-3 py-1.5 border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer"
                           >
-                            <span className="material-symbols-outlined text-[14px]">undo</span>
+                            <span className="material-symbols-outlined text-[15px]">undo</span>
                             <span>Take Back</span>
                           </button>
                         </div>
@@ -859,19 +957,19 @@ function TransactionsPageContent() {
               })}
             </div>
 
-            {/* Desktop Table (>= md screens) */}
+            {/* Desktop Table (>= md) */}
             <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left font-body-md text-sm">
+              <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="border-b border-[var(--outline-variant)]/20 text-xs font-mono text-[var(--on-surface-variant)] uppercase tracking-wider">
-                    <th className="pb-3 font-semibold">Date</th>
-                    <th className="pb-3 font-semibold">Counterparty</th>
-                    <th className="pb-3 font-semibold">Type</th>
-                    <th className="pb-3 font-semibold">Principal</th>
-                    <th className="pb-3 font-semibold">Interest Rate</th>
-                    <th className="pb-3 font-semibold">Remaining</th>
-                    <th className="pb-3 font-semibold">Status</th>
-                    <th className="pb-3 font-semibold text-right">Details</th>
+                  <tr className="border-b border-[var(--outline-variant)]/20 text-xs text-[var(--on-surface-variant)] uppercase tracking-wider">
+                    <th className="pb-3 font-semibold pr-3">Date</th>
+                    <th className="pb-3 font-semibold pr-3">Counterparty</th>
+                    <th className="pb-3 font-semibold pr-3">Type</th>
+                    <th className="pb-3 font-semibold pr-3">Principal</th>
+                    <th className="pb-3 font-semibold pr-3">Rate</th>
+                    <th className="pb-3 font-semibold pr-3">Remaining</th>
+                    <th className="pb-3 font-semibold pr-3">Status</th>
+                    <th className="pb-3 font-semibold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--outline-variant)]/10">
@@ -890,12 +988,16 @@ function TransactionsPageContent() {
                     const split = parseSplitDetails(d);
                     const shareMeta = parseShareMetadata(d.notes);
                     const cleanNotes = getCleanDebtNotes(d.notes);
+                    const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
+                    const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
 
                     return (
                       <tr
                         key={d.id}
+                        tabIndex={0}
                         onClick={() => setSelectedDebtForDetail(d)}
-                        className={`transition-colors cursor-pointer ${
+                        onKeyDown={(e) => handleRowKeyDown(e, () => setSelectedDebtForDetail(d))}
+                        className={`transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)] ${
                           isPurged
                             ? 'bg-red-500/5 hover:bg-red-500/10'
                             : effectiveStatus === 'declined'
@@ -903,51 +1005,40 @@ function TransactionsPageContent() {
                             : 'hover:bg-[var(--surface-container-low)]/80'
                         }`}
                       >
-                        <td className="py-4 font-mono text-xs text-[var(--on-surface-variant)]">
+                        <td className="py-4 pr-3 font-mono tabular-nums text-xs text-[var(--on-surface-variant)] whitespace-nowrap">
                           {new Date(d.created_at).toLocaleDateString()}
                         </td>
 
-                        <td className="py-4">
+                        <td className="py-4 pr-3">
                           <Link
                             href={`/directory/detail?id=${otherPerson?.id || d.id}`}
                             onClick={(e) => e.stopPropagation()}
                             className="flex items-center gap-3 hover:opacity-90 group cursor-pointer"
-                            title={`View ${name}'s contact ledger`}
                           >
-                            <Avatar
-                              src={otherPerson?.avatar_url}
-                              name={name}
-                              size="sm"
-                            />
-                            <div>
+                            <Avatar src={otherPerson?.avatar_url} name={name} size="sm" />
+                            <div className="min-w-0">
                               <div className="font-semibold text-[var(--on-surface)] group-hover:text-[var(--primary)] group-hover:underline transition-colors flex items-center gap-1.5 flex-wrap">
                                 <span>{name}</span>
                                 {isPurged && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30 flex items-center gap-0.5"
-                                    title="Transaction purged by administrator"
-                                  >
-                                    <span className="material-symbols-outlined text-[10px]">admin_panel_settings</span>
-                                    <span>(Transaction purged by admin)</span>
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-500/15 text-red-700 dark:text-red-400 border border-red-500/30 flex items-center gap-0.5">
+                                    <span className="material-symbols-outlined text-[11px]">admin_panel_settings</span>
+                                    <span>Purged</span>
                                   </span>
                                 )}
                                 {split && (
-                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/20 flex items-center gap-1">
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/20 flex items-center gap-1">
                                     <span className="material-symbols-outlined text-[11px]">call_split</span>
                                     <span>{split.title}</span>
                                   </span>
                                 )}
                                 {shareMeta?.globalEnabled && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded text-[9px] font-mono text-[var(--on-surface-variant)] bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/25 flex items-center gap-0.5"
-                                    title="Global public link enabled"
-                                  >
-                                    <span className="material-symbols-outlined text-[10px]">public</span>
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] text-[var(--on-surface-variant)] bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/25 flex items-center gap-0.5">
+                                    <span className="material-symbols-outlined text-[11px]">public</span>
                                     <span>Public</span>
                                   </span>
                                 )}
                               </div>
-                              <div className="font-mono text-xs text-[var(--on-surface-variant)]">
+                              <div className="text-xs text-[var(--on-surface-variant)] truncate max-w-[260px]">
                                 {otherPerson?.email}
                               </div>
                               {(cleanNotes || d.counterparty_notes) && (
@@ -955,13 +1046,13 @@ function TransactionsPageContent() {
                                   {cleanNotes && (
                                     <div className="text-[11px] text-[var(--on-surface-variant)] truncate flex items-center gap-1">
                                       <span className="material-symbols-outlined text-[12px] text-[var(--primary)] shrink-0">edit_note</span>
-                                      <span className="truncate italic">"{cleanNotes}"</span>
+                                      <span className="truncate italic">&quot;{cleanNotes}&quot;</span>
                                     </div>
                                   )}
                                   {d.counterparty_notes && (
                                     <div className="text-[11px] text-[var(--on-surface-variant)] truncate flex items-center gap-1">
                                       <span className="material-symbols-outlined text-[12px] text-[var(--secondary)] shrink-0">quick_reference_all</span>
-                                      <span className="truncate italic">"{d.counterparty_notes}"</span>
+                                      <span className="truncate italic">&quot;{d.counterparty_notes}&quot;</span>
                                     </div>
                                   )}
                                 </div>
@@ -970,20 +1061,20 @@ function TransactionsPageContent() {
                           </Link>
                         </td>
 
-                        <td className="py-4">
+                        <td className="py-4 pr-3 whitespace-nowrap">
                           {isPurged ? (
-                            <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-600 dark:text-red-400">
+                            <span className="text-xs font-bold inline-flex items-center gap-1 text-red-700 dark:text-red-400">
                               <span className="material-symbols-outlined text-[14px]">admin_panel_settings</span>
                               Purged
                             </span>
                           ) : d.status === 'declined' ? (
-                            <span className="font-mono text-xs font-bold inline-flex items-center gap-1 text-red-500 dark:text-red-400">
+                            <span className="text-xs font-bold inline-flex items-center gap-1 text-[var(--error)]">
                               <span className="material-symbols-outlined text-[14px]">block</span>
                               Declined
                             </span>
                           ) : (
                             <span
-                              className={`font-mono text-xs font-bold inline-flex items-center gap-1 ${
+                              className={`text-xs font-bold inline-flex items-center gap-1 ${
                                 isLender ? 'text-[var(--secondary)]' : 'text-[var(--error)]'
                               }`}
                             >
@@ -995,27 +1086,29 @@ function TransactionsPageContent() {
                           )}
                         </td>
 
-                        <td className="py-4 font-mono font-medium text-xs text-[var(--on-surface)]">
-                          {d.status === 'declined' || isPurged ? (
-                            <span className="line-through text-on-surface-variant">
-                              {formatCurrency(d.principal, d.currency || currency)}
-                            </span>
+                        <td className="py-4 pr-3 font-mono tabular-nums font-medium text-xs text-[var(--on-surface)] whitespace-nowrap">
+                          <span className={d.status === 'declined' || isPurged ? 'line-through text-[var(--on-surface-variant)]' : ''}>
+                            {formatCurrency(d.principal, d.currency || currency)}
+                          </span>
+                        </td>
+
+                        <td className="py-4 pr-3 text-xs text-[var(--on-surface-variant)] whitespace-nowrap">
+                          {d.interest_type === 'none' ? (
+                            '0%'
                           ) : (
-                            formatCurrency(d.principal, d.currency || currency)
+                            <span>
+                              <span className="font-mono tabular-nums">{d.interest_rate}%</span> {d.interest_type}
+                            </span>
                           )}
                         </td>
 
-                        <td className="py-4 font-mono text-xs text-[var(--on-surface-variant)]">
-                          {d.interest_type === 'none' ? '0%' : `${d.interest_rate}% ${d.interest_type}`}
-                        </td>
-
-                        <td className="py-4 font-mono font-bold text-sm text-[var(--on-surface)]">
+                        <td className="py-4 pr-3 font-mono tabular-nums font-bold text-sm text-[var(--on-surface)] whitespace-nowrap">
                           {isPurged ? (
-                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
+                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged
                             </span>
                           ) : d.status === 'declined' ? (
-                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs font-mono">
+                            <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Void
                             </span>
                           ) : (
@@ -1023,7 +1116,7 @@ function TransactionsPageContent() {
                           )}
                         </td>
 
-                        <td className="py-4">
+                        <td className="py-4 pr-3">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <Chip
                               label={isPurged ? 'purged' : effectiveStatus}
@@ -1043,7 +1136,7 @@ function TransactionsPageContent() {
                               icon={isPurged ? 'admin_panel_settings' : undefined}
                             />
                             {dueDateInfo && effectiveStatus !== 'declined' && !isPurged && (
-                              <span className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
                                 <span className="material-symbols-outlined text-[11px]">
                                   {dueDateInfo.isOverdue ? 'warning' : 'event'}
                                 </span>
@@ -1052,16 +1145,16 @@ function TransactionsPageContent() {
                             )}
                             {unverifiedCount > 0 && effectiveStatus === 'active' && !isPurged && (
                               <span
-                                className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-bold border flex items-center gap-1 ${
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
                                   isLender
-                                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 animate-pulse'
-                                    : 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 animate-pulse'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30'
                                 }`}
                               >
                                 <span className="material-symbols-outlined text-[11px]">
                                   {isLender ? 'fact_check' : 'hourglass_top'}
                                 </span>
-                                <span>{isLender ? 'Verify Payment' : 'Payment Pending Check'}</span>
+                                <span>{isLender ? 'Verify' : 'Pending Check'}</span>
                               </span>
                             )}
                           </div>
@@ -1069,118 +1162,112 @@ function TransactionsPageContent() {
 
                         <td className="py-4 text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                            {/* Verify button if payments pending lender confirmation */}
                             {effectiveStatus === 'active' && !isPurged && unverifiedCount > 0 && isLender && (
                               <button
                                 type="button"
                                 onClick={() => setSelectedDebtForDetail(d)}
-                                className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap animate-pulse"
-                                title="Review and verify pending repayment receipt"
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
                               >
                                 <span className="material-symbols-outlined text-[14px]">fact_check</span>
                                 <span>Verify</span>
                               </button>
                             )}
 
-                            {/* Direct Pay / Record Repayment button */}
                             {effectiveStatus === 'active' && !isPurged && calc.currentBalance > 0 && (
                               <button
                                 type="button"
                                 onClick={() => setActiveDebtForPayment({ debt: d, balance: calc.currentBalance })}
-                                className="px-2.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] hover:opacity-90 font-mono text-xs font-bold transition-opacity flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
-                                title={isLender ? "Record repayment received" : "Record or report repayment"}
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] hover:opacity-90 text-xs font-bold transition-opacity flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
                               >
                                 <span className="material-symbols-outlined text-[14px]">{isLender ? 'add' : 'payments'}</span>
                                 <span>{isLender ? 'Record Pay' : 'Pay'}</span>
                               </button>
                             )}
 
-                            {/* Support Button for Purged Transactions */}
                             {isPurged && (
                               <a
                                 href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
-                                className="px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                title="Contact support at support@satya-nayak.dev"
+                                className="min-h-[34px] px-2.5 py-1 rounded-lg border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400 hover:bg-red-500/20 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
                               >
                                 <span className="material-symbols-outlined text-[14px]">mail</span>
                                 <span>Support</span>
                               </a>
                             )}
 
-                            {/* View Details Button */}
                             <button
                               type="button"
                               onClick={() => setSelectedDebtForDetail(d)}
-                              className="px-2.5 py-1.5 rounded-lg bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 text-[var(--primary)] font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                              title="View full debt logs, receipts, sharing and audit trail"
+                              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 text-[var(--primary)] text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
                             >
                               <span className="material-symbols-outlined text-[14px]">receipt_long</span>
                               <span>Details</span>
                             </button>
 
-                            {/* Two-sided Note Button */}
                             <button
                               type="button"
                               onClick={() => setSelectedDebtForNote(d)}
-                              className="p-1.5 rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors cursor-pointer"
+                              className="w-[34px] h-[34px] rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer"
                               title="View or edit 2-sided notes"
+                              aria-label="Edit notes"
                             >
-                              <span className="material-symbols-outlined text-[15px]">
+                              <span className="material-symbols-outlined text-[16px]">
                                 {d.notes || d.counterparty_notes ? 'note' : 'add_comment'}
                               </span>
                             </button>
 
-                            {/* Dismiss button for declined requests */}
                             {d.status === 'declined' && (
                               <button
                                 type="button"
-                                onClick={() => handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
-                                className="p-1.5 rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                                title="Dismiss from your view (persists in activity log audit trail)"
+                                onClick={() => void handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
+                                className="w-[34px] h-[34px] rounded-lg border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] hover:text-red-600 hover:bg-red-500/10 flex items-center justify-center transition-colors cursor-pointer"
+                                title="Hide from your view"
+                                aria-label="Hide declined entry"
                               >
-                                <span className="material-symbols-outlined text-[15px]">visibility_off</span>
+                                <span className="material-symbols-outlined text-[16px]">visibility_off</span>
                               </button>
                             )}
 
-                            {d.status === 'pending' && d.created_by !== currentUserId ? (
+                            {isIncoming ? (
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
-                                  onClick={() => handleAcceptDebt(d.id, 'active')}
-                                  className="px-2.5 py-1 bg-[var(--primary)] text-[var(--on-primary)] rounded-md font-mono text-xs font-bold hover:opacity-90 transition-opacity shadow-xs cursor-pointer"
+                                  type="button"
+                                  onClick={() => void handleAcceptDebt(d.id, 'active')}
+                                  className="min-h-[34px] px-2.5 py-1 bg-[var(--primary)] text-[var(--on-primary)] rounded-lg text-xs font-bold hover:opacity-90 transition-opacity shadow-xs cursor-pointer"
                                 >
                                   Accept
                                 </button>
                                 <button
-                                  onClick={() => {
-                                    if (confirm('Decline this agreement?')) handleAcceptDebt(d.id, 'declined');
-                                  }}
-                                  className="px-2 py-1 border border-[var(--error)]/30 text-[var(--error)] rounded-md font-mono text-xs font-bold hover:bg-[var(--error)]/10 cursor-pointer"
+                                  type="button"
+                                  onClick={() => void handleAcceptDebt(d.id, 'declined')}
+                                  className="min-h-[34px] px-2.5 py-1 border border-[var(--error)]/30 text-[var(--error)] rounded-lg text-xs font-bold hover:bg-[var(--error)]/10 cursor-pointer"
                                 >
                                   Decline
                                 </button>
                               </div>
-                            ) : d.status === 'pending' && d.created_by === currentUserId ? (
+                            ) : isOutgoing ? (
                               <div className="flex items-center justify-end gap-1.5">
                                 <button
                                   type="button"
+                                  onClick={() => void handleTakeBackDebt(d.id)}
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 border border-red-500/30 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                  title="Take back and cancel this pending transaction"
+                                >
+                                  <span className="material-symbols-outlined text-[13px]">undo</span>
+                                  <span>Take Back</span>
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => setSelectedDebtForEdit(d)}
-                                  className="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-500 border border-amber-500/30 font-mono text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer"
-                                  title="Edit pending agreement details"
+                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-400 border border-amber-500/30 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                 >
                                   <span className="material-symbols-outlined text-[13px]">edit</span>
                                   <span>Edit</span>
                                 </button>
-                                <Link
-                                  href={`/directory/detail?id=${otherPerson?.id || d.id}`}
-                                  className="font-mono text-xs text-[var(--on-surface-variant)] hover:text-[var(--primary)] hover:underline ml-1"
-                                >
-                                  Ledger
-                                </Link>
                               </div>
                             ) : (
                               <Link
                                 href={`/directory/detail?id=${otherPerson?.id || d.id}`}
-                                className="font-mono text-xs text-[var(--on-surface-variant)] hover:text-[var(--primary)] hover:underline ml-1"
+                                className="text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--primary)] hover:underline ml-1 whitespace-nowrap"
                               >
                                 Ledger
                               </Link>
@@ -1197,40 +1284,37 @@ function TransactionsPageContent() {
         )}
       </div>
 
-      {/* Counterparty Note Modal */}
+      {/* Modals */}
       {selectedDebtForNote && (
         <CounterpartyNoteModal
           isOpen={Boolean(selectedDebtForNote)}
           debt={selectedDebtForNote}
           currentUserId={currentUserId || ''}
           onClose={() => setSelectedDebtForNote(null)}
-          onNoteUpdated={fetchTransactions}
+          onNoteUpdated={() => void fetchTransactions()}
         />
       )}
 
-      {/* Detailed Debt History & Audit Trail Modal */}
-      {selectedDebtForDetail && (
+      {effectiveSelectedDebtForDetail && (
         <DebtDetailModal
-          isOpen={Boolean(selectedDebtForDetail)}
-          debt={selectedDebtForDetail}
+          isOpen={Boolean(effectiveSelectedDebtForDetail)}
+          debt={effectiveSelectedDebtForDetail}
           currentUserId={currentUserId || ''}
           currency={currency}
           onClose={handleCloseDetailModal}
-          onDebtUpdated={fetchTransactions}
+          onDebtUpdated={() => void fetchTransactions()}
         />
       )}
 
-      {/* Edit Pending Debt Modal */}
       {selectedDebtForEdit && (
         <EditPendingDebtModal
           isOpen={Boolean(selectedDebtForEdit)}
           debt={selectedDebtForEdit}
           onClose={() => setSelectedDebtForEdit(null)}
-          onDebtUpdated={fetchTransactions}
+          onDebtUpdated={() => void fetchTransactions()}
         />
       )}
 
-      {/* Direct Payment / Record Modal */}
       {activeDebtForPayment && (
         <PaymentModal
           isOpen={Boolean(activeDebtForPayment)}
@@ -1239,7 +1323,7 @@ function TransactionsPageContent() {
           onClose={() => setActiveDebtForPayment(null)}
           onPaymentRecorded={() => {
             setActiveDebtForPayment(null);
-            fetchTransactions();
+            void fetchTransactions();
           }}
         />
       )}

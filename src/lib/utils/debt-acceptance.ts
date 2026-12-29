@@ -31,7 +31,7 @@ export async function respondToDebtAgreement(
       if (!rpcErr && rpcRes && rpcRes.success) {
         rpcSuccess = true;
       }
-    } catch (_) {}
+    } catch {}
 
     // 2. Client fallback if RPC not present or fails
     if (!rpcSuccess) {
@@ -65,7 +65,7 @@ export async function respondToDebtAgreement(
           action: decision === 'active' ? 'debt_accepted' : 'debt_declined',
           details: { decision },
         });
-      } catch (_) {}
+      } catch {}
 
       // Manage mutual contacts
       if (debt.lender_id && debt.borrower_id && debt.lender_id !== debt.borrower_id) {
@@ -82,10 +82,10 @@ export async function respondToDebtAgreement(
               .from('contact_requests')
               .update({ status: 'accepted', responded_at: new Date().toISOString() })
               .or(
-                `and(sender_id.eq.${debt.lender_id},recipient_id.eq.${debt.borrower_id}),and(sender_id.eq.${debt.borrower_id},recipient_id.eq.${debt.lender_id})`
+                `and(sender_id.eq.${debt.lender_id},receiver_id.eq.${debt.borrower_id}),and(sender_id.eq.${debt.borrower_id},receiver_id.eq.${debt.lender_id})`
               )
               .eq('status', 'pending');
-          } catch (_) {}
+          } catch {}
         } else {
           // Check if other active/settled debts exist
           const { data: existingActive } = await supabase
@@ -119,7 +119,7 @@ export async function respondToDebtAgreement(
     }
 
     return { success: true, status: decision };
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Error responding to debt agreement:', err);
     throw err;
   }
@@ -142,7 +142,7 @@ export async function cancelPendingDebt(
       if (!rpcErr && rpcRes && rpcRes.success) {
         rpcSuccess = true;
       }
-    } catch (_) {}
+    } catch {}
 
     // 2. Client fallback
     if (!rpcSuccess) {
@@ -203,7 +203,7 @@ export async function cancelPendingDebt(
               timestamp: new Date().toISOString(),
             },
           });
-        } catch (_) {}
+        } catch {}
       }
     }
 
@@ -215,7 +215,7 @@ export async function cancelPendingDebt(
     }
 
     return { success: true };
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('Error cancelling pending debt:', err);
     throw err;
   }

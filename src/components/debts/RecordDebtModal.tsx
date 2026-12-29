@@ -1,14 +1,17 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId, useMemo } from 'react';
 import { Modal } from '../ui/Modal';
 import { createClient } from '@/lib/supabase/client';
-import { Contact, Profile } from '@/lib/types/database';
-import { formatCurrency, SUPPORTED_CURRENCIES } from '@/lib/utils/currency';
-import { projectDebtGrowth, round2, calculateDebtBalance } from '@/lib/utils/interest';
-import { findProfileByIdentifier, searchProfiles } from '@/lib/utils/profile-lookup';
-import { checkDebtRequestCooldown, sendConnectRequestToUser, invalidateCooldownCache, type CooldownCheckResult } from '@/lib/utils/debt-cooldown';
-import { sendNotificationEmail } from '@/lib/utils/email-notifier';
+import { formatCurrency, SUPPORTED_CURRENCIES, CURRENCY_SYMBOLS } from '@/lib/utils/currency';
+import { projectDebtGrowth, round2, calculateDebtBalance, isDebtPurgedByAdmin } from '@/lib/utils/interest';
+import { resolveContactForDebt, searchMyContacts } from '@/lib/utils/profile-lookup';
+import {
+  checkDebtRequestCooldown,
+  sendConnectRequestToUser,
+  invalidateCooldownCache,
+  type CooldownCheckResult,
+} from '@/lib/utils/debt-cooldown';
 import { PhoneInput } from '../ui/PhoneInput';
 import { Avatar } from '../ui/Avatar';
 import {
@@ -18,6 +21,10 @@ import {
 } from '@/lib/utils/trust-score';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
 import { getLedgerCache, invalidateLedgerCache } from '@/lib/stores/ledger-store';
+import { useToast } from '@/components/ui/ToastProvider';
+import type { Debt, Payment } from '@/lib/types/database';
+
+const SYSTEM_PURGED_USER_ID = '00000000-0000-0000-0000-000000000001';
 
 export interface PersonOption {
   id: string;
@@ -25,7 +32,7 @@ export interface PersonOption {
   email: string;
   phone?: string | null;
   avatar_url?: string | null;
-  isPlatformUser?: boolean;
+  isShadow?: boolean;
   trustScore?: number;
   trustRating?: string;
 }
@@ -39,11 +46,61 @@ export interface RecordDebtModalProps {
   onSwitchToSplit?: () => void;
 }
 
-// Module-level hot caches for 0ms frame-0 rendering
+interface RawProfileJoin {
+  id: string;
+  email: string;
+  full_name: string | null;
+  phone: string | null;
+  avatar_url: string | null;
+  is_shadow?: boolean;
+  is_purged?: boolean;
+  is_isolated?: boolean;
+  is_verified?: boolean;
+}
+
+interface RawContactJoin {
+  contact_id: string;
+  nickname: string | null;
+  profile: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RawDebtJoin {
+  id: string;
+  status: Debt['status'];
+  principal: number;
+  due_date: string | null;
+  settled_at: string | null;
+  created_by: string | null;
+  notes: string | null;
+  lender_id: string;
+  borrower_id: string;
+  lender: RawProfileJoin | RawProfileJoin[] | null;
+  borrower: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+// Module-level hot caches for instant frame-0 rendering (purged on sign-out)
 let cachedPeopleList: PersonOption[] = [];
 let cachedPeopleTimestamp = 0;
 let cachedIsolationStatus: { userId: string; isIsolated: boolean; timestamp: number } | null = null;
-const platformSearchCache = new Map<string, PersonOption[]>();
+const ownContactSearchCache = new Map<string, PersonOption[]>();
+
+function resetPeopleCacheTimestamp() {
+  cachedPeopleTimestamp = 0;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('debtsync:clear_memory_caches', () => {
+    cachedPeopleList = [];
+    cachedPeopleTimestamp = 0;
+    cachedIsolationStatus = null;
+    ownContactSearchCache.clear();
+  });
+}
+
+function unwrapProfile(p: RawProfileJoin | RawProfileJoin[] | null | undefined): RawProfileJoin | null {
+  if (!p) return null;
+  return Array.isArray(p) ? p[0] || null : p;
+}
 
 function getInitialPeople(preselected?: PersonOption | null): PersonOption[] {
   const map = new Map<string, PersonOption>();
@@ -70,18 +127,17 @@ function getInitialPeople(preselected?: PersonOption | null): PersonOption[] {
     const ledger = getLedgerCache();
     if (ledger?.people && ledger.people.length > 0) {
       for (const p of ledger.people) {
-        if (!map.has(p.id)) {
-          const srv = getCachedServerTrustScore(p.id);
-          map.set(p.id, {
-            id: p.id,
-            name: p.name || p.full_name || p.email || 'Contact',
-            email: p.email || '',
-            phone: p.phone || null,
-            avatar_url: p.avatarUrl || p.avatar_url || null,
-            trustScore: srv ? srv.score : p.trustScore,
-            trustRating: srv ? srv.rating : p.trustRating,
-          });
-        }
+        if (!p.id || p.id === SYSTEM_PURGED_USER_ID || map.has(p.id)) continue;
+        const srv = getCachedServerTrustScore(p.id);
+        map.set(p.id, {
+          id: p.id,
+          name: p.name || p.full_name || p.email || 'Friend',
+          email: p.email || '',
+          phone: p.phone || null,
+          avatar_url: p.avatarUrl || p.avatar_url || null,
+          trustScore: srv ? srv.score : p.trustScore,
+          trustRating: srv ? srv.rating : p.trustRating,
+        });
       }
     }
   }
@@ -96,38 +152,73 @@ export function RecordDebtModal({
   preselectedPerson,
   onSwitchToSplit,
 }: RecordDebtModalProps) {
-  const supabase = createClient();
+  if (!isOpen) return null;
 
-  // Form states initialized instantly from cache and props
+  return (
+    <RecordDebtModalContent
+      key={preselectedPerson?.id ?? preselectedContactId ?? 'new'}
+      onClose={onClose}
+      onDebtCreated={onDebtCreated}
+      preselectedContactId={preselectedContactId}
+      preselectedPerson={preselectedPerson}
+      onSwitchToSplit={onSwitchToSplit}
+    />
+  );
+}
+
+function RecordDebtModalContent({
+  onClose,
+  onDebtCreated,
+  preselectedContactId,
+  preselectedPerson,
+  onSwitchToSplit,
+}: Omit<RecordDebtModalProps, 'isOpen'>) {
+  const isOpen = true;
+  const supabase = useMemo(() => createClient(), []);
+  const { toast } = useToast();
+  const idPrefix = useId();
+
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+
+  // People selection & search (strictly caller's own contacts & own private shadows)
   const [people, setPeople] = useState<PersonOption[]>(() => getInitialPeople(preselectedPerson));
   const [selectedPersonId, setSelectedPersonId] = useState<string>(
     () => preselectedContactId || (preselectedPerson ? preselectedPerson.id : '')
   );
   const [personSearch, setPersonSearch] = useState('');
-  const [platformSearchResults, setPlatformSearchResults] = useState<PersonOption[]>([]);
-  const [isSearchingPlatform, setIsSearchingPlatform] = useState(false);
+  const [searchState, setSearchState] = useState<{
+    key: string;
+    results: PersonOption[];
+  }>({ key: '', results: [] });
+
+  // Inline "Add New Friend" state (Email OR Phone)
+  const [isAddingNewPerson, setIsAddingNewPerson] = useState(false);
   const [newPersonName, setNewPersonName] = useState('');
   const [newPersonEmail, setNewPersonEmail] = useState('');
   const [newPersonPhone, setNewPersonPhone] = useState('');
   const [defaultCountryCode, setDefaultCountryCode] = useState('+91');
-  const [isAddingNewPerson, setIsAddingNewPerson] = useState(false);
 
-  // Anti-harassment cooldown & connection gate states
+  // Cooldown & isolation state
   const [cooldown, setCooldown] = useState<CooldownCheckResult | null>(null);
   const [checkingCooldown, setCheckingCooldown] = useState(false);
   const [isSendingConnectRequest, setIsSendingConnectRequest] = useState(false);
   const [connectSuccessMessage, setConnectSuccessMessage] = useState('');
   const [isCurrentUserIsolated, setIsCurrentUserIsolated] = useState(false);
 
-  // Numeric states backed by clean strings to avoid leading zero bugs and support 2 decimal places
-  const [principalStr, setPrincipalStr] = useState<string>('1500');
-  const [principal, setPrincipal] = useState<number>(1500);
+  // Monetary & loan fields — start empty with big hero input
+  const [principalStr, setPrincipalStr] = useState<string>('');
+  const [principal, setPrincipal] = useState<number>(0);
   const [currency, setCurrency] = useState('inr');
-  const [direction, setDirection] = useState<'lent' | 'borrowed'>('lent'); // lent = current user is lender
+  const [direction, setDirection] = useState<'lent' | 'borrowed'>('lent');
+
+  // Interest accordion (collapsed by default when interestType === 'none')
   const [interestType, setInterestType] = useState<'none' | 'simple' | 'compound'>('none');
   const [interestRateStr, setInterestRateStr] = useState<string>('0.00');
   const [interestRate, setInterestRate] = useState<number>(0);
   const [compoundFreq, setCompoundFreq] = useState<'daily' | 'weekly' | 'monthly' | 'yearly'>('monthly');
+  const [isTermsOpen, setIsTermsOpen] = useState(false);
+
+  // Dates & notes
   const [transactionDate, setTransactionDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [dueDate, setDueDate] = useState('');
   const [notes, setNotes] = useState('');
@@ -135,32 +226,26 @@ export function RecordDebtModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  // Synchronize recipient state whenever modal opens or preselected props change
-  useEffect(() => {
-    if (!isOpen) return;
-
+  const resetFormFields = () => {
+    setPrincipalStr('');
+    setPrincipal(0);
+    setDirection('lent');
+    setTransactionDate(new Date().toISOString().split('T')[0]);
+    setDueDate('');
+    setNotes('');
+    setNewPersonName('');
+    setNewPersonEmail('');
+    setNewPersonPhone('');
+    setIsAddingNewPerson(false);
+    setPersonSearch('');
+    setSearchState({ key: '', results: [] });
+    setError('');
     setConnectSuccessMessage('');
-    if (preselectedPerson) {
-      setSelectedPersonId(preselectedPerson.id);
-      setIsAddingNewPerson(false);
-      setPersonSearch('');
-      setPeople((prev) => {
-        if (prev.some((p) => p.id === preselectedPerson.id)) return prev;
-        return [preselectedPerson, ...prev];
-      });
-    } else if (preselectedContactId) {
-      setSelectedPersonId(preselectedContactId);
-      setIsAddingNewPerson(false);
-      setPersonSearch('');
-    } else {
-      setSelectedPersonId('');
-      setPersonSearch('');
-      setIsAddingNewPerson(false);
-    }
-  }, [isOpen, preselectedContactId, preselectedPerson]);
+  };
 
   // Verify anti-harassment cooldown when selected contact changes
   useEffect(() => {
+    let cancelled = false;
     async function verifyCooldown() {
       const targetId = selectedPersonId;
       setConnectSuccessMessage('');
@@ -171,70 +256,98 @@ export function RecordDebtModal({
       setCheckingCooldown(true);
       try {
         const res = await checkDebtRequestCooldown(supabase, targetId);
-        setCooldown(res);
+        if (!cancelled) setCooldown(res);
       } catch (err) {
         console.error('Failed to verify debt request cooldown:', err);
       } finally {
-        setCheckingCooldown(false);
+        if (!cancelled) setCheckingCooldown(false);
       }
     }
 
     if (isOpen) {
       verifyCooldown();
     }
+    return () => {
+      cancelled = true;
+    };
   }, [selectedPersonId, isAddingNewPerson, isOpen, supabase]);
 
-  const handleSendConnectRequest = async () => {
-    if (!selectedPersonId) return;
-    setIsSendingConnectRequest(true);
-    setError('');
-    try {
-      const res = await sendConnectRequestToUser(supabase, selectedPersonId);
-      if (!res.success) {
-        throw new Error(res.error || 'Failed to send connection request');
-      }
-      setConnectSuccessMessage('Connection request sent! Once they accept in Notifications, you can record transactions together.');
-      invalidateCooldownCache(selectedPersonId);
-      const updated = await checkDebtRequestCooldown(supabase, selectedPersonId);
-      setCooldown(updated);
-    } catch (err: any) {
-      setError(err.message || 'Failed to send connection request');
-    } finally {
-      setIsSendingConnectRequest(false);
-    }
-  };
-
-  // Load contacts and counterparties with background revalidation
+  // Load contacts, settings, and isolation status
   useEffect(() => {
     if (!isOpen) return;
+    let cancelled = false;
 
     async function loadContacts() {
       const user = await getCurrentUserFast(supabase);
-      // Load user_settings default preferences
+      if (!user || cancelled) return;
+      setCurrentUserId(user.id);
+
+      // Apply local defaults first for instant responsiveness
+      let resolvedInterestType: 'none' | 'simple' | 'compound' = 'none';
+      let resolvedInterestRate = 0;
+      let resolvedCompoundFreq: 'daily' | 'weekly' | 'monthly' | 'yearly' = 'monthly';
+
+      if (typeof window !== 'undefined') {
+        const savedCode = localStorage.getItem('debtsync_default_country_code');
+        if (savedCode) setDefaultCountryCode(savedCode);
+
+        const savedType = localStorage.getItem('debtsync_default_interest_type') as
+          | 'none'
+          | 'simple'
+          | 'compound'
+          | null;
+        const savedRate = localStorage.getItem('debtsync_default_interest_rate');
+        const savedFreq = localStorage.getItem('debtsync_default_compound_freq') as
+          | 'daily'
+          | 'weekly'
+          | 'monthly'
+          | 'yearly'
+          | null;
+
+        if (savedType) {
+          resolvedInterestType = savedType;
+          const r = savedRate ? parseFloat(savedRate) : 0;
+          resolvedInterestRate = savedType !== 'none' && !isNaN(r) ? Math.min(500, Math.max(0, r)) : 0;
+          if (savedFreq) resolvedCompoundFreq = savedFreq;
+        }
+      }
+
+      // Fetch authoritative user_settings
       try {
         const { data: userSettings } = await supabase
           .from('user_settings')
-          .select('default_currency, default_country_code, default_interest_type, default_interest_rate, default_compound_freq')
+          .select(
+            'default_currency, default_country_code, default_interest_type, default_interest_rate, default_compound_freq'
+          )
           .eq('user_id', user.id)
-          .single();
+          .maybeSingle();
 
-        if (userSettings?.default_currency) setCurrency(userSettings.default_currency);
-        if (userSettings?.default_country_code) setDefaultCountryCode(userSettings.default_country_code);
-        if (userSettings?.default_interest_type) {
-          setInterestType(userSettings.default_interest_type as any);
-          if (userSettings.default_interest_type !== 'none' && userSettings.default_interest_rate !== undefined && userSettings.default_interest_rate !== null) {
+        if (!cancelled && userSettings) {
+          if (userSettings.default_currency) setCurrency(userSettings.default_currency);
+          if (userSettings.default_country_code) setDefaultCountryCode(userSettings.default_country_code);
+          if (userSettings.default_interest_type) {
+            resolvedInterestType = userSettings.default_interest_type as 'none' | 'simple' | 'compound';
             const r = Number(userSettings.default_interest_rate);
-            setInterestRate(isNaN(r) ? 0 : r);
-            setInterestRateStr(isNaN(r) ? '0.00' : r.toFixed(2));
-          } else if (userSettings.default_interest_type === 'none') {
-            setInterestRate(0);
-            setInterestRateStr('0.00');
+            resolvedInterestRate =
+              resolvedInterestType !== 'none' && !isNaN(r) ? Math.min(500, Math.max(0, r)) : 0;
           }
           if (userSettings.default_compound_freq) {
-            setCompoundFreq(userSettings.default_compound_freq as any);
+            resolvedCompoundFreq = userSettings.default_compound_freq as
+              | 'daily'
+              | 'weekly'
+              | 'monthly'
+              | 'yearly';
           }
         }
-      } catch (_) {}
+      } catch {}
+
+      if (!cancelled) {
+        setInterestType(resolvedInterestType);
+        setInterestRate(resolvedInterestRate);
+        setInterestRateStr(resolvedInterestRate > 0 ? resolvedInterestRate.toFixed(2) : '0.00');
+        setCompoundFreq(resolvedCompoundFreq);
+        setIsTermsOpen(resolvedInterestType !== 'none' && resolvedInterestRate > 0);
+      }
 
       // Check cached isolation status (60s TTL)
       if (
@@ -242,19 +355,19 @@ export function RecordDebtModal({
         cachedIsolationStatus.userId === user.id &&
         Date.now() - cachedIsolationStatus.timestamp < 60_000
       ) {
-        setIsCurrentUserIsolated(cachedIsolationStatus.isIsolated);
+        if (!cancelled) setIsCurrentUserIsolated(cachedIsolationStatus.isIsolated);
       } else {
         const { data: myProf } = await supabase
           .from('profiles')
           .select('is_isolated')
           .eq('id', user.id)
-          .single();
+          .maybeSingle();
         const isolated = Boolean(myProf?.is_isolated);
         cachedIsolationStatus = { userId: user.id, isIsolated: isolated, timestamp: Date.now() };
-        setIsCurrentUserIsolated(isolated);
+        if (!cancelled) setIsCurrentUserIsolated(isolated);
       }
 
-      // If cache is fresh within 30s, keep current contacts and skip heavy roundtrips
+      // Keep fresh cache within 30s
       if (cachedPeopleList.length > 0 && Date.now() - cachedPeopleTimestamp < 30_000) {
         return;
       }
@@ -262,96 +375,91 @@ export function RecordDebtModal({
       const peopleMap = new Map<string, PersonOption>();
       const profileFlagsMap = new Map<string, { isIsolated?: boolean; isVerified?: boolean }>();
 
-      // Fetch contacts and debts concurrently
       const [contactDataRes, debtDataRes] = await Promise.all([
         supabase
           .from('contacts')
           .select(`
             contact_id, nickname,
-            profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, avatar_url, is_purged, is_isolated, is_verified)
+            profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, avatar_url, is_shadow, is_purged, is_isolated, is_verified)
           `)
           .eq('owner_id', user.id),
         supabase
           .from('debts')
           .select(`
-            id, status, principal, due_date, settled_at, created_by, notes, purged_by_admin,
+            id, status, principal, due_date, settled_at, created_by, notes,
             lender_id, borrower_id,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, phone, avatar_url, is_purged, is_isolated, is_verified),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, phone, avatar_url, is_purged, is_isolated, is_verified)
+            lender:profiles!debts_lender_id_fkey(id, email, full_name, phone, avatar_url, is_shadow, is_purged, is_isolated, is_verified),
+            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, phone, avatar_url, is_shadow, is_purged, is_isolated, is_verified)
           `)
           .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
           .neq('status', 'declined'),
       ]);
 
-      const contactData = contactDataRes.data;
-      const debtData = debtDataRes.data;
+      const contactData = (contactDataRes.data || []) as unknown as RawContactJoin[];
+      const debtData = (debtDataRes.data || []) as unknown as RawDebtJoin[];
 
-      // 1. Map contacts
-      if (contactData) {
-        for (const c of contactData as any[]) {
-          if (
-            c.profile &&
-            c.contact_id !== '00000000-0000-0000-0000-000000000001' &&
-            !c.profile.is_purged
-          ) {
-            profileFlagsMap.set(c.contact_id, {
-              isIsolated: Boolean(c.profile.is_isolated),
-              isVerified: Boolean(c.profile.is_verified),
+      for (const c of contactData) {
+        const prof = unwrapProfile(c.profile);
+        if (prof && c.contact_id !== SYSTEM_PURGED_USER_ID && !prof.is_purged) {
+          profileFlagsMap.set(c.contact_id, {
+            isIsolated: Boolean(prof.is_isolated),
+            isVerified: Boolean(prof.is_verified),
+          });
+          peopleMap.set(c.contact_id, {
+            id: c.contact_id,
+            name: c.nickname || prof.full_name || prof.email,
+            email: prof.email,
+            phone: prof.phone,
+            avatar_url: prof.avatar_url,
+            isShadow: Boolean(prof.is_shadow),
+          });
+        }
+      }
+
+      for (const d of debtData) {
+        if (d.status === 'purged' || isDebtPurgedByAdmin({ status: d.status, lender_id: d.lender_id, borrower_id: d.borrower_id, notes: d.notes })) {
+          continue;
+        }
+        const isLender = d.lender_id === user.id;
+        const otherParty = unwrapProfile(isLender ? d.borrower : d.lender);
+        if (
+          otherParty &&
+          otherParty.id !== SYSTEM_PURGED_USER_ID &&
+          otherParty.id !== user.id &&
+          !otherParty.is_purged
+        ) {
+          if (!profileFlagsMap.has(otherParty.id)) {
+            profileFlagsMap.set(otherParty.id, {
+              isIsolated: Boolean(otherParty.is_isolated),
+              isVerified: Boolean(otherParty.is_verified),
             });
-            peopleMap.set(c.contact_id, {
-              id: c.contact_id,
-              name: c.nickname || c.profile.full_name || c.profile.email,
-              email: c.profile.email,
-              phone: c.profile.phone,
-              avatar_url: c.profile.avatar_url,
+          }
+          if (!peopleMap.has(otherParty.id)) {
+            peopleMap.set(otherParty.id, {
+              id: otherParty.id,
+              name: otherParty.full_name || otherParty.email,
+              email: otherParty.email,
+              phone: otherParty.phone,
+              avatar_url: otherParty.avatar_url,
+              isShadow: Boolean(otherParty.is_shadow),
             });
           }
         }
       }
 
-      // 2. Map existing counterparties
-      if (debtData) {
-        for (const d of debtData as any[]) {
-          const isLender = d.lender_id === user.id;
-          const otherParty = isLender ? d.borrower : d.lender;
-          if (
-            otherParty &&
-            otherParty.id !== '00000000-0000-0000-0000-000000000001' &&
-            !otherParty.is_purged
-          ) {
-            if (!profileFlagsMap.has(otherParty.id)) {
-              profileFlagsMap.set(otherParty.id, {
-                isIsolated: Boolean(otherParty.is_isolated),
-                isVerified: Boolean(otherParty.is_verified),
-              });
-            }
-            if (!peopleMap.has(otherParty.id)) {
-              peopleMap.set(otherParty.id, {
-                id: otherParty.id,
-                name: otherParty.full_name || otherParty.email,
-                email: otherParty.email,
-                phone: otherParty.phone,
-                avatar_url: otherParty.avatar_url,
-              });
-            }
-          }
-        }
-      }
-
-      // 3. If preselected was passed, ensure they are present in the map
       if (preselectedPerson && !peopleMap.has(preselectedPerson.id)) {
         peopleMap.set(preselectedPerson.id, preselectedPerson);
       } else if (preselectedContactId && !peopleMap.has(preselectedContactId)) {
         const { data: profile } = await supabase
           .from('profiles')
-          .select('id, email, full_name, phone, avatar_url, is_isolated, is_verified')
+          .select('id, email, full_name, phone, avatar_url, is_shadow, is_isolated, is_verified')
           .eq('id', preselectedContactId)
-          .single();
+          .maybeSingle();
 
-        if (profile) {
+        if (profile && profile.id !== SYSTEM_PURGED_USER_ID) {
           profileFlagsMap.set(profile.id, {
-            isIsolated: Boolean((profile as any).is_isolated),
-            isVerified: Boolean((profile as any).is_verified),
+            isIsolated: Boolean(profile.is_isolated),
+            isVerified: Boolean(profile.is_verified),
           });
           peopleMap.set(profile.id, {
             id: profile.id,
@@ -359,13 +467,14 @@ export function RecordDebtModal({
             email: profile.email,
             phone: profile.phone,
             avatar_url: profile.avatar_url,
+            isShadow: Boolean(profile.is_shadow),
           });
         }
       }
 
       const peopleList = Array.from(peopleMap.values());
-      const allFetchedDebts = (debtData as any[]) || [];
-      const cachedPayments = getLedgerCache()?.payments || [];
+      const cachedPayments: Payment[] = (getLedgerCache()?.payments as Payment[]) || [];
+      const debtRowsForTrust = debtData as unknown as Debt[];
 
       for (const p of peopleList) {
         const cachedSrv = getCachedServerTrustScore(p.id);
@@ -373,21 +482,20 @@ export function RecordDebtModal({
           p.trustScore = cachedSrv.score;
           p.trustRating = cachedSrv.rating;
         } else {
-          const pDebts = allFetchedDebts.filter((d: any) => d.lender_id === p.id || d.borrower_id === p.id);
-          const pDebtIds = new Set(pDebts.map((d: any) => d.id));
-          const pPayments = cachedPayments.filter((pm: any) => pDebtIds.has(pm.debt_id));
+          const pDebts = debtRowsForTrust.filter((d) => d.lender_id === p.id || d.borrower_id === p.id);
+          const pDebtIds = new Set(pDebts.map((d) => d.id));
+          const pPayments = cachedPayments.filter((pm) => pDebtIds.has(pm.debt_id));
           const trust = calculateTrustScore(pDebts, pPayments, p.id, profileFlagsMap.get(p.id));
           p.trustScore = trust.score;
           p.trustRating = trust.rating;
         }
       }
 
-      // Sync authoritative server-provided global scores in batch
       if (peopleList.length > 0) {
         const batchScores = await fetchBatchServerTrustScores(
           supabase,
           peopleList.map((p) => p.id),
-          allFetchedDebts as any,
+          debtRowsForTrust,
           cachedPayments
         );
         for (const p of peopleList) {
@@ -401,116 +509,116 @@ export function RecordDebtModal({
       cachedPeopleList = peopleList;
       cachedPeopleTimestamp = Date.now();
 
-      setPeople((prev) => {
-        const map = new Map<string, PersonOption>();
-        for (const p of peopleList) map.set(p.id, p);
-        for (const p of prev) {
-          if (!map.has(p.id)) map.set(p.id, p);
-        }
-        return Array.from(map.values());
-      });
+      if (!cancelled) {
+        setPeople((prev) => {
+          const map = new Map<string, PersonOption>();
+          for (const p of peopleList) map.set(p.id, p);
+          for (const p of prev) {
+            if (!map.has(p.id)) map.set(p.id, p);
+          }
+          return Array.from(map.values());
+        });
 
-      if (preselectedPerson) {
-        setSelectedPersonId(preselectedPerson.id);
-      } else if (preselectedContactId) {
-        setSelectedPersonId(preselectedContactId);
+        if (preselectedPerson) {
+          setSelectedPersonId(preselectedPerson.id);
+        } else if (preselectedContactId) {
+          setSelectedPersonId(preselectedContactId);
+        }
       }
     }
 
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('debtsync_default_country_code');
-      if (saved) setDefaultCountryCode(saved);
-
-      const savedType = localStorage.getItem('debtsync_default_interest_type') as ('none' | 'simple' | 'compound') | null;
-      const savedRate = localStorage.getItem('debtsync_default_interest_rate');
-      const savedFreq = localStorage.getItem('debtsync_default_compound_freq') as ('daily' | 'weekly' | 'monthly' | 'yearly') | null;
-
-      if (savedType) {
-        setInterestType(savedType);
-        if (savedType !== 'none') {
-          const rateNum = savedRate ? parseFloat(savedRate) : 0;
-          setInterestRate(isNaN(rateNum) ? 0 : rateNum);
-          setInterestRateStr(isNaN(rateNum) ? '0.00' : rateNum.toFixed(2));
-        } else {
-          setInterestRate(0);
-          setInterestRateStr('0.00');
-        }
-        if (savedFreq) setCompoundFreq(savedFreq);
-      } else {
-        setInterestType('none');
-        setInterestRate(0);
-        setInterestRateStr('0.00');
-      }
-    }
     loadContacts();
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, preselectedContactId, preselectedPerson, supabase]);
 
-  // Live platform profile search with debouncing & in-memory cache
+  const trimmedSearchTerm = personSearch.trim();
+  const searchCacheKey =
+    currentUserId && trimmedSearchTerm.length >= 2
+      ? `${currentUserId}:${trimmedSearchTerm.toLowerCase()}`
+      : '';
+  const cachedSearchResults = searchCacheKey ? ownContactSearchCache.get(searchCacheKey) : undefined;
+  const extraSearchResults = !searchCacheKey
+    ? []
+    : cachedSearchResults ?? (searchState.key === searchCacheKey ? searchState.results : []);
+  const isSearchingContacts = Boolean(
+    searchCacheKey && !cachedSearchResults && searchState.key !== searchCacheKey
+  );
+
+  // Privacy-safe search strictly across caller's own contacts & own private shadows
   useEffect(() => {
-    const term = personSearch.trim();
-    if (term.length < 2) {
-      setPlatformSearchResults([]);
-      setIsSearchingPlatform(false);
-      return;
-    }
+    if (!searchCacheKey || cachedSearchResults || !currentUserId) return;
 
-    const cleanLower = term.toLowerCase();
-    if (platformSearchCache.has(cleanLower)) {
-      setPlatformSearchResults(platformSearchCache.get(cleanLower)!);
-      setIsSearchingPlatform(false);
-      return;
-    }
-
+    let cancelled = false;
     const timer = setTimeout(async () => {
-      setIsSearchingPlatform(true);
       try {
-        const found = await searchProfiles(term, 5);
-        const newResults: PersonOption[] = [];
+        const found = await searchMyContacts(currentUserId, trimmedSearchTerm, 6);
+        const mapped: PersonOption[] = [];
         for (const p of found) {
+          if (p.id === SYSTEM_PURGED_USER_ID || p.is_purged) continue;
           if (!people.some((existing) => existing.id === p.id)) {
             const cachedSrv = getCachedServerTrustScore(p.id);
-            newResults.push({
+            mapped.push({
               id: p.id,
               name: p.full_name || p.email,
               email: p.email,
               phone: p.phone,
               avatar_url: p.avatar_url,
-              isPlatformUser: true,
+              isShadow: Boolean(p.is_shadow),
               trustScore: cachedSrv ? cachedSrv.score : undefined,
               trustRating: cachedSrv ? cachedSrv.rating : undefined,
             });
           }
         }
-        if (newResults.length > 0) {
-          const batchScores = await fetchBatchServerTrustScores(
-            supabase,
-            newResults.map((r) => r.id)
-          );
-          for (const r of newResults) {
-            if (batchScores[r.id]) {
-              r.trustScore = batchScores[r.id].score;
-              r.trustRating = batchScores[r.id].rating;
-            }
-          }
-        }
-        platformSearchCache.set(cleanLower, newResults);
-        setPlatformSearchResults(newResults);
+        ownContactSearchCache.set(searchCacheKey, mapped);
+        if (!cancelled) setSearchState({ key: searchCacheKey, results: mapped });
       } catch (err) {
-        console.error('Failed to search platform profiles:', err);
-      } finally {
-        setIsSearchingPlatform(false);
+        console.warn('Personal contact search notice:', err);
+        if (!cancelled) setSearchState({ key: searchCacheKey, results: [] });
       }
     }, 200);
 
-    return () => clearTimeout(timer);
-  }, [personSearch, people, supabase]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [searchCacheKey, cachedSearchResults, currentUserId, trimmedSearchTerm, people]);
 
-  // Handlers to eliminate leading-zero typing glitches
+  const handleSendConnectRequest = async () => {
+    if (!selectedPersonId) return;
+    setIsSendingConnectRequest(true);
+    setError('');
+    try {
+      const res = await sendConnectRequestToUser(supabase, selectedPersonId);
+      if (!res.success) {
+        throw new Error(res.error || 'Failed to send connection request');
+      }
+      setConnectSuccessMessage(
+        'Connection request sent! Once they accept in Notifications, you can record transactions together.'
+      );
+      toast.success('Connection request sent.');
+      invalidateCooldownCache(selectedPersonId);
+      const updated = await checkDebtRequestCooldown(supabase, selectedPersonId);
+      setCooldown(updated);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to send connection request';
+      setError(msg);
+    } finally {
+      setIsSendingConnectRequest(false);
+    }
+  };
+
   const handlePrincipalChange = (val: string) => {
-    // Strip leading zeros if followed by another digit, e.g. "05" -> "5"
-    const sanitized = val.replace(/^0+(?=\d)/, '');
+    const cleaned = val.replace(/[^\d.]/g, '');
+    const parts = cleaned.split('.');
+    let sanitized = parts.length > 2 ? `${parts[0]}.${parts.slice(1).join('')}` : cleaned;
+    if (parts.length === 2 && parts[1].length > 2) {
+      sanitized = `${parts[0]}.${parts[1].slice(0, 2)}`;
+    }
+    sanitized = sanitized.replace(/^0+(?=\d)/, '');
     setPrincipalStr(sanitized);
-    setPrincipal(parseFloat(sanitized) || 0);
+    setPrincipal(Math.max(0, parseFloat(sanitized) || 0));
   };
 
   const handleInterestRateChange = (val: string) => {
@@ -524,52 +632,81 @@ export function RecordDebtModal({
     }
   };
 
-  const filteredPeople = people.filter((p) => {
-    if (!personSearch.trim()) return true;
-    const s = personSearch.toLowerCase();
-    return (
-      p.name?.toLowerCase().includes(s) ||
-      p.email?.toLowerCase().includes(s) ||
-      p.phone?.includes(s)
+  const filteredPeople = useMemo(() => {
+    const s = personSearch.trim().toLowerCase();
+    if (!s) return people;
+    return people.filter(
+      (p) =>
+        p.name?.toLowerCase().includes(s) ||
+        p.email?.toLowerCase().includes(s) ||
+        p.phone?.includes(s)
     );
-  });
+  }, [people, personSearch]);
 
   const selectedPerson = selectedPersonId
     ? people.find((p) => p.id === selectedPersonId) ||
-      platformSearchResults.find((p) => p.id === selectedPersonId) ||
-      (preselectedPerson && preselectedPerson.id === selectedPersonId
-        ? preselectedPerson
-        : undefined)
+      extraSearchResults.find((p) => p.id === selectedPersonId) ||
+      (preselectedPerson && preselectedPerson.id === selectedPersonId ? preselectedPerson : undefined)
     : undefined;
 
-  // Projected growth preview (12 months)
-  const projection = projectDebtGrowth(
-    Number(principal) || 0,
-    interestType,
-    interestType === 'none' ? 0 : Number(interestRate) || 0,
-    compoundFreq,
-    12
+  const effectiveRate = interestType === 'none' ? 0 : Number(interestRate) || 0;
+  const projection = useMemo(
+    () => projectDebtGrowth(Number(principal) || 0, interestType, effectiveRate, compoundFreq, 12),
+    [principal, interestType, effectiveRate, compoundFreq]
   );
   const finalProjection = projection[projection.length - 1] || { total: principal, interest: 0 };
 
-  // Calculate elapsed days & backdated accrued interest from origination date to today
   const now = new Date();
-  const originationDate = transactionDate ? new Date(transactionDate + 'T12:00:00Z') : now;
+  const originationDate = transactionDate ? new Date(`${transactionDate}T12:00:00Z`) : now;
   const daysElapsed = Math.max(
     0,
     Math.floor((now.getTime() - originationDate.getTime()) / (1000 * 60 * 60 * 24))
   );
 
-  const backdatedDebtMock: any = {
+  const backdatedDebtMock: Debt = {
+    id: 'preview',
+    created_by: currentUserId,
+    lender_id: currentUserId || '',
+    borrower_id: selectedPersonId || '',
     principal: round2(Number(principal) || 0),
     currency,
     interest_type: interestType,
-    interest_rate: interestType === 'none' ? null : round2(Number(interestRate)),
+    interest_rate: interestType === 'none' ? null : round2(effectiveRate),
     compound_freq: interestType === 'compound' ? compoundFreq : null,
     status: 'active',
+    notes: null,
+    accepted_at: originationDate.toISOString(),
     created_at: originationDate.toISOString(),
+    settled_at: null,
   };
   const backdatedCalc = calculateDebtBalance(backdatedDebtMock, [], now);
+
+  const currencySymbol = CURRENCY_SYMBOLS[currency.toLowerCase()] || currency.toUpperCase();
+
+  const renderTrustBadge = (score?: number, rating?: string, compact = false) => {
+    if (score === undefined) return null;
+    const isNew = score === -1;
+    return (
+      <span
+        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums font-semibold border shrink-0 ${
+          isNew
+            ? 'bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] border-[var(--outline-variant)]/30'
+            : 'bg-[var(--surface-container-high)] text-[var(--primary)] border-[var(--outline-variant)]/25'
+        }`}
+        title={isNew ? 'New contact — no history yet' : `Trust Score: ${score} (${rating || 'Good'})`}
+      >
+        <span className="material-symbols-outlined text-[11px]">
+          {isNew ? 'fiber_new' : 'verified_user'}
+        </span>
+        <span className={compact ? 'font-sans' : ''}>{isNew ? 'New' : score}</span>
+      </span>
+    );
+  };
+
+  const handleClose = () => {
+    resetFormFields();
+    onClose();
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -578,151 +715,110 @@ export function RecordDebtModal({
 
     try {
       const user = await getCurrentUserFast(supabase);
-      if (!user) throw new Error('User not logged in');
+      if (!user) throw new Error('You must be signed in to record a transaction.');
 
       if (isCurrentUserIsolated) {
-        setError('Your account is quarantined in security isolation. Transaction recording is restricted.');
-        setLoading(false);
-        return;
+        throw new Error('Your account is currently restricted. Recording new transactions is disabled.');
+      }
+
+      const numericPrincipal = round2(Number(principal));
+      if (!Number.isFinite(numericPrincipal) || numericPrincipal <= 0) {
+        throw new Error('Please enter a valid amount greater than zero.');
       }
 
       let targetUserId = selectedPersonId || '';
-      let createdGhostEmail: string | null = null;
-      let createdGhostName: string | null = null;
 
-      // If user wants to add a new person inline
       if (isAddingNewPerson) {
+        const cleanName = newPersonName.trim();
+        const cleanEmail = newPersonEmail.trim().toLowerCase();
         const cleanPhone = newPersonPhone.trim();
         const phoneDigits = cleanPhone.replace(/[^\d]/g, '');
-        if (!cleanPhone || phoneDigits.length < 7) {
-          throw new Error('Primary phone number is compulsory when creating a new counterparty.');
+
+        if (!cleanName) {
+          throw new Error('Please enter your friend’s name.');
+        }
+        if (!cleanEmail && phoneDigits.length < 7) {
+          throw new Error('Please provide either a valid email address or a phone number.');
+        }
+        if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          throw new Error('Please enter a valid email address.');
+        }
+        if (cleanPhone && phoneDigits.length < 7) {
+          throw new Error('Please enter a valid phone number.');
         }
 
-        const targetEmail = newPersonEmail.trim().toLowerCase();
-        const targetPhone = cleanPhone;
-
-        // Check if profile exists across primary email, secondary emails, or phone
-        let existingProfile = targetEmail ? await findProfileByIdentifier(targetEmail) : null;
-        if (!existingProfile && targetPhone) {
-          existingProfile = await findProfileByIdentifier(targetPhone);
-        }
-
-        if (existingProfile) {
-          targetUserId = existingProfile.id;
-        } else {
-          // Create ghost / shadow profile
-          const shadowId = crypto.randomUUID();
-          const fallbackEmail = targetEmail || `${targetPhone.replace(/[^\d]/g, '')}@phone.debtsync.local`;
-          const finalName = newPersonName.trim() || (targetEmail ? targetEmail.split('@')[0] : targetPhone);
-          createdGhostEmail = targetEmail || null;
-          createdGhostName = finalName;
-          const { error: shadowError } = await supabase.from('profiles').insert({
-            id: shadowId,
-            email: fallbackEmail,
-            full_name: finalName,
-            phone: targetPhone || null,
-            is_shadow: true,
-          });
-          if (shadowError) throw shadowError;
-          targetUserId = shadowId;
-        }
+        const resolved = await resolveContactForDebt({
+          fullName: cleanName,
+          email: cleanEmail || undefined,
+          phone: cleanPhone || undefined,
+        });
+        targetUserId = resolved.profileId;
+        ownContactSearchCache.clear();
       }
 
       if (!targetUserId) {
-        throw new Error('Please select or add a recipient');
+        throw new Error('Please select a friend or add a new contact.');
       }
 
-      // Check anti-harassment cooldown before submitting
       const cooldownCheck = await checkDebtRequestCooldown(supabase, targetUserId);
       if (!cooldownCheck.allowed) {
         throw new Error(
           cooldownCheck.message ||
-          `Request cooldown active: This contact previously declined your requests. Please wait ${cooldownCheck.cooldownRemainingFormatted || 'the cooldown period'} before sending another request.`
+            'This contact previously declined your request. Please connect with them before sending a new request.'
         );
       }
 
       const lenderId = direction === 'lent' ? user.id : targetUserId;
       const borrowerId = direction === 'lent' ? targetUserId : user.id;
+      const clampedRate =
+        interestType === 'none' ? null : round2(Math.min(500, Math.max(0, Number(interestRate) || 0)));
 
-      // Create debt
       const { data: debt, error: debtError } = await supabase
         .from('debts')
         .insert({
           created_by: user.id,
           lender_id: lenderId,
           borrower_id: borrowerId,
-          principal: round2(Number(principal)),
+          principal: numericPrincipal,
           currency,
           interest_type: interestType,
-          interest_rate: interestType === 'none' ? null : round2(Number(interestRate)),
+          interest_rate: clampedRate,
           compound_freq: interestType === 'compound' ? compoundFreq : null,
-          status: 'pending', // pending approval from other party
-          due_date: dueDate ? new Date(dueDate).toISOString() : null,
+          status: 'pending',
+          due_date: dueDate ? `${dueDate}T12:00:00Z` : null,
           created_at: originationDate.toISOString(),
           notes: notes.trim() || null,
         })
-        .select()
+        .select('id')
         .single();
 
-      if (debtError) throw debtError;
+      if (debtError || !debt) throw debtError || new Error('Failed to create transaction.');
 
-      // Privacy: We do NOT insert into contacts here!
-      // Contacts are only created mutually upon explicit acceptance by the counterparty.
-
-      // Create activity log
       await supabase.from('activity_log').insert({
         user_id: user.id,
         debt_id: debt.id,
         action: 'debt_created',
         details: {
-          principal,
+          principal: numericPrincipal,
           currency,
           direction,
           interest_type: interestType,
-          interest_rate: interestRate,
+          interest_rate: clampedRate ?? 0,
         },
       });
-      // Send email notification to counterparty if they have an email
-      if (isAddingNewPerson && createdGhostEmail && !createdGhostEmail.endsWith('@phone.debtsync.local')) {
-        sendNotificationEmail({
-          type: 'ghost_account_invite',
-          recipientEmail: createdGhostEmail,
-          recipientName: createdGhostName || 'New Member',
-          senderName: user.user_metadata?.full_name || user.email || 'A DebtSync user',
-          amount: round2(Number(principal)),
-          currency,
-          notes: notes.trim() || undefined,
-          debtId: debt.id,
-        });
-      } else if (!isAddingNewPerson && targetUserId) {
-        const targetPerson = people.find((p) => p.id === targetUserId);
-        if (targetPerson?.email && !targetPerson.email.endsWith('@phone.debtsync.local')) {
-          sendNotificationEmail({
-            type: 'debt_recorded',
-            recipientEmail: targetPerson.email,
-            recipientName: targetPerson.name,
-            senderName: user.user_metadata?.full_name || user.email || 'A DebtSync user',
-            amount: round2(Number(principal)),
-            currency,
-            notes: notes.trim() || undefined,
-            debtId: debt.id,
-          });
-        }
-      }
 
-      setNewPersonName('');
-      setNewPersonEmail('');
-      setNewPersonPhone('');
-      setDueDate('');
-      setIsAddingNewPerson(false);
       invalidateCooldownCache(targetUserId);
       invalidateLedgerCache();
-      cachedPeopleTimestamp = 0;
+      resetPeopleCacheTimestamp();
+      toast.success('Transaction request sent!');
+      resetFormFields();
       onDebtCreated?.();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       onClose();
-    } catch (err: any) {
-      setError(err.message || 'Failed to record debt');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to record transaction.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -731,20 +827,20 @@ export function RecordDebtModal({
   return (
     <Modal
       isOpen={isOpen}
-      onClose={onClose}
-      title="Record New Debt"
-      subtitle="Create a transparent record for a new transaction"
+      onClose={handleClose}
+      title="New Transaction"
+      subtitle="Record money you lent or borrowed with a friend"
       maxWidth="max-w-3xl"
     >
-      <form onSubmit={handleSubmit} className="space-y-6">
-        {/* Tab Switcher: Single vs Split Bill */}
+      <form onSubmit={handleSubmit} className="space-y-5 font-sans">
+        {/* Mode Switcher: Single vs Split Bill */}
         <div className="flex bg-[var(--surface-container-low)] p-1 rounded-xl border border-[var(--outline-variant)]/25">
           <button
             type="button"
-            className="flex-1 py-1.5 px-3 rounded-lg text-xs font-mono font-bold bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs transition-all flex items-center justify-center gap-1.5"
+            className="flex-1 min-h-[40px] py-2 px-3 rounded-lg text-xs font-semibold bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs transition-all flex items-center justify-center gap-1.5"
           >
             <span className="material-symbols-outlined text-[16px]">person</span>
-            <span>Single Transaction</span>
+            <span>One-on-One</span>
           </button>
           <button
             type="button"
@@ -753,18 +849,18 @@ export function RecordDebtModal({
                 onSwitchToSplit();
               } else {
                 window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'));
-                onClose();
+                handleClose();
               }
             }}
-            className="flex-1 py-1.5 px-3 rounded-lg text-xs font-mono font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+            className="flex-1 min-h-[40px] py-2 px-3 rounded-lg text-xs font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <span className="material-symbols-outlined text-[16px]">call_split</span>
-            <span>Split Bill</span>
+            <span>Split a Bill</span>
           </button>
         </div>
 
         {error && (
-          <div className="p-3.5 rounded-xl bg-red-500/10 text-[var(--error)] text-xs font-mono border border-[var(--error)]/25 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="p-3.5 rounded-xl bg-red-500/10 text-[var(--error)] text-xs border border-[var(--error)]/25 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div className="flex items-start gap-2">
               <span className="material-symbols-outlined text-[16px] shrink-0 mt-0.5">error</span>
               <span>{error}</span>
@@ -778,41 +874,39 @@ export function RecordDebtModal({
                   })
                 );
               }}
-              className="inline-flex items-center gap-1 text-[11px] font-mono font-bold text-[var(--error)] hover:underline cursor-pointer shrink-0 self-end sm:self-auto bg-red-500/10 px-2 py-1 rounded-lg"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--error)] hover:underline cursor-pointer shrink-0 self-end sm:self-auto bg-red-500/10 px-2.5 py-1.5 rounded-lg"
             >
               <span className="material-symbols-outlined text-[14px]">warning</span>
-              <span>Report this issue</span>
+              <span>Report Issue</span>
             </button>
           </div>
         )}
 
         {isCurrentUserIsolated && (
           <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 space-y-1">
-            <div className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider">
+            <div className="flex items-center gap-2 text-xs font-bold">
               <span className="material-symbols-outlined text-[18px]">security</span>
-              <span>Account Quarantined by Administrator</span>
+              <span>Account Restricted</span>
             </div>
             <p className="text-xs leading-relaxed">
-              Your account is currently placed in security isolation by a platform administrator. Recording new debt agreements is restricted.
+              Your account is currently placed in security review. Recording new transactions is temporarily disabled.
             </p>
           </div>
         )}
 
         {connectSuccessMessage && (
-          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 space-y-1">
-            <div className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider">
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 space-y-1">
+            <div className="flex items-center gap-2 text-xs font-bold">
               <span className="material-symbols-outlined text-[18px]">check_circle</span>
               <span>Connection Request Sent</span>
             </div>
-            <p className="text-xs leading-relaxed">
-              {connectSuccessMessage}
-            </p>
+            <p className="text-xs leading-relaxed">{connectSuccessMessage}</p>
           </div>
         )}
 
         {cooldown && !cooldown.allowed && (
-          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 space-y-2">
-            <div className="flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider">
+          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-bold">
               <span className="material-symbols-outlined text-[18px]">
                 {cooldown.requiresConnection
                   ? cooldown.contactRequestStatus === 'pending'
@@ -828,45 +922,120 @@ export function RecordDebtModal({
                     ? 'Connection Request Pending'
                     : cooldown.contactRequestStatus === 'declined'
                     ? 'Connection Restricted'
-                    : 'Connection Required Before Transacting'
-                  : 'Anti-Harassment Protection Active'}
+                    : 'Connect First to Transact'
+                  : 'Request Cooldown Active'}
               </span>
             </div>
             <p className="text-xs leading-relaxed">
-              {cooldown.message || (
-                cooldown.requiresConnection
-                  ? 'This counterparty previously declined your transaction. To prevent spam and respect boundaries, you must connect with them first before sending new transaction proposals.'
-                  : `This contact declined your previous requests. New requests to this contact are paused.`
-              )}
+              {cooldown.message ||
+                'This contact previously declined your request. Please connect with them before sending a new proposal.'}
             </p>
-            {cooldown.requiresConnection && (!cooldown.contactRequestStatus || cooldown.contactRequestStatus === 'none') && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  onClick={handleSendConnectRequest}
-                  disabled={isSendingConnectRequest}
-                  className="px-3.5 py-2 rounded-lg bg-amber-600 text-white dark:bg-amber-500 dark:text-black font-mono text-xs font-bold hover:opacity-90 active:scale-95 transition-all flex items-center gap-1.5 shadow-sm disabled:opacity-50"
-                >
-                  <span className="material-symbols-outlined text-[16px]">
-                    {isSendingConnectRequest ? 'sync' : 'person_add'}
-                  </span>
-                  <span>
-                    {isSendingConnectRequest ? 'Sending Request...' : 'Send Connection Request'}
-                  </span>
-                </button>
-              </div>
-            )}
+            {cooldown.requiresConnection &&
+              (!cooldown.contactRequestStatus || cooldown.contactRequestStatus === 'none') && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={handleSendConnectRequest}
+                    disabled={isSendingConnectRequest}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-600 text-white dark:bg-amber-500 dark:text-black text-xs font-bold hover:opacity-90 active:scale-95 transition-all flex items-center gap-1.5 shadow-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">
+                      {isSendingConnectRequest ? 'sync' : 'person_add'}
+                    </span>
+                    <span>
+                      {isSendingConnectRequest ? 'Sending Request...' : 'Send Connection Request'}
+                    </span>
+                  </button>
+                </div>
+              )}
           </div>
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Left Inputs Column */}
           <div className="lg:col-span-7 space-y-5">
-            {/* Select / Add Person */}
-            <div>
-              <div className="flex justify-between items-center mb-1.5">
-                <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)]">
-                  Counterparty
+            {/* Hero Amount Input + Currency */}
+            <div className="p-4 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`${idPrefix}-amount`}
+                  className="text-xs font-semibold text-[var(--on-surface-variant)]"
+                >
+                  Amount
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <label htmlFor={`${idPrefix}-currency`} className="sr-only">
+                    Currency
+                  </label>
+                  <select
+                    id={`${idPrefix}-currency`}
+                    value={currency}
+                    onChange={(e) => setCurrency(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-xs font-mono font-semibold uppercase outline-none focus:border-[var(--primary)] cursor-pointer"
+                  >
+                    {SUPPORTED_CURRENCIES.map((curr) => (
+                      <option key={curr.code} value={curr.code}>
+                        {curr.code.toUpperCase()} ({curr.symbol})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-baseline gap-2">
+                <span className="font-mono text-2xl sm:text-3xl font-bold text-[var(--on-surface-variant)] select-none">
+                  {currencySymbol.trim()}
+                </span>
+                <input
+                  id={`${idPrefix}-amount`}
+                  type="text"
+                  inputMode="decimal"
+                  value={principalStr}
+                  placeholder="0.00"
+                  onChange={(e) => handlePrincipalChange(e.target.value)}
+                  required
+                  className="amount-hero-input w-full bg-transparent text-[var(--on-surface)] font-mono tabular-nums text-4xl sm:text-5xl font-bold outline-none placeholder:text-[var(--outline)]/50"
+                />
+              </div>
+
+              {/* Direction Toggle */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--surface-container)] rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setDirection('lent')}
+                  className={`min-h-[40px] py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    direction === 'lent'
+                      ? 'bg-[var(--surface-container-lowest)] text-emerald-700 dark:text-emerald-400 shadow-xs'
+                      : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[16px]">arrow_upward</span>
+                  <span>I Lent Money</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setDirection('borrowed')}
+                  className={`min-h-[40px] py-2 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    direction === 'borrowed'
+                      ? 'bg-[var(--surface-container-lowest)] text-[var(--error)] shadow-xs'
+                      : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[16px]">arrow_downward</span>
+                  <span>I Borrowed</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Friend / Contact Selection */}
+            <div className="space-y-2">
+              <div className="flex justify-between items-center">
+                <label
+                  htmlFor={isAddingNewPerson ? `${idPrefix}-new-name` : `${idPrefix}-friend-search`}
+                  className="text-xs font-semibold text-[var(--on-surface-variant)]"
+                >
+                  Friend / Contact
                 </label>
                 {!isAddingNewPerson ? (
                   <button
@@ -874,116 +1043,111 @@ export function RecordDebtModal({
                     onClick={() => {
                       setIsAddingNewPerson(true);
                       setSelectedPersonId('');
-                      if (personSearch.includes('@')) {
-                        setNewPersonEmail(personSearch);
-                      } else if (/^\+?\d+$/.test(personSearch.trim())) {
-                        setNewPersonPhone(personSearch);
-                      } else if (personSearch.trim()) {
-                        setNewPersonName(personSearch);
+                      const trimmed = personSearch.trim();
+                      if (trimmed.includes('@')) {
+                        setNewPersonEmail(trimmed);
+                      } else if (/^\+?[\d\s-]{6,}$/.test(trimmed)) {
+                        setNewPersonPhone(trimmed);
+                      } else if (trimmed) {
+                        setNewPersonName(trimmed);
                       }
                     }}
-                    className="text-xs text-[var(--primary)] font-bold hover:underline flex items-center gap-1"
+                    className="text-xs text-[var(--primary)] font-semibold hover:underline flex items-center gap-1 cursor-pointer"
                   >
-                    <span className="material-symbols-outlined text-[14px]">person_add</span>
-                    <span>+ New Person (Ghost)</span>
+                    <span className="material-symbols-outlined text-[15px]">person_add</span>
+                    <span>+ Add New Friend</span>
                   </button>
                 ) : (
                   <button
                     type="button"
                     onClick={() => setIsAddingNewPerson(false)}
-                    className="text-xs text-[var(--primary)] font-bold hover:underline flex items-center gap-1"
+                    className="text-xs text-[var(--primary)] font-semibold hover:underline flex items-center gap-1 cursor-pointer"
                   >
-                    <span className="material-symbols-outlined text-[14px]">arrow_back</span>
-                    <span>Select Existing</span>
+                    <span className="material-symbols-outlined text-[15px]">arrow_back</span>
+                    <span>Choose Existing</span>
                   </button>
                 )}
               </div>
 
               {isAddingNewPerson ? (
-                <div className="space-y-3 p-3.5 bg-[var(--surface-container-low)] rounded-xl border border-[var(--outline-variant)]/30">
-                  <div className="flex items-center gap-2 text-xs font-mono text-[var(--on-surface-variant)] pb-1 border-b border-[var(--outline-variant)]/15">
-                    <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">person_pin</span>
-                    <span className="font-bold uppercase tracking-wider">New Person / Ghost Account</span>
+                <div className="space-y-3 p-4 bg-[var(--surface-container-low)] rounded-xl border border-[var(--outline-variant)]/30">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--on-surface)] pb-2 border-b border-[var(--outline-variant)]/15">
+                    <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
+                      person_add
+                    </span>
+                    <span>Add New Friend</span>
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-mono text-[var(--on-surface-variant)] mb-1">
-                      Full Name <span className="text-[var(--error)]">*</span>
+                    <label
+                      htmlFor={`${idPrefix}-new-name`}
+                      className="block text-xs font-medium text-[var(--on-surface-variant)] mb-1"
+                    >
+                      Name <span className="text-[var(--error)]">*</span>
                     </label>
                     <input
+                      id={`${idPrefix}-new-name`}
                       type="text"
                       placeholder="e.g. Sarah Jenkins"
                       value={newPersonName}
                       onChange={(e) => setNewPersonName(e.target.value)}
                       required
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)]"
+                      className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)]"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-mono text-[var(--on-surface-variant)] mb-1">
-                      Email Address <span className="text-[var(--outline)]">(Optional - invites them if known)</span>
+                    <label
+                      htmlFor={`${idPrefix}-new-email`}
+                      className="block text-xs font-medium text-[var(--on-surface-variant)] mb-1"
+                    >
+                      Email Address{' '}
+                      <span className="text-[var(--outline)] font-normal">(email or phone required)</span>
                     </label>
                     <input
+                      id={`${idPrefix}-new-email`}
                       type="email"
-                      placeholder="e.g. sarah@example.com (leave blank if unknown)"
+                      placeholder="e.g. sarah@example.com"
                       value={newPersonEmail}
                       onChange={(e) => setNewPersonEmail(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)]"
+                      className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)]"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-mono text-[var(--on-surface-variant)] mb-1">
-                      Phone Number <span className="text-[var(--error)]">* (Compulsory primary contact)</span>
+                    <label
+                      htmlFor={`${idPrefix}-new-phone`}
+                      className="block text-xs font-medium text-[var(--on-surface-variant)] mb-1"
+                    >
+                      Phone Number{' '}
+                      <span className="text-[var(--outline)] font-normal">(email or phone required)</span>
                     </label>
                     <PhoneInput
+                      id={`${idPrefix}-new-phone`}
                       value={newPersonPhone}
                       onChange={setNewPersonPhone}
                       defaultCountryCode={defaultCountryCode}
-                      placeholder="Primary phone number"
-                      required
+                      placeholder="Optional if email provided"
                     />
                   </div>
 
-                  <p className="text-[11px] text-[var(--on-surface-variant)]/80 leading-relaxed bg-[var(--surface)] p-2 rounded-lg border border-[var(--outline-variant)]/20">
-                    <span className="font-bold text-[var(--on-surface)]">Note:</span> If email is unknown, we will track this person by their phone number. A claimable ghost account will be created.
+                  <p className="text-xs text-[var(--on-surface-variant)] leading-relaxed bg-[var(--surface)] p-2.5 rounded-lg border border-[var(--outline-variant)]/20">
+                    Provide an email address, a phone number, or both. Your friend can view and accept once they join DebtSync.
                   </p>
                 </div>
               ) : selectedPerson ? (
-                <div className="p-3 bg-[var(--surface-container-low)] rounded-xl border border-[var(--primary)]/30 flex items-center justify-between">
+                <div className="p-3 bg-[var(--surface-container-low)] rounded-xl border border-[var(--primary)]/35 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-3 min-w-0">
                     <Avatar name={selectedPerson.name} src={selectedPerson.avatar_url} size="md" />
                     <div className="min-w-0">
                       <div className="font-semibold text-sm text-[var(--on-surface)] flex items-center gap-1.5 truncate">
                         <span className="truncate">{selectedPerson.name}</span>
-                        {selectedPerson.isPlatformUser && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] shrink-0">
-                            Registered
-                          </span>
-                        )}
-                        {selectedPerson.trustScore !== undefined && (
-                          <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border shrink-0 ${
-                              selectedPerson.trustScore === -1
-                                ? 'bg-[var(--surface-container-high)] text-[var(--outline)] border-[var(--outline-variant)]/30'
-                                : 'bg-[var(--surface-container-high)] text-[var(--primary)] border-[var(--outline-variant)]/20'
-                            }`}
-                            title={
-                              selectedPerson.trustScore === -1
-                                ? 'Network Trust Score: -1 (No Score / No History)'
-                                : `Network Trust Score: ${selectedPerson.trustScore} (${selectedPerson.trustRating || 'Good'})`
-                            }
-                          >
-                            <span className="material-symbols-outlined text-[12px]">
-                              {selectedPerson.trustScore === -1 ? 'history_toggle_off' : 'verified_user'}
-                            </span>
-                            <span>{selectedPerson.trustScore === -1 ? '-1 (No Score)' : selectedPerson.trustScore}</span>
-                          </span>
-                        )}
+                        {renderTrustBadge(selectedPerson.trustScore, selectedPerson.trustRating, selectedPerson.trustScore === -1)}
                       </div>
                       <div className="text-xs text-[var(--on-surface-variant)] truncate">
-                        {selectedPerson.email || selectedPerson.phone || 'Contact'}
+                        {selectedPerson.email && !selectedPerson.email.endsWith('@phone.debtsync.local')
+                          ? selectedPerson.email
+                          : selectedPerson.phone || 'Contact'}
                       </div>
                     </div>
                   </div>
@@ -994,7 +1158,7 @@ export function RecordDebtModal({
                       setSelectedPersonId('');
                       setPersonSearch('');
                     }}
-                    className="px-2.5 py-1 text-xs font-mono font-semibold rounded-lg bg-[var(--surface)] text-[var(--primary)] border border-[var(--outline-variant)]/30 hover:bg-[var(--surface-container-high)] shrink-0 ml-2"
+                    className="min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--surface)] text-[var(--primary)] border border-[var(--outline-variant)]/35 hover:bg-[var(--surface-container-high)] shrink-0 cursor-pointer"
                   >
                     Change
                   </button>
@@ -1002,24 +1166,24 @@ export function RecordDebtModal({
               ) : (
                 <div className="space-y-2">
                   <div className="relative">
-                    <span className="material-symbols-outlined absolute left-3 top-2.5 text-[16px] text-[var(--on-surface-variant)]">
+                    <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[var(--on-surface-variant)]">
                       search
                     </span>
                     <input
+                      id={`${idPrefix}-friend-search`}
                       type="text"
-                      placeholder="Search by name, email, or phone..."
+                      placeholder="Search your contacts..."
                       value={personSearch}
                       onChange={(e) => setPersonSearch(e.target.value)}
-                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/30"
+                      className="w-full pl-9 pr-9 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-base md:text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/30"
                     />
-                    {isSearchingPlatform && (
-                      <span className="material-symbols-outlined absolute right-3 top-2.5 text-[16px] text-[var(--primary)] animate-spin">
+                    {isSearchingContacts && (
+                      <span className="material-symbols-outlined absolute right-3 top-1/2 -translate-y-1/2 text-[16px] text-[var(--primary)] animate-spin">
                         progress_activity
                       </span>
                     )}
                   </div>
 
-                  {/* List of matching contacts and platform users */}
                   <div className="max-h-48 overflow-y-auto overscroll-contain modal-scroll-container space-y-1 rounded-xl border border-[var(--outline-variant)]/20 p-1.5 bg-[var(--surface-container-low)]">
                     {filteredPeople.map((p) => (
                       <button
@@ -1029,7 +1193,7 @@ export function RecordDebtModal({
                           setSelectedPersonId(p.id);
                           setPersonSearch('');
                         }}
-                        className="w-full text-left p-2 rounded-lg hover:bg-[var(--surface)] transition-colors flex items-center justify-between group"
+                        className="w-full min-h-[44px] text-left p-2 rounded-lg hover:bg-[var(--surface)] transition-colors flex items-center justify-between group cursor-pointer"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <Avatar name={p.name} src={p.avatar_url} size="sm" />
@@ -1038,38 +1202,22 @@ export function RecordDebtModal({
                               {p.name}
                             </div>
                             <div className="text-[11px] text-[var(--on-surface-variant)] truncate">
-                              {p.email || p.phone}
+                              {p.email && !p.email.endsWith('@phone.debtsync.local')
+                                ? p.email
+                                : p.phone || 'Contact'}
                             </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0 ml-2">
-                          {p.trustScore !== undefined && (
-                            <span
-                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
-                                p.trustScore === -1
-                                  ? 'bg-[var(--surface-container-high)] text-[var(--outline)] border-[var(--outline-variant)]/30'
-                                  : 'bg-[var(--surface-container-high)] text-[var(--primary)] border-[var(--outline-variant)]/20'
-                              }`}
-                              title={
-                                p.trustScore === -1
-                                  ? 'Network Trust Score: -1 (No Score / No History)'
-                                  : `Network Trust Score: ${p.trustScore} (${p.trustRating || 'Good'})`
-                              }
-                            >
-                              <span className="material-symbols-outlined text-[11px]">
-                                {p.trustScore === -1 ? 'history_toggle_off' : 'verified_user'}
-                              </span>
-                              <span>{p.trustScore === -1 ? '-1 (No Score)' : p.trustScore}</span>
-                            </span>
-                          )}
-                          <span className="text-[11px] font-mono text-[var(--outline)] group-hover:text-[var(--primary)]">
+                          {renderTrustBadge(p.trustScore, p.trustRating, p.trustScore === -1)}
+                          <span className="text-xs font-medium text-[var(--outline)] group-hover:text-[var(--primary)]">
                             Select
                           </span>
                         </div>
                       </button>
                     ))}
 
-                    {platformSearchResults.map((p) => (
+                    {extraSearchResults.map((p) => (
                       <button
                         key={p.id}
                         type="button"
@@ -1078,51 +1226,49 @@ export function RecordDebtModal({
                           setSelectedPersonId(p.id);
                           setPersonSearch('');
                         }}
-                        className="w-full text-left p-2 rounded-lg hover:bg-[var(--surface)] transition-colors flex items-center justify-between group"
+                        className="w-full min-h-[44px] text-left p-2 rounded-lg hover:bg-[var(--surface)] transition-colors flex items-center justify-between group cursor-pointer"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <Avatar name={p.name} src={p.avatar_url} size="sm" />
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-[var(--on-surface)] flex items-center gap-1 truncate">
-                              <span className="truncate">{p.name}</span>
-                              <span className="px-1 py-0.2 rounded text-[9px] font-mono bg-[var(--primary)]/10 text-[var(--primary)]">
-                                DebtSync
-                              </span>
+                            <div className="text-xs font-semibold text-[var(--on-surface)] truncate">
+                              {p.name}
                             </div>
                             <div className="text-[11px] text-[var(--on-surface-variant)] truncate">
-                              {p.email || p.phone}
+                              {p.email && !p.email.endsWith('@phone.debtsync.local')
+                                ? p.email
+                                : p.phone || 'Contact'}
                             </div>
                           </div>
                         </div>
-                        <span className="text-[11px] font-mono text-[var(--primary)]">
-                          Connect
-                        </span>
+                        <span className="text-xs font-semibold text-[var(--primary)]">Select</span>
                       </button>
                     ))}
 
-                    {filteredPeople.length === 0 && platformSearchResults.length === 0 && (
-                      <div className="p-3 text-center space-y-2">
+                    {filteredPeople.length === 0 && extraSearchResults.length === 0 && (
+                      <div className="p-3 text-center space-y-2.5">
                         <p className="text-xs text-[var(--on-surface-variant)]">
                           {personSearch.trim().length >= 2
-                            ? `No account found for "${personSearch}".`
-                            : 'No contacts found.'}
+                            ? `No saved contact matches "${personSearch.trim()}".`
+                            : 'No contacts saved yet.'}
                         </p>
                         <button
                           type="button"
                           onClick={() => {
                             setIsAddingNewPerson(true);
-                            if (personSearch.includes('@')) {
-                              setNewPersonEmail(personSearch);
-                            } else if (/^\+?\d+$/.test(personSearch.trim())) {
-                              setNewPersonPhone(personSearch);
-                            } else if (personSearch.trim()) {
-                              setNewPersonName(personSearch);
+                            const trimmed = personSearch.trim();
+                            if (trimmed.includes('@')) {
+                              setNewPersonEmail(trimmed);
+                            } else if (/^\+?[\d\s-]{6,}$/.test(trimmed)) {
+                              setNewPersonPhone(trimmed);
+                            } else if (trimmed) {
+                              setNewPersonName(trimmed);
                             }
                           }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] text-xs font-mono font-bold hover:brightness-110 shadow-xs"
+                          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-semibold hover:opacity-95 shadow-xs cursor-pointer"
                         >
-                          <span className="material-symbols-outlined text-[14px]">person_add</span>
-                          <span>Create Ghost Account</span>
+                          <span className="material-symbols-outlined text-[15px]">person_add</span>
+                          <span>Add New Friend</span>
                         </button>
                       </div>
                     )}
@@ -1131,178 +1277,191 @@ export function RecordDebtModal({
               )}
             </div>
 
-            {/* Principal Amount & Currency */}
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
-                <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block mb-1.5">
-                  Principal Amount
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={principalStr}
-                    placeholder="0.00"
-                    onChange={(e) => handlePrincipalChange(e.target.value)}
-                    onFocus={(e) => e.target.select()}
-                    required
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] font-mono text-lg font-bold outline-none focus:border-[var(--primary)]"
-                  />
+            {/* Dates */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <div className="flex justify-between items-center mb-1.5">
+                  <label
+                    htmlFor={`${idPrefix}-txn-date`}
+                    className="text-xs font-semibold text-[var(--on-surface-variant)]"
+                  >
+                    Transaction Date
+                  </label>
+                  {daysElapsed > 0 && (
+                    <span className="font-mono tabular-nums text-[10px] font-semibold text-[var(--secondary)] px-1.5 py-0.5 rounded bg-[var(--secondary)]/10">
+                      {daysElapsed}d ago
+                    </span>
+                  )}
                 </div>
+                <input
+                  id={`${idPrefix}-txn-date`}
+                  type="date"
+                  value={transactionDate}
+                  max={new Date().toISOString().split('T')[0]}
+                  onChange={(e) => setTransactionDate(e.target.value)}
+                  required
+                  className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)] font-mono tabular-nums"
+                />
               </div>
 
               <div>
-                <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block mb-1.5">
-                  Currency
+                <label
+                  htmlFor={`${idPrefix}-due-date`}
+                  className="text-xs font-semibold text-[var(--on-surface-variant)] block mb-1.5"
+                >
+                  Due Date <span className="font-normal text-[var(--outline)]">(optional)</span>
                 </label>
-                <select
-                  value={currency}
-                  onChange={(e) => setCurrency(e.target.value)}
-                  className="w-full px-3 py-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] font-mono text-sm uppercase outline-none focus:border-[var(--primary)]"
-                >
-                  {SUPPORTED_CURRENCIES.map((curr) => (
-                    <option key={curr.code} value={curr.code}>
-                      {curr.code.toUpperCase()} ({curr.symbol})
-                    </option>
-                  ))}
-                </select>
+                <input
+                  id={`${idPrefix}-due-date`}
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full px-3.5 py-2.5 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)] font-mono tabular-nums"
+                />
               </div>
             </div>
 
-            {/* Direction Toggle */}
-            <div className="grid grid-cols-2 gap-2 p-1 bg-[var(--surface-container)] rounded-xl">
-              <button
-                type="button"
-                onClick={() => setDirection('lent')}
-                className={`py-2 px-3 rounded-lg font-mono text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                  direction === 'lent'
-                    ? 'bg-[var(--surface-container-lowest)] text-[var(--secondary)] shadow-sm'
-                    : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[16px]">arrow_upward</span>
-                <span>I Lent Money</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setDirection('borrowed')}
-                className={`py-2 px-3 rounded-lg font-mono text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                  direction === 'borrowed'
-                    ? 'bg-[var(--surface-container-lowest)] text-[var(--error)] shadow-sm'
-                    : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
-                }`}
-              >
-                <span className="material-symbols-outlined text-[16px]">arrow_downward</span>
-                <span>I Borrowed</span>
-              </button>
-            </div>
-
-            {/* Interest Model */}
+            {/* Notes */}
             <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block mb-2">
-                Terms & Interest
+              <label
+                htmlFor={`${idPrefix}-notes`}
+                className="text-xs font-semibold text-[var(--on-surface-variant)] block mb-1.5"
+              >
+                Notes <span className="font-normal text-[var(--outline)]">(optional)</span>
               </label>
+              <textarea
+                id={`${idPrefix}-notes`}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                rows={2}
+                placeholder="e.g. Semester fee advance, shared cab, dinner"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)]"
+              />
+            </div>
 
-              <div className="grid grid-cols-3 gap-2 mb-3">
-                <button
-                  type="button"
-                  onClick={() => setInterestType('none')}
-                  className={`p-3 rounded-xl border text-left transition-all ${
-                    interestType === 'none'
-                      ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
-                      : 'border-[var(--outline-variant)]/30 hover:border-[var(--outline-variant)]'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[18px] text-[var(--on-surface-variant)] block mb-1">
-                    block
+            {/* Collapsible Interest / Loan Terms Accordion */}
+            <div className="rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-low)] overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setIsTermsOpen((o) => !o)}
+                aria-expanded={isTermsOpen}
+                className="w-full min-h-[44px] px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--surface-container)] transition-colors"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
+                    percent
                   </span>
-                  <div className="font-mono text-xs font-bold text-[var(--on-surface)]">NONE</div>
-                  <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">0% Accrual</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInterestType('simple');
-                    if (interestRate === 0) {
-                      setInterestRate(5);
-                      setInterestRateStr('5.00');
-                    }
-                  }}
-                  className={`p-3 rounded-xl border text-left transition-all ${
-                    interestType === 'simple'
-                      ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
-                      : 'border-[var(--outline-variant)]/30 hover:border-[var(--outline-variant)]'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[18px] text-[var(--secondary)] block mb-1">
-                    trending_up
+                  <span className="text-xs font-semibold text-[var(--on-surface)] truncate">
+                    Loan Terms &amp; Interest (Optional)
                   </span>
-                  <div className="font-mono text-xs font-bold text-[var(--on-surface)]">SIMPLE</div>
-                  <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">On Principal</div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInterestType('compound');
-                    if (interestRate === 0) {
-                      setInterestRate(5);
-                      setInterestRateStr('5.00');
-                    }
-                  }}
-                  className={`p-3 rounded-xl border text-left transition-all ${
-                    interestType === 'compound'
-                      ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
-                      : 'border-[var(--outline-variant)]/30 hover:border-[var(--outline-variant)]'
-                  }`}
-                >
-                  <span className="material-symbols-outlined text-[18px] text-[var(--primary)] block mb-1">
-                    auto_graph
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs font-mono tabular-nums text-[var(--on-surface-variant)]">
+                    {interestType === 'none'
+                      ? '0%'
+                      : `${interestRate}% ${interestType === 'simple' ? 'Simple' : 'Compound'}`}
                   </span>
-                  <div className="font-mono text-xs font-bold text-[var(--on-surface)]">COMPOUND</div>
-                  <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">Exponential</div>
-                </button>
-              </div>
+                  <span className="material-symbols-outlined text-[18px] text-[var(--outline)]">
+                    {isTermsOpen ? 'expand_less' : 'expand_more'}
+                  </span>
+                </div>
+              </button>
 
-              {interestType !== 'none' && (
-                <div className="p-4 bg-[var(--surface-container-low)] rounded-xl border border-[var(--outline-variant)]/20 space-y-4">
-                  <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <div>
-                        <span className="font-mono text-xs font-bold text-[var(--on-surface-variant)] block">
-                          Annual Percentage Rate (APR)
-                        </span>
-                        <span className="font-mono text-[11px] text-[var(--outline)]">
-                          Slide or type directly
-                        </span>
+              {isTermsOpen && (
+                <div className="px-4 pb-4 pt-2 border-t border-[var(--outline-variant)]/20 space-y-4">
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setInterestType('none')}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        interestType === 'none'
+                          ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
+                          : 'border-[var(--outline-variant)]/30 bg-[var(--surface)] hover:border-[var(--outline-variant)]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[var(--on-surface)]">None</div>
+                      <div className="text-[11px] font-mono tabular-nums text-[var(--on-surface-variant)] mt-0.5">
+                        0% APR
                       </div>
-                      <div className="relative w-28">
-                        <input
-                          type="number"
-                          min="0"
-                          max="500"
-                          step="0.01"
-                          value={interestRateStr}
-                          placeholder="0.00"
-                          onChange={(e) => handleInterestRateChange(e.target.value)}
-                          onFocus={(e) => e.target.select()}
-                          className="w-full px-3 py-1.5 rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] font-mono text-sm font-bold text-right pr-7 outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/30"
-                        />
-                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-[var(--primary)] pointer-events-none">
-                          %
-                        </span>
-                      </div>
-                    </div>
+                    </button>
 
-                    <div className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInterestType('simple');
+                        if (interestRate === 0) {
+                          setInterestRate(5);
+                          setInterestRateStr('5.00');
+                        }
+                      }}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        interestType === 'simple'
+                          ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
+                          : 'border-[var(--outline-variant)]/30 bg-[var(--surface)] hover:border-[var(--outline-variant)]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[var(--on-surface)]">Simple</div>
+                      <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">
+                        Linear APR
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInterestType('compound');
+                        if (interestRate === 0) {
+                          setInterestRate(5);
+                          setInterestRateStr('5.00');
+                        }
+                      }}
+                      className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                        interestType === 'compound'
+                          ? 'border-[var(--primary)] bg-[var(--primary-container)]/10 ring-1 ring-[var(--primary)]'
+                          : 'border-[var(--outline-variant)]/30 bg-[var(--surface)] hover:border-[var(--outline-variant)]'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold text-[var(--on-surface)]">Compound</div>
+                      <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">
+                        Exponential
+                      </div>
+                    </button>
+                  </div>
+
+                  {interestType !== 'none' && (
+                    <div className="space-y-3">
+                      <div className="flex justify-between items-center gap-3">
+                        <label
+                          htmlFor={`${idPrefix}-apr`}
+                          className="text-xs font-medium text-[var(--on-surface-variant)]"
+                        >
+                          Annual Interest Rate (APR)
+                        </label>
+                        <div className="relative w-28">
+                          <input
+                            id={`${idPrefix}-apr`}
+                            type="number"
+                            min="0"
+                            max="500"
+                            step="0.01"
+                            value={interestRateStr}
+                            placeholder="0.00"
+                            onChange={(e) => handleInterestRateChange(e.target.value)}
+                            onFocus={(e) => e.target.select()}
+                            className="w-full px-3 py-1.5 min-h-[40px] rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] font-mono tabular-nums text-base md:text-sm font-bold text-right pr-7 outline-none focus:border-[var(--primary)]"
+                          />
+                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-xs font-bold text-[var(--primary)] pointer-events-none">
+                            %
+                          </span>
+                        </div>
+                      </div>
+
                       <input
                         type="range"
+                        aria-label="Annual Interest Rate slider"
                         min="0"
                         max="100"
-                        step="0.05"
+                        step="0.25"
                         value={Math.min(100, Math.max(0, interestRate))}
                         onChange={(e) => {
                           const val = Number(e.target.value);
@@ -1311,183 +1470,137 @@ export function RecordDebtModal({
                         }}
                         className="w-full accent-[var(--primary)] cursor-pointer"
                       />
-                      <div className="flex justify-between font-mono text-[10px] text-[var(--outline)] px-0.5">
-                        <span>0%</span>
-                        <span>25%</span>
-                        <span>50%</span>
-                        <span>75%</span>
-                        <span>100%</span>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-[var(--outline)] mr-1">Presets:</span>
+                        {[5, 10, 15, 24, 36].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              setInterestRate(preset);
+                              setInterestRateStr(preset.toFixed(2));
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-mono tabular-nums text-xs transition-all cursor-pointer ${
+                              interestRate === preset
+                                ? 'bg-[var(--primary)] text-[var(--on-primary)] font-bold shadow-xs'
+                                : 'bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        ))}
                       </div>
-                    </div>
 
-                    {/* Quick APR Presets */}
-                    <div className="flex flex-wrap items-center gap-1.5 pt-2">
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--outline)] mr-1">Presets:</span>
-                      {[5, 10, 15, 24, 36, 50, 100].map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          onClick={() => {
-                            setInterestRate(preset);
-                            setInterestRateStr(preset.toFixed(2));
-                          }}
-                          className={`px-2 py-0.5 rounded-md font-mono text-xs transition-all cursor-pointer ${
-                            interestRate === preset
-                              ? 'bg-[var(--primary)] text-[var(--on-primary)] font-bold shadow-xs'
-                              : 'bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-highest)]'
-                          }`}
-                        >
-                          {preset}%
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="text-[11px] font-mono text-[var(--on-surface-variant)]/80 flex items-center gap-1.5 pt-2 border-t border-[var(--outline-variant)]/15 mt-2">
-                      <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">info</span>
-                      <span>Interest accumulates in full 2-decimal currency units (&ge; 0.01).</span>
-                    </div>
-                  </div>
-
-                  {interestType === 'compound' && (
-                    <div>
-                      <label className="font-mono text-xs text-[var(--on-surface-variant)] block mb-1">
-                        Compounding Frequency
-                      </label>
-                      <select
-                        value={compoundFreq}
-                        onChange={(e) => setCompoundFreq(e.target.value as any)}
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none"
-                      >
-                        <option value="daily">Daily</option>
-                        <option value="weekly">Weekly</option>
-                        <option value="monthly">Monthly</option>
-                        <option value="yearly">Yearly</option>
-                      </select>
+                      {interestType === 'compound' && (
+                        <div>
+                          <label
+                            htmlFor={`${idPrefix}-compound-freq`}
+                            className="text-xs font-medium text-[var(--on-surface-variant)] block mb-1"
+                          >
+                            Compounding Frequency
+                          </label>
+                          <select
+                            id={`${idPrefix}-compound-freq`}
+                            value={compoundFreq}
+                            onChange={(e) =>
+                              setCompoundFreq(
+                                e.target.value as 'daily' | 'weekly' | 'monthly' | 'yearly'
+                              )
+                            }
+                            className="w-full px-3 py-2 min-h-[44px] rounded-lg border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none"
+                          >
+                            <option value="daily">Daily</option>
+                            <option value="weekly">Weekly</option>
+                            <option value="monthly">Monthly</option>
+                            <option value="yearly">Yearly</option>
+                          </select>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               )}
             </div>
-
-            {/* Origination / Transaction Date (Supports Backdating) */}
-            <div>
-              <div className="flex justify-between items-center mb-1.5">
-                <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block font-semibold">
-                  Origination / Transaction Date
-                </label>
-                {daysElapsed > 0 && (
-                  <span className="font-mono text-[10px] font-bold text-[var(--secondary)] px-2 py-0.5 rounded-md bg-[var(--secondary)]/10 border border-[var(--secondary)]/20">
-                    Backdated: {daysElapsed} day{daysElapsed > 1 ? 's' : ''} ago
-                  </span>
-                )}
-              </div>
-              <input
-                type="date"
-                value={transactionDate}
-                max={new Date().toISOString().split('T')[0]}
-                onChange={(e) => setTransactionDate(e.target.value)}
-                required
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)] font-mono"
-              />
-              <p className="text-[11px] font-mono text-[var(--on-surface-variant)] mt-1">
-                {daysElapsed > 0
-                  ? `Interest will automatically calculate for the ${daysElapsed} elapsed day(s) since this transaction occurred.`
-                  : 'Lending or borrowing today. Interest starts accruing from today.'}
-              </p>
-            </div>
-
-            {/* Expected Due Date */}
-            <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block mb-1.5">
-                Expected Repayment Date <span className="normal-case text-[var(--outline)]">(optional)</span>
-              </label>
-              <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)] font-mono"
-              />
-            </div>
-
-            {/* Notes */}
-            <div>
-              <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] block mb-1.5">
-                Notes & Terms (Optional)
-              </label>
-              <textarea
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                rows={2}
-                placeholder="e.g. Semester fee advance, split cab bills, dining"
-                className="w-full px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)]"
-              />
-            </div>
           </div>
 
-          {/* Right Projection Preview Column */}
-          <div className="lg:col-span-5 flex flex-col justify-between p-5 bg-[var(--surface-container-low)] rounded-2xl border border-[var(--outline-variant)]/20">
+          {/* Right Summary & Submit Column */}
+          <div className="lg:col-span-5 flex flex-col justify-between p-5 bg-[var(--surface-container-low)] rounded-2xl border border-[var(--outline-variant)]/25">
             <div>
-              <div className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] mb-1">
-                Projected Growth (12 Mo)
+              <div className="text-xs font-semibold text-[var(--on-surface-variant)]">
+                12-Month Summary
               </div>
-              <div className="font-numeric-ticker text-2xl font-bold text-[var(--primary)] mt-1">
+              <div className="font-mono tabular-nums text-2xl font-bold text-[var(--primary)] mt-1">
                 {formatCurrency(finalProjection.total, currency, { showDecimals: true })}
               </div>
 
-              {/* Backdated Accrual Callout */}
-              {daysElapsed > 0 && (
-                <div className="my-3 p-3.5 rounded-xl bg-[var(--surface-container-high)]/90 border border-[var(--secondary)]/30 space-y-2">
-                  <div className="flex justify-between items-center text-xs font-mono">
-                    <span className="text-[var(--on-surface-variant)]">Backdated Elapsed:</span>
-                    <span className="font-bold text-[var(--secondary)]">{daysElapsed} day{daysElapsed > 1 ? 's' : ''}</span>
-                  </div>
-                  <div className="flex justify-between items-center text-xs font-mono">
-                    <span className="text-[var(--on-surface-variant)]">Already Accrued Interest:</span>
-                    <span className="font-bold text-[var(--on-surface)]">
-                      {formatCurrency(backdatedCalc.totalAccruedInterest, currency, { showDecimals: true })}
+              {daysElapsed > 0 && principal > 0 && (
+                <div className="my-3 p-3 rounded-xl bg-[var(--surface-container-high)]/80 border border-[var(--secondary)]/25 space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-[var(--on-surface-variant)]">Elapsed</span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--secondary)]">
+                      {daysElapsed} day{daysElapsed === 1 ? '' : 's'}
                     </span>
                   </div>
-                  <div className="flex justify-between items-center text-xs font-mono pt-1.5 border-t border-[var(--outline-variant)]/20">
-                    <span className="font-bold text-[var(--on-surface)]">Current Effective Balance:</span>
-                    <span className="font-bold font-numeric-ticker text-sm text-[var(--primary)]">
-                      {formatCurrency(backdatedCalc.currentBalance, currency, { showDecimals: true })}
+                  <div className="flex justify-between">
+                    <span className="text-[var(--on-surface-variant)]">Accrued so far</span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--on-surface)]">
+                      {formatCurrency(backdatedCalc.totalAccruedInterest, currency, {
+                        showDecimals: true,
+                      })}
+                    </span>
+                  </div>
+                  <div className="flex justify-between pt-1.5 border-t border-[var(--outline-variant)]/20">
+                    <span className="font-semibold text-[var(--on-surface)]">Current Balance</span>
+                    <span className="font-mono tabular-nums font-bold text-[var(--primary)]">
+                      {formatCurrency(backdatedCalc.currentBalance, currency, {
+                        showDecimals: true,
+                      })}
                     </span>
                   </div>
                 </div>
               )}
 
-              {/* Mini Sparkline Chart Preview */}
-              <div className="h-28 w-full my-4 flex items-end gap-1.5 pt-4 pb-1 border-b border-[var(--outline-variant)]/20">
+              <div className="h-24 w-full my-4 flex items-end gap-1 pt-3 pb-1 border-b border-[var(--outline-variant)]/20">
                 {projection.map((pt, idx) => {
                   const maxVal = finalProjection.total || 1;
-                  const heightPercent = Math.max(15, (pt.total / maxVal) * 100);
+                  const heightPercent =
+                    principal > 0 ? Math.max(15, (pt.total / maxVal) * 100) : 12;
                   return (
                     <div
                       key={idx}
-                      className="flex-1 bg-[var(--primary)]/70 hover:bg-[var(--primary)] rounded-t transition-all relative group"
+                      className={`flex-1 rounded-t transition-all ${
+                        principal > 0
+                          ? 'bg-[var(--primary)]/70 hover:bg-[var(--primary)]'
+                          : 'bg-[var(--outline-variant)]/40'
+                      }`}
                       style={{ height: `${heightPercent}%` }}
-                      title={`Month ${pt.month}: ${formatCurrency(pt.total, currency)}`}
+                      title={`Month ${pt.month}: ${formatCurrency(pt.total, currency, {
+                        showDecimals: true,
+                      })}`}
                     />
                   );
                 })}
               </div>
 
-              <div className="space-y-2 text-xs font-mono">
+              <div className="space-y-2 text-xs">
                 <div className="flex justify-between text-[var(--on-surface-variant)]">
                   <span>Principal</span>
-                  <span className="font-bold text-[var(--on-surface)]">
-                    {formatCurrency(principal, currency)}
+                  <span className="font-mono tabular-nums font-semibold text-[var(--on-surface)]">
+                    {formatCurrency(principal, currency, { showDecimals: true })}
                   </span>
                 </div>
                 <div className="flex justify-between text-[var(--on-surface-variant)]">
-                  <span>Accrued Interest</span>
-                  <span className="font-bold text-[var(--secondary)]">
+                  <span>Estimated Interest</span>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
                     +{formatCurrency(finalProjection.interest, currency, { showDecimals: true })}
                   </span>
                 </div>
                 <div className="flex justify-between text-[var(--on-surface-variant)] pt-2 border-t border-[var(--outline-variant)]/20">
-                  <span>Payoff In</span>
-                  <span className="font-bold text-[var(--on-surface)]">12 Months</span>
+                  <span>Direction</span>
+                  <span className="font-semibold text-[var(--on-surface)]">
+                    {direction === 'lent' ? 'They owe you' : 'You owe them'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -1495,15 +1608,20 @@ export function RecordDebtModal({
             <div className="mt-6 pt-4 border-t border-[var(--outline-variant)]/20">
               <button
                 type="submit"
-                disabled={loading || checkingCooldown || Boolean(cooldown && !cooldown.allowed)}
-                className="w-full py-3 px-4 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl font-bold font-mono text-sm hover:opacity-95 active:scale-[0.98] transition-all flex items-center justify-center gap-2 shadow-md disabled:opacity-50 disabled:cursor-not-allowed"
+                disabled={
+                  loading ||
+                  checkingCooldown ||
+                  isCurrentUserIsolated ||
+                  Boolean(cooldown && !cooldown.allowed)
+                }
+                className="w-full min-h-[48px] py-3 px-4 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl font-semibold text-sm hover:opacity-95 active:scale-[0.98] transition-all flex items-center justify-center gap-2 shadow-md disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[18px]">
                   {cooldown && !cooldown.allowed ? 'lock' : 'send'}
                 </span>
                 <span>
                   {loading
-                    ? 'Creating...'
+                    ? 'Sending...'
                     : checkingCooldown
                     ? 'Checking...'
                     : cooldown && !cooldown.allowed
@@ -1512,13 +1630,13 @@ export function RecordDebtModal({
                         ? 'Connection Pending'
                         : cooldown.contactRequestStatus === 'declined'
                         ? 'Connection Declined'
-                        : 'Connection Required'
+                        : 'Connect First'
                       : 'Request Restricted'
                     : 'Send Request'}
                 </span>
               </button>
               <p className="text-[11px] text-[var(--on-surface-variant)] text-center mt-2">
-                The other party will be notified to verify and accept these terms.
+                Your friend will be notified to review and accept these terms.
               </p>
             </div>
           </div>

@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Avatar } from '../ui/Avatar';
+import { useToast } from '../ui/ToastProvider';
 import { formatCurrency } from '@/lib/utils/currency';
 import { calculateDebtBalance } from '@/lib/utils/interest';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
@@ -40,7 +41,8 @@ interface IncomingDebtRequest {
     email: string;
     avatar_url: string | null;
   };
-  direction: 'lent' | 'borrowed'; // from perspective of current user
+  /** User's role on the debt: 'lent' means user is lender (counterparty wants to borrow); 'borrowed' means user is borrower (counterparty sent a loan) */
+  direction: 'lent' | 'borrowed';
 }
 
 interface IncomingContactRequest {
@@ -90,6 +92,85 @@ interface GlobalShareAlert {
   };
 }
 
+interface RawProfileJoin {
+  id?: string | null;
+  full_name?: string | null;
+  email?: string | null;
+  avatar_url?: string | null;
+}
+
+interface RawDebtRequestRow {
+  id: string;
+  principal: number | string;
+  currency?: string | null;
+  interest_type: string;
+  interest_rate: number | null;
+  notes: string | null;
+  created_at: string;
+  lender_id: string;
+  borrower_id: string;
+  lender?: RawProfileJoin | RawProfileJoin[] | null;
+  borrower?: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RawContactRequestRow {
+  id: string;
+  created_at: string;
+  sender?: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RawLentDebtMeta {
+  id: string;
+  principal: number | string;
+  notes: string | null;
+  interest_rate: number | null;
+  created_at: string;
+}
+
+interface RawPaymentRow {
+  id: string;
+  debt_id: string;
+  amount: number | string;
+  currency?: string | null;
+  note: string | null;
+  payment_method?: string | null;
+  transaction_ref?: string | null;
+  created_at: string;
+  status?: string | null;
+  verified_at?: string | null;
+  payer?: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RawSharedDebtRow {
+  id: string;
+  principal: number | string;
+  currency?: string | null;
+  notes: string | null;
+  lender_id: string;
+  borrower_id: string;
+  lender?: RawProfileJoin | RawProfileJoin[] | null;
+  borrower?: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RealtimeChangePayload {
+  eventType?: string;
+  new?: Record<string, unknown> | null;
+  old?: Record<string, unknown> | null;
+}
+
+function unwrapProfile(p: RawProfileJoin | RawProfileJoin[] | null | undefined): RawProfileJoin | null {
+  if (!p) return null;
+  return Array.isArray(p) ? p[0] || null : p;
+}
+
+const NOTIF_PERMISSION_EVENT = 'debtsync:notification_permission_change';
+
+function subscribeNotificationPermission(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(NOTIF_PERMISSION_EVENT, callback);
+  return () => window.removeEventListener(NOTIF_PERMISSION_EVENT, callback);
+}
+
 interface SharedNotificationState {
   debtRequests: IncomingDebtRequest[];
   contactRequests: IncomingContactRequest[];
@@ -110,7 +191,7 @@ let sharedState: SharedNotificationState = {
 let inFlightPromise: Promise<SharedNotificationState | null> | null = null;
 const stateSubscribers = new Set<(state: SharedNotificationState) => void>();
 let activeRealtimeRefCount = 0;
-let sharedRealtimeChannel: any = null;
+let sharedRealtimeChannel: ReturnType<ReturnType<typeof createClient>['channel']> | null = null;
 let cachedRealtimeUserId: string | null = null;
 
 function broadcastSharedState(next: SharedNotificationState) {
@@ -119,22 +200,25 @@ function broadcastSharedState(next: SharedNotificationState) {
 }
 
 export function NotificationCenter() {
+  const { toast } = useToast();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'all' | 'debts' | 'contacts' | 'repayments'>('all');
   const [debtRequests, setDebtRequests] = useState<IncomingDebtRequest[]>(() => sharedState.debtRequests);
   const [contactRequests, setContactRequests] = useState<IncomingContactRequest[]>(() => sharedState.contactRequests);
   const [pendingRepayments, setPendingRepayments] = useState<PendingRepayment[]>(() => sharedState.pendingRepayments);
   const [globalShareAlerts, setGlobalShareAlerts] = useState<GlobalShareAlert[]>(() => sharedState.globalShareAlerts);
-  const [loading, setLoading] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
-  const [webPermission, setWebPermission] = useState<'default' | 'granted' | 'denied' | 'unsupported'>('default');
+  const webPermission = useSyncExternalStore<'default' | 'granted' | 'denied' | 'unsupported'>(
+    subscribeNotificationPermission,
+    getNotificationPermission,
+    () => 'default'
+  );
 
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   useEffect(() => {
-    setWebPermission(getNotificationPermission());
     if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
       getCurrentUserFast(supabase).then((u) => {
         if (u) syncPushSubscription(u.id).catch(() => {});
@@ -143,12 +227,14 @@ export function NotificationCenter() {
   }, [supabase]);
 
   const handleEnableWebNotifications = async () => {
-    const granted = await requestNotificationPermission();
-    setWebPermission(granted ? 'granted' : 'denied');
+    const perm = await requestNotificationPermission();
+    const granted = perm === 'granted';
+    window.dispatchEvent(new CustomEvent(NOTIF_PERMISSION_EVENT));
     if (granted) {
       sendWebNotification('Notifications Enabled!', {
         body: 'You will now receive instant alerts for repayment requests and debt syncs, even when the browser is closed.',
       });
+      toast.success('Browser notifications enabled!');
       try {
         const u = await getCurrentUserFast(supabase);
         if (u) {
@@ -157,39 +243,28 @@ export function NotificationCenter() {
       } catch (pushErr) {
         console.warn('Failed to subscribe to background push:', pushErr);
       }
+    } else if (perm === 'denied') {
+      toast.warning('Notifications were blocked in your browser settings.');
     }
   };
 
   const fetchNotifications = useCallback(async (force = false) => {
-    // If another instance fetched < 1.5s ago and not forced, reuse cached state
     if (!force && Date.now() - sharedState.lastFetchedAt < 1500) {
-      setDebtRequests(sharedState.debtRequests);
-      setContactRequests(sharedState.contactRequests);
-      setPendingRepayments(sharedState.pendingRepayments);
-      setGlobalShareAlerts(sharedState.globalShareAlerts);
       return;
     }
 
     if (inFlightPromise) {
-      setLoading(true);
-      try {
-        await inFlightPromise;
-      } finally {
-        setLoading(false);
-      }
+      await inFlightPromise;
       return;
     }
 
-    setLoading(true);
     inFlightPromise = (async () => {
       try {
         const user = await getCurrentUserFast(supabase);
         if (!user) return null;
         cachedRealtimeUserId = user.id;
 
-        // Run all 4 notification queries concurrently in parallel
         const [debtsRes, contactReqsRes, myLentDebtsRes, sharedDebtsRes] = await Promise.all([
-          // 1. Incoming debt agreements awaiting approval
           supabase
             .from('debts')
             .select(`
@@ -203,7 +278,6 @@ export function NotificationCenter() {
             .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
             .order('created_at', { ascending: false }),
 
-          // 2. Incoming contact connection requests
           supabase
             .from('contact_requests')
             .select(`
@@ -213,16 +287,14 @@ export function NotificationCenter() {
             .eq('receiver_id', user.id)
             .eq('status', 'pending')
             .order('created_at', { ascending: false })
-            .then((res: any) => res, () => ({ data: null })),
+            .then((res: { data: unknown[] | null }) => res, () => ({ data: null })),
 
-          // 3. Lent debts to check for unverified repayments
           supabase
             .from('debts')
             .select('id, principal, notes, interest_rate, created_at')
             .eq('lender_id', user.id)
             .in('status', ['active', 'settled']),
 
-          // 4. Transactions where counterparty enabled Global Public Link sharing
           supabase
             .from('debts')
             .select(`
@@ -235,10 +307,12 @@ export function NotificationCenter() {
             .like('notes', '%[SHARE:%'),
         ]);
 
-        // Process 1: Debt requests
-        const formattedDebts: IncomingDebtRequest[] = (debtsRes.data || []).map((d: any) => {
+        // 1. Debt requests
+        const formattedDebts: IncomingDebtRequest[] = (
+          (debtsRes.data as RawDebtRequestRow[] | null) || []
+        ).map((d) => {
           const isLender = d.lender_id === user.id;
-          const other = isLender ? d.borrower : d.lender;
+          const other = unwrapProfile(isLender ? d.borrower : d.lender);
           return {
             id: d.id,
             principal: Number(d.principal) || 0,
@@ -259,26 +333,32 @@ export function NotificationCenter() {
           };
         });
 
-        // Process 2: Contact requests
-        const formattedContacts: IncomingContactRequest[] = (contactReqsRes?.data || []).map((c: any) => ({
-          id: c.id,
-          created_at: c.created_at,
-          sender: {
-            id: c.sender?.id || '',
-            full_name: c.sender?.full_name || c.sender?.email || 'Someone on DebtSync',
-            email: c.sender?.email || '',
-            avatar_url: c.sender?.avatar_url || null,
-          },
-        }));
+        // 2. Contact requests
+        const formattedContacts: IncomingContactRequest[] = (
+          (contactReqsRes?.data as RawContactRequestRow[] | null) || []
+        ).map((c) => {
+          const sender = unwrapProfile(c.sender);
+          return {
+            id: c.id,
+            created_at: c.created_at,
+            sender: {
+              id: sender?.id || '',
+              full_name: sender?.full_name || sender?.email || 'Someone on DebtSync',
+              email: sender?.email || '',
+              avatar_url: sender?.avatar_url || null,
+            },
+          };
+        });
 
-        // Process 3: Unverified repayments
+        // 3. Unverified repayments
         let formattedPayments: PendingRepayment[] = [];
-        const lentDebtsList = (myLentDebtsRes.data as any[]) || [];
-        const lentDebtMap = new Map<string, any>();
+        const lentDebtsList: RawLentDebtMeta[] =
+          (myLentDebtsRes.data as RawLentDebtMeta[] | null) || [];
+        const lentDebtMap = new Map<string, RawLentDebtMeta>();
         for (const d of lentDebtsList) {
           lentDebtMap.set(d.id, d);
         }
-        const debtIds = lentDebtsList.map((d: any) => d.id);
+        const debtIds = lentDebtsList.map((d) => d.id);
         if (debtIds.length > 0) {
           const { data: unverifiedPayments } = await supabase
             .from('payments')
@@ -291,18 +371,19 @@ export function NotificationCenter() {
             .order('created_at', { ascending: false });
 
           if (unverifiedPayments) {
-            formattedPayments = unverifiedPayments
-              .filter((p: any) => {
+            formattedPayments = (unverifiedPayments as RawPaymentRow[])
+              .filter((p) => {
                 const isDisputed =
                   p.status === 'disputed' ||
                   p.verified_at != null ||
                   (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
                 return !isDisputed;
               })
-              .map((p: any) => {
+              .map((p) => {
                 const dMeta = lentDebtMap.get(p.debt_id);
                 const splitMeta = dMeta ? parseSplitDetails(dMeta.notes) : null;
                 const cleanNotes = dMeta ? getCleanDebtNotes(dMeta.notes) : '';
+                const payer = unwrapProfile(p.payer);
                 const debtLabel =
                   splitMeta?.title ||
                   cleanNotes ||
@@ -320,19 +401,19 @@ export function NotificationCenter() {
                   transaction_ref: p.transaction_ref || null,
                   created_at: p.created_at,
                   payer: {
-                    id: p.payer?.id || '',
-                    full_name: p.payer?.full_name || p.payer?.email || 'Borrower',
-                    email: p.payer?.email || '',
-                    avatar_url: p.payer?.avatar_url || null,
+                    id: payer?.id || '',
+                    full_name: payer?.full_name || payer?.email || 'Borrower',
+                    email: payer?.email || '',
+                    avatar_url: payer?.avatar_url || null,
                   },
                 };
               });
           }
         }
 
-        // Process 4: Global share alerts
+        // 4. Global share alerts
         const alerts: GlobalShareAlert[] = [];
-        for (const d of (sharedDebtsRes.data as any[]) || []) {
+        for (const d of (sharedDebtsRes.data as RawSharedDebtRow[] | null) || []) {
           const shareMeta = parseShareMetadata(d.notes);
           if (
             shareMeta &&
@@ -342,7 +423,7 @@ export function NotificationCenter() {
             !(shareMeta.dismissedAlertBy || []).includes(user.id)
           ) {
             const isLender = d.lender_id === user.id;
-            const other = isLender ? d.borrower : d.lender;
+            const other = unwrapProfile(isLender ? d.borrower : d.lender);
             alerts.push({
               debtId: d.id,
               principal: Number(d.principal) || 0,
@@ -382,11 +463,7 @@ export function NotificationCenter() {
       }
     })();
 
-    try {
-      await inFlightPromise;
-    } finally {
-      setLoading(false);
-    }
+    await inFlightPromise;
   }, [supabase]);
 
   useEffect(() => {
@@ -398,19 +475,22 @@ export function NotificationCenter() {
     };
     stateSubscribers.add(syncState);
 
-    fetchNotifications(false);
+    void fetchNotifications(false);
 
-    const handleRefresh = () => fetchNotifications(true);
+    const handleRefresh = () => {
+      void fetchNotifications(true);
+    };
     window.addEventListener('debtsync:refresh', handleRefresh);
 
-    // Maintain a single shared Realtime channel across mobile & desktop TopBar instances
     activeRealtimeRefCount += 1;
     if (!sharedRealtimeChannel) {
       sharedRealtimeChannel = supabase
         .channel('notification-center-singleton')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, (payload: any) => {
-          fetchNotifications(true);
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, (payload: RealtimeChangePayload) => {
+          void fetchNotifications(true);
           const myId = cachedRealtimeUserId;
+          const nextNotes = typeof payload.new?.notes === 'string' ? payload.new.notes : null;
+          const oldNotes = typeof payload.old?.notes === 'string' ? payload.old.notes : null;
           if (
             payload.eventType === 'INSERT' &&
             myId &&
@@ -418,37 +498,37 @@ export function NotificationCenter() {
             (payload.new?.lender_id === myId || payload.new?.borrower_id === myId)
           ) {
             sendWebNotification('New Debt Request', {
-              body: 'A counterparty has logged a debt request awaiting your review.',
-              tag: `debt-${payload.new?.id}`,
+              body: 'A friend recorded a shared agreement awaiting your review.',
+              tag: `debt-${String(payload.new?.id || '')}`,
             });
-          } else if (payload.eventType === 'UPDATE' && payload.new?.notes) {
-            const newShare = parseShareMetadata(payload.new.notes);
-            const oldShare = parseShareMetadata(payload.old?.notes);
+          } else if (payload.eventType === 'UPDATE' && nextNotes) {
+            const newShare = parseShareMetadata(nextNotes);
+            const oldShare = parseShareMetadata(oldNotes);
             if (newShare?.globalEnabled && !oldShare?.globalEnabled && (!myId || newShare.enabledBy !== myId)) {
-              sendWebNotification('Global Link Enabled on Transaction', {
-                body: `${newShare.enabledByName || 'A counterparty'} enabled public global sharing on a transaction. You can turn it off anytime.`,
-                tag: `share-${payload.new?.id}`,
+              sendWebNotification('Public Share Link Enabled', {
+                body: `${newShare.enabledByName || 'A participant'} enabled public sharing on a transaction.`,
+                tag: `share-${String(payload.new?.id || '')}`,
               });
             }
           }
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, (payload: any) => {
-          fetchNotifications(true);
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, (payload: RealtimeChangePayload) => {
+          void fetchNotifications(true);
           const myId = cachedRealtimeUserId;
           if (payload.eventType === 'INSERT' && (!myId || payload.new?.paid_by !== myId)) {
             sendWebNotification('Repayment Reported', {
               body: 'A borrower reported a repayment awaiting your verification.',
-              tag: `payment-${payload.new?.id}`,
+              tag: `payment-${String(payload.new?.id || '')}`,
             });
           }
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_requests' }, (payload: any) => {
-          fetchNotifications(true);
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_requests' }, (payload: RealtimeChangePayload) => {
+          void fetchNotifications(true);
           const myId = cachedRealtimeUserId;
           if (payload.eventType === 'INSERT' && (!myId || payload.new?.sender_id !== myId)) {
-            sendWebNotification('New Contact Request', {
-              body: 'You received a new contact connection request.',
-              tag: `contact-${payload.new?.id}`,
+            sendWebNotification('New Friend Request', {
+              body: 'Someone wants to connect with you on DebtSync.',
+              tag: `contact-${String(payload.new?.id || '')}`,
             });
           }
         })
@@ -466,7 +546,7 @@ export function NotificationCenter() {
     };
   }, [fetchNotifications, supabase]);
 
-  // Click outside listener
+  // Outside click & Escape key close listeners
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
       if (
@@ -477,19 +557,31 @@ export function NotificationCenter() {
         setIsOpen(false);
       }
     }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+        triggerRef.current?.focus();
+      }
+    }
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleKeyDown);
     }
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
   }, [isOpen]);
 
   const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
     setActionLoadingId(debtId);
     try {
       await respondToDebtAgreement(supabase, debtId, decision);
+      toast.success(decision === 'active' ? 'Agreement accepted!' : 'Agreement declined.');
       await fetchNotifications(true);
     } catch (err) {
       console.error('Error responding to debt:', err);
+      toast.error('Could not update agreement status.');
     } finally {
       setActionLoadingId(null);
     }
@@ -505,7 +597,7 @@ export function NotificationCenter() {
           p_decision: decision,
         });
         if (!rpcErr && rpcRes && rpcRes.success) success = true;
-      } catch (_) {}
+      } catch {}
 
       if (!success) {
         const { data: reqRow } = await supabase
@@ -523,19 +615,24 @@ export function NotificationCenter() {
           .eq('id', requestId);
 
         if (decision === 'accepted' && reqRow) {
-          await supabase.from('contacts').upsert([
-            { owner_id: reqRow.sender_id, contact_id: reqRow.receiver_id },
-            { owner_id: reqRow.receiver_id, contact_id: reqRow.sender_id },
-          ], { onConflict: 'owner_id,contact_id' });
+          await supabase.from('contacts').upsert(
+            [
+              { owner_id: reqRow.sender_id, contact_id: reqRow.receiver_id },
+              { owner_id: reqRow.receiver_id, contact_id: reqRow.sender_id },
+            ],
+            { onConflict: 'owner_id,contact_id' }
+          );
         }
       }
 
+      toast.success(decision === 'accepted' ? 'Friend added to People!' : 'Request ignored.');
       invalidateCooldownCache();
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       await fetchNotifications(true);
     } catch (err) {
       console.error('Error responding to contact request:', err);
+      toast.error('Could not process friend request.');
     } finally {
       setActionLoadingId(null);
     }
@@ -604,7 +701,7 @@ export function NotificationCenter() {
             p_decision: decision,
           });
           if (!rpcErr && rpcRes && rpcRes.success) success = true;
-        } catch (_) {}
+        } catch {}
       } else {
         try {
           const { data: rpcRes, error: rpcErr } = await supabase.rpc('verify_all_repayments', {
@@ -612,7 +709,7 @@ export function NotificationCenter() {
             p_decision: decision,
           });
           if (!rpcErr && rpcRes && rpcRes.success) success = true;
-        } catch (_) {}
+        } catch {}
       }
 
       if (!success) {
@@ -663,7 +760,6 @@ export function NotificationCenter() {
             }
           }
 
-          // Check if affected debt balances are cleared
           const affectedDebtIds = Array.from(new Set(groupItems.map((r) => r.debt_id)));
           for (const dId of affectedDebtIds) {
             const [{ data: allP }, { data: dRec }] = await Promise.all([
@@ -685,7 +781,6 @@ export function NotificationCenter() {
             }
           }
         } else {
-          // Lender declined / disputed payment group
           for (let i = 0; i < groupItems.length; i++) {
             const item = groupItems[i];
             const isFirst = i === 0;
@@ -730,11 +825,15 @@ export function NotificationCenter() {
         }
       }
 
+      toast.success(
+        decision === 'accepted' ? 'Repayment receipt verified!' : 'Repayment marked as disputed.'
+      );
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       await fetchNotifications(true);
     } catch (err) {
       console.error('Error verifying repayment:', err);
+      toast.error('Could not verify repayment.');
     } finally {
       setActionLoadingId(null);
     }
@@ -786,10 +885,12 @@ export function NotificationCenter() {
         },
       });
 
+      toast.info('Public share link turned off.');
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      await fetchNotifications();
+      await fetchNotifications(true);
     } catch (err) {
       console.error('Error disabling global share:', err);
+      toast.error('Could not turn off public link.');
     } finally {
       setActionLoadingId(null);
     }
@@ -821,11 +922,22 @@ export function NotificationCenter() {
         })
         .eq('id', alert.debtId);
 
-      await fetchNotifications();
+      await fetchNotifications(true);
     } catch (err) {
       console.error('Error dismissing global share alert:', err);
     } finally {
       setActionLoadingId(null);
+    }
+  };
+
+  const handleCopyReference = async (ref: string) => {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(ref);
+      }
+      toast.success('Reference copied!');
+    } catch {
+      toast.error('Could not copy reference.');
     }
   };
 
@@ -841,134 +953,137 @@ export function NotificationCenter() {
       <button
         ref={triggerRef}
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors cursor-pointer shrink-0 focus:outline-none focus:ring-2 focus:ring-primary/20 active:scale-90"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="relative w-11 h-11 md:w-10 md:h-10 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-90"
         title="Notifications & pending requests"
-        aria-label="Notifications"
+        aria-label={
+          totalNotifications > 0
+            ? `Notifications (${totalNotifications} pending)`
+            : 'Notifications'
+        }
+        aria-expanded={isOpen}
+        aria-haspopup="dialog"
       >
-        <span className="material-symbols-outlined text-[20px]">
+        <span className="material-symbols-outlined text-[21px]">
           {totalNotifications > 0 ? 'notifications_active' : 'notifications'}
         </span>
         {totalNotifications > 0 && (
-          <span className="absolute top-0.5 right-0.5 flex items-center justify-center min-w-[16px] h-[16px] px-0.5 bg-primary text-on-primary text-[9px] font-mono font-bold rounded-full shadow-sm animate-pulse">
+          <span className="absolute top-1 right-1 flex items-center justify-center min-w-[17px] h-[17px] px-1 bg-[var(--primary)] text-[var(--on-primary)] text-[10px] font-mono tabular-nums font-bold rounded-full shadow-sm">
             {totalNotifications}
           </span>
         )}
       </button>
 
-      {/* Floating Notification Pane */}
+      {/* Floating Notification Popover (fixed on mobile with safe areas, anchored relative on desktop) */}
       {isOpen && (
         <div
           ref={containerRef}
-          className="fixed left-[max(0.75rem,env(safe-area-inset-left,0px))] right-[max(0.75rem,env(safe-area-inset-right,0px))] top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)] md:left-auto md:right-0 md:top-12 md:w-96 bg-surface-container-lowest rounded-2xl border border-outline-variant/30 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[80vh]"
+          role="dialog"
+          aria-label="Notifications"
+          className="fixed left-[max(0.75rem,env(safe-area-inset-left,0px))] right-[max(0.75rem,env(safe-area-inset-right,0px))] top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)] md:absolute md:left-auto md:right-0 md:top-full md:mt-2 md:w-96 bg-[var(--surface-container-lowest)] rounded-2xl border border-[var(--outline-variant)]/35 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[82dvh]"
         >
           {/* Header */}
-          <div className="p-4 border-b border-outline-variant/20 flex items-center justify-between bg-surface-container-low">
+          <div className="p-3.5 pl-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between bg-[var(--surface-container-low)] shrink-0">
             <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-primary text-[20px]">notifications</span>
-              <h3 className="font-heading font-bold text-sm text-on-surface">
+              <span className="material-symbols-outlined text-[var(--primary)] text-[20px]">
+                notifications
+              </span>
+              <h2 className="font-heading font-bold text-sm text-[var(--on-surface)]">
                 Notifications
-              </h3>
+              </h2>
               {totalNotifications > 0 && (
-                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-primary/10 text-primary">
-                  {totalNotifications} new
+                <span className="text-[11px] font-mono tabular-nums font-bold px-2 py-0.5 rounded-full bg-[var(--primary)]/12 text-[var(--primary)]">
+                  {totalNotifications}
                 </span>
               )}
             </div>
 
             <button
+              type="button"
               onClick={() => setIsOpen(false)}
-              className="p-1 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors cursor-pointer"
+              aria-label="Close notifications"
+              className="w-10 h-10 rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer"
             >
               <span className="material-symbols-outlined text-[18px]">close</span>
             </button>
           </div>
 
           {/* Filter Pills */}
-          <div className="flex bg-surface-container p-1 border-b border-outline-variant/10 overflow-x-auto text-[11px] font-mono font-semibold">
-            <button
-              onClick={() => setActiveTab('all')}
-              className={`flex-1 py-1 px-2 rounded-lg transition-all ${
-                activeTab === 'all'
-                  ? 'bg-surface-container-lowest text-primary shadow-xs font-bold'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              All ({totalNotifications})
-            </button>
-            <button
-              onClick={() => setActiveTab('debts')}
-              className={`flex-1 py-1 px-2 rounded-lg transition-all ${
-                activeTab === 'debts'
-                  ? 'bg-surface-container-lowest text-primary shadow-xs font-bold'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              Debts ({debtRequests.length + globalShareAlerts.length})
-            </button>
-            <button
-              onClick={() => setActiveTab('contacts')}
-              className={`flex-1 py-1 px-2 rounded-lg transition-all ${
-                activeTab === 'contacts'
-                  ? 'bg-surface-container-lowest text-primary shadow-xs font-bold'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              Contacts ({contactRequests.length})
-            </button>
-            <button
-              onClick={() => setActiveTab('repayments')}
-              className={`flex-1 py-1 px-2 rounded-lg transition-all ${
-                activeTab === 'repayments'
-                  ? 'bg-surface-container-lowest text-primary shadow-xs font-bold'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              Verify ({groupedPendingRepayments.length})
-            </button>
+          <div
+            role="tablist"
+            aria-label="Notification categories"
+            className="flex bg-[var(--surface-container)] p-1 border-b border-[var(--outline-variant)]/15 overflow-x-auto no-scrollbar text-xs font-semibold shrink-0 gap-0.5"
+          >
+            {[
+              { id: 'all' as const, label: 'All', count: totalNotifications },
+              { id: 'debts' as const, label: 'Loans', count: debtRequests.length + globalShareAlerts.length },
+              { id: 'contacts' as const, label: 'Friends', count: contactRequests.length },
+              { id: 'repayments' as const, label: 'Verify', count: groupedPendingRepayments.length },
+            ].map((tab) => {
+              const selected = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex-1 min-h-[38px] px-2 rounded-lg transition-all whitespace-nowrap cursor-pointer ${
+                    selected
+                      ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs font-bold'
+                      : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
+                  }`}
+                >
+                  <span>{tab.label}</span>{' '}
+                  <span className="font-mono tabular-nums text-[11px] opacity-80">({tab.count})</span>
+                </button>
+              );
+            })}
           </div>
 
           {/* Web Desktop Notifications Prompt */}
           {webPermission === 'default' && (
-            <div className="p-2.5 mx-3 mt-2 rounded-xl bg-primary/10 border border-primary/20 flex items-center justify-between text-xs text-on-surface">
+            <div className="p-3 mx-3 mt-2.5 rounded-xl bg-[var(--primary)]/10 border border-[var(--primary)]/20 flex items-center justify-between gap-2 text-xs text-[var(--on-surface)] shrink-0">
               <div className="flex items-center gap-2 min-w-0">
-                <span className="material-symbols-outlined text-primary text-[18px] shrink-0">
+                <span className="material-symbols-outlined text-[var(--primary)] text-[18px] shrink-0">
                   notifications_active
                 </span>
-                <span className="truncate text-[11px] leading-tight">
-                  Turn on instant alerts for new repayment &amp; sync requests (even when closed)
+                <span className="text-xs leading-snug">
+                  Enable push alerts for approvals and repayments
                 </span>
               </div>
               <button
                 type="button"
                 onClick={handleEnableWebNotifications}
-                className="px-2.5 py-1 rounded-lg bg-primary text-on-primary text-[11px] font-mono font-bold hover:brightness-110 shrink-0 ml-2 shadow-xs"
+                className="px-3 min-h-[38px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 shrink-0 shadow-xs cursor-pointer"
               >
                 Enable
               </button>
             </div>
           )}
 
-          {/* List Content */}
-          <div className="overflow-y-auto p-3 space-y-3 flex-1 divide-y divide-outline-variant/10">
+          {/* Scrollable List Content */}
+          <div className="overflow-y-auto overscroll-contain p-3 space-y-3 flex-1">
             {totalNotifications === 0 ? (
               <div className="py-12 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-surface-container flex items-center justify-center mx-auto mb-2 text-on-surface-variant">
+                <div className="w-12 h-12 rounded-2xl bg-[var(--surface-container)] flex items-center justify-center mx-auto mb-2.5 text-[var(--on-surface-variant)]">
                   <span className="material-symbols-outlined text-[24px]">notifications_paused</span>
                 </div>
-                <p className="font-heading font-semibold text-sm text-on-surface">All caught up!</p>
-                <p className="font-mono text-xs text-on-surface-variant mt-0.5">
-                  No pending lending requests or verifications
+                <p className="font-heading font-semibold text-sm text-[var(--on-surface)]">
+                  All caught up!
+                </p>
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  No pending loans, friend requests, or verifications
                 </p>
               </div>
             ) : null}
 
             {/* Global Share Privacy Alerts */}
             {(activeTab === 'all' || activeTab === 'debts') && globalShareAlerts.length > 0 && (
-              <div className="space-y-2.5 pt-1">
-                <div className="text-[10px] font-mono font-bold tracking-wider uppercase text-amber-600 dark:text-amber-400 px-1 flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[13px] text-amber-500">public</span>
-                  <span>Global Link Sharing Active ({globalShareAlerts.length})</span>
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-amber-700 dark:text-amber-400 px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px]">public</span>
+                  <span>Public Share Active ({globalShareAlerts.length})</span>
                 </div>
 
                 {globalShareAlerts.map((alert) => {
@@ -976,7 +1091,7 @@ export function NotificationCenter() {
                   return (
                     <div
                       key={`share-alert-${alert.debtId}`}
-                      className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2.5 shadow-xs"
+                      className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2.5 shadow-2xs"
                     >
                       <div className="flex items-start gap-2.5">
                         <Avatar
@@ -986,43 +1101,43 @@ export function NotificationCenter() {
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <p className="text-xs font-bold text-on-surface truncate">
+                            <p className="text-xs font-bold text-[var(--on-surface)] truncate">
                               {alert.enabledByName}
                             </p>
-                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-600 dark:text-amber-400 font-mono text-[9px] font-bold uppercase">
-                              Global Link ON
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-bold uppercase">
+                              Public Link On
                             </span>
                           </div>
-                          <p className="font-mono text-[11px] text-on-surface-variant mt-0.5 leading-snug">
-                            Enabled public global sharing for your{' '}
-                            <strong className="text-on-surface font-bold">
+                          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5 leading-snug">
+                            Turned on a read-only public link for your{' '}
+                            <strong className="text-[var(--on-surface)] font-numeric-ticker font-bold">
                               {formatCurrency(alert.principal, alert.currency)}
                             </strong>{' '}
-                            transaction.
+                            record.
                           </p>
                           {cleanNote && (
-                            <p className="text-[11px] text-on-surface-variant/80 italic mt-1 line-clamp-1">
+                            <p className="text-xs text-[var(--on-surface-variant)]/85 italic mt-1 line-clamp-1">
                               &quot;{cleanNote}&quot;
                             </p>
                           )}
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-amber-500/20">
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-amber-500/20">
                         <div className="flex items-center gap-1.5">
                           <Link
                             href={`/transactions?debt=${alert.debtId}`}
                             onClick={() => setIsOpen(false)}
-                            className="px-2.5 py-1 rounded-lg border border-outline-variant/40 text-on-surface font-mono text-[10px] font-bold hover:bg-surface-container transition-colors"
+                            className="px-2.5 min-h-[38px] rounded-xl border border-[var(--outline-variant)]/40 text-[var(--on-surface)] text-xs font-semibold hover:bg-[var(--surface-container)] transition-colors flex items-center"
                           >
-                            View Details
+                            View
                           </Link>
                           <button
                             type="button"
                             disabled={actionLoadingId === `dismiss-${alert.debtId}`}
                             onClick={() => handleDismissGlobalShareAlert(alert)}
-                            className="px-2 py-1 rounded-lg text-on-surface-variant hover:text-on-surface font-mono text-[10px] font-semibold cursor-pointer disabled:opacity-50"
-                            title="Keep global link ON and dismiss this alert"
+                            className="px-2.5 min-h-[38px] rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                            title="Keep public link ON and dismiss this alert"
                           >
                             Keep On
                           </button>
@@ -1032,13 +1147,11 @@ export function NotificationCenter() {
                           type="button"
                           disabled={actionLoadingId === `share-${alert.debtId}`}
                           onClick={() => handleDisableGlobalShareAlert(alert)}
-                          className="px-2.5 py-1 rounded-lg bg-red-500 text-white font-mono text-[10px] font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                          className="px-3 min-h-[38px] rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition-colors shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
                         >
-                          <span className="material-symbols-outlined text-[13px]">link_off</span>
+                          <span className="material-symbols-outlined text-[14px]">link_off</span>
                           <span>
-                            {actionLoadingId === `share-${alert.debtId}`
-                              ? 'Turning Off...'
-                              : 'Turn Off Link'}
+                            {actionLoadingId === `share-${alert.debtId}` ? 'Turning Off...' : 'Turn Off'}
                           </span>
                         </button>
                       </div>
@@ -1048,24 +1161,24 @@ export function NotificationCenter() {
               </div>
             )}
 
-            {/* Debt Requests */}
+            {/* Loan & Debt Requests */}
             {(activeTab === 'all' || activeTab === 'debts') && debtRequests.length > 0 && (
-              <div className="space-y-2.5 pt-1">
-                <div className="text-[10px] font-mono font-bold tracking-wider uppercase text-on-surface-variant px-1 flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[13px] text-amber-500">payments</span>
-                  <span>Lending &amp; Debt Requests ({debtRequests.length})</span>
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-[var(--on-surface-variant)] px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px] text-amber-500">payments</span>
+                  <span>Pending Approvals ({debtRequests.length})</span>
                 </div>
 
                 {debtRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="p-3 rounded-xl bg-surface-container-low border border-amber-500/20 space-y-2.5 shadow-xs"
+                    className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-amber-500/25 space-y-2.5 shadow-2xs"
                   >
                     <Link
                       href={`/directory/detail?id=${req.counterparty?.id || req.id}`}
                       onClick={() => setIsOpen(false)}
                       className="flex items-start gap-2.5 hover:opacity-90 group cursor-pointer"
-                      title={`View ${req.counterparty.full_name}'s contact ledger`}
+                      title={`View ${req.counterparty.full_name}'s ledger`}
                     >
                       <Avatar
                         src={req.counterparty.avatar_url}
@@ -1073,12 +1186,13 @@ export function NotificationCenter() {
                         size="sm"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="text-xs font-bold text-on-surface group-hover:text-primary group-hover:underline transition-colors truncate">
+                        <p className="text-xs font-bold text-[var(--on-surface)] group-hover:text-[var(--primary)] group-hover:underline transition-colors truncate">
                           {req.counterparty.full_name}
                         </p>
-                        <p className="font-mono text-[11px] text-on-surface-variant mt-0.5">
-                          {req.direction === 'lent' ? 'Sent you a loan of' : 'Requests to borrow'}{' '}
-                          <strong className="text-on-surface font-bold">
+                        {/* FIXED COPY: direction === 'lent' means current user is lender -> counterparty wants to borrow */}
+                        <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                          {req.direction === 'lent' ? 'Wants to borrow' : 'Sent you a loan of'}{' '}
+                          <strong className="text-[var(--on-surface)] font-numeric-ticker font-bold">
                             {formatCurrency(req.principal, req.currency)}
                           </strong>
                         </p>
@@ -1089,14 +1203,14 @@ export function NotificationCenter() {
                             <>
                               {split && (
                                 <div className="mt-1">
-                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-primary/15 text-primary border border-primary/25 text-[10px] font-mono font-bold">
-                                    <span className="material-symbols-outlined text-[11px]">call_split</span>
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/25 text-[11px] font-semibold">
+                                    <span className="material-symbols-outlined text-[12px]">call_split</span>
                                     <span>Split: {split.title}</span>
                                   </span>
                                 </div>
                               )}
                               {cleanNote && (
-                                <p className="text-[11px] text-on-surface-variant/80 italic mt-1 line-clamp-2">
+                                <p className="text-xs text-[var(--on-surface-variant)]/85 italic mt-1 line-clamp-2">
                                   &quot;{cleanNote}&quot;
                                 </p>
                               )}
@@ -1106,12 +1220,12 @@ export function NotificationCenter() {
                       </div>
                     </Link>
 
-                    <div className="flex items-center justify-end gap-2 pt-1 border-t border-outline-variant/15">
+                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--outline-variant)]/15">
                       <button
                         type="button"
                         disabled={actionLoadingId === req.id}
                         onClick={() => handleAcceptDebt(req.id, 'declined')}
-                        className="px-2.5 py-1 rounded-lg border border-error/30 text-error font-mono text-xs font-bold hover:bg-error/10 transition-colors disabled:opacity-50 cursor-pointer"
+                        className="px-3 min-h-[40px] rounded-xl border border-[var(--error)]/30 text-[var(--error)] text-xs font-bold hover:bg-[var(--error)]/10 transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         Decline
                       </button>
@@ -1119,9 +1233,9 @@ export function NotificationCenter() {
                         type="button"
                         disabled={actionLoadingId === req.id}
                         onClick={() => handleAcceptDebt(req.id, 'active')}
-                        className="px-3 py-1 rounded-lg bg-primary text-on-primary font-mono text-xs font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                        className="px-3.5 min-h-[40px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
                       >
-                        <span className="material-symbols-outlined text-[14px]">check</span>
+                        <span className="material-symbols-outlined text-[15px]">check</span>
                         <span>Accept</span>
                       </button>
                     </div>
@@ -1132,22 +1246,24 @@ export function NotificationCenter() {
 
             {/* Contact Connection Requests */}
             {(activeTab === 'all' || activeTab === 'contacts') && contactRequests.length > 0 && (
-              <div className="space-y-2.5 pt-3">
-                <div className="text-[10px] font-mono font-bold tracking-wider uppercase text-on-surface-variant px-1 flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[13px] text-primary">person_add</span>
-                  <span>Contact Nudges ({contactRequests.length})</span>
+              <div className="space-y-2.5 pt-1">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-[var(--on-surface-variant)] px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">
+                    person_add
+                  </span>
+                  <span>Friend Requests ({contactRequests.length})</span>
                 </div>
 
                 {contactRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="p-3 rounded-xl bg-surface-container-low border border-primary/20 space-y-2.5 shadow-xs"
+                    className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--primary)]/20 space-y-2.5 shadow-2xs"
                   >
                     <Link
                       href={`/directory/detail?id=${req.sender?.id || req.id}`}
                       onClick={() => setIsOpen(false)}
                       className="flex items-center gap-2.5 hover:opacity-90 group cursor-pointer"
-                      title={`View ${req.sender.full_name}'s contact ledger`}
+                      title={`View ${req.sender.full_name}'s profile`}
                     >
                       <Avatar
                         src={req.sender.avatar_url}
@@ -1155,21 +1271,21 @@ export function NotificationCenter() {
                         size="sm"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="text-xs font-bold text-on-surface group-hover:text-primary group-hover:underline transition-colors truncate">
+                        <p className="text-xs font-bold text-[var(--on-surface)] group-hover:text-[var(--primary)] group-hover:underline transition-colors truncate">
                           {req.sender.full_name}
                         </p>
-                        <p className="font-mono text-[11px] text-on-surface-variant">
-                          Wants to add you to their DebtSync directory
+                        <p className="text-xs text-[var(--on-surface-variant)]">
+                          Wants to connect on DebtSync
                         </p>
                       </div>
                     </Link>
 
-                    <div className="flex items-center justify-end gap-2 pt-1 border-t border-outline-variant/15">
+                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--outline-variant)]/15">
                       <button
                         type="button"
                         disabled={actionLoadingId === req.id}
                         onClick={() => handleRespondContact(req.id, 'declined')}
-                        className="px-2.5 py-1 rounded-lg border border-outline-variant/40 text-on-surface-variant font-mono text-xs font-bold hover:bg-surface-container transition-colors disabled:opacity-50 cursor-pointer"
+                        className="px-3 min-h-[40px] rounded-xl border border-[var(--outline-variant)]/40 text-[var(--on-surface-variant)] text-xs font-bold hover:bg-[var(--surface-container)] transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         Ignore
                       </button>
@@ -1177,9 +1293,9 @@ export function NotificationCenter() {
                         type="button"
                         disabled={actionLoadingId === req.id}
                         onClick={() => handleRespondContact(req.id, 'accepted')}
-                        className="px-3 py-1 rounded-lg bg-primary text-on-primary font-mono text-xs font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                        className="px-3.5 min-h-[40px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
                       >
-                        <span className="material-symbols-outlined text-[14px]">person_check</span>
+                        <span className="material-symbols-outlined text-[15px]">person_check</span>
                         <span>Connect</span>
                       </button>
                     </div>
@@ -1188,18 +1304,18 @@ export function NotificationCenter() {
               </div>
             )}
 
-            {/* Repayment Verifications (Consolidated per Counterparty with Breakdown & Single Action) */}
+            {/* Repayment Verifications */}
             {(activeTab === 'all' || activeTab === 'repayments') && groupedPendingRepayments.length > 0 && (
-              <div className="space-y-2.5 pt-3">
-                <div className="text-[10px] font-mono font-bold tracking-wider uppercase text-on-surface-variant px-1 flex items-center gap-1">
-                  <span className="material-symbols-outlined text-[13px] text-emerald-500">verified</span>
-                  <span>Repayments Awaiting Verification ({groupedPendingRepayments.length})</span>
+              <div className="space-y-2.5 pt-1">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-[var(--on-surface-variant)] px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px] text-emerald-500">verified</span>
+                  <span>Repayments to Verify ({groupedPendingRepayments.length})</span>
                 </div>
 
                 {groupedPendingRepayments.map((group) => (
                   <div
                     key={group.groupKey}
-                    className="p-3 rounded-xl bg-surface-container-low border border-emerald-500/20 space-y-2.5 shadow-xs"
+                    className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-emerald-500/25 space-y-2.5 shadow-2xs"
                   >
                     <div className="flex items-start gap-2.5">
                       <Avatar
@@ -1212,45 +1328,45 @@ export function NotificationCenter() {
                           <Link
                             href={`/directory/detail?id=${group.payer.id}`}
                             onClick={() => setIsOpen(false)}
-                            className="text-xs font-bold text-on-surface hover:text-primary hover:underline truncate"
+                            className="text-xs font-bold text-[var(--on-surface)] hover:text-[var(--primary)] hover:underline truncate"
                           >
                             {group.payer.full_name}
                           </Link>
                           {group.items.length > 1 && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25 font-mono text-[9px] font-bold uppercase shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 text-[10px] font-bold uppercase shrink-0">
                               {group.items.length} Loans
                             </span>
                           )}
                         </div>
-                        <p className="font-mono text-[11px] text-on-surface-variant mt-0.5">
+                        <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
                           Reported {group.items.length > 1 ? 'bulk repayment' : 'repayment'} of{' '}
-                          <strong className="text-emerald-600 dark:text-emerald-400 font-bold">
+                          <strong className="text-emerald-600 dark:text-emerald-400 font-numeric-ticker font-bold">
                             {formatCurrency(group.totalAmount, group.currency)}
                           </strong>
                         </p>
 
                         {/* Itemized Breakdown */}
-                        <div className="mt-2 rounded-lg bg-surface-container border border-outline-variant/25 divide-y divide-outline-variant/15 overflow-hidden">
-                          <div className="px-2.5 py-1 bg-surface-container-high/50 flex items-center justify-between text-[9px] font-mono font-bold uppercase tracking-wider text-on-surface-variant">
+                        <div className="mt-2 rounded-lg bg-[var(--surface-container)] border border-[var(--outline-variant)]/25 divide-y divide-[var(--outline-variant)]/15 overflow-hidden">
+                          <div className="px-2.5 py-1 bg-[var(--surface-container-high)]/50 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)]">
                             <span>Loan Breakdown</span>
                             <span>Allocated</span>
                           </div>
                           {group.items.map((item) => (
                             <div
                               key={item.id}
-                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] font-mono"
+                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
                             >
                               <div className="min-w-0 flex-1">
-                                <span className="text-on-surface font-medium truncate block">
+                                <span className="text-[var(--on-surface)] font-medium truncate block">
                                   {item.debtLabel}
                                 </span>
                                 {item.debtInterestRate > 0 && (
-                                  <span className="text-[9px] text-on-surface-variant">
+                                  <span className="font-mono tabular-nums text-[10px] text-[var(--on-surface-variant)]">
                                     {item.debtInterestRate}% APR
                                   </span>
                                 )}
                               </div>
-                              <span className="font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                              <span className="font-numeric-ticker font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
                                 {formatCurrency(item.amount, group.currency)}
                               </span>
                             </div>
@@ -1258,7 +1374,7 @@ export function NotificationCenter() {
                         </div>
 
                         {group.commonNote && (
-                          <p className="text-[11px] text-on-surface-variant/80 italic mt-1.5 line-clamp-2">
+                          <p className="text-xs text-[var(--on-surface-variant)]/85 italic mt-1.5 line-clamp-2">
                             &quot;{group.commonNote}&quot;
                           </p>
                         )}
@@ -1266,15 +1382,15 @@ export function NotificationCenter() {
                         {group.transactionRef && (() => {
                           const disp = formatPaymentMethodDisplay(group.paymentMethod, group.transactionRef);
                           return (
-                            <div className="mt-2 p-2 rounded-lg bg-surface-container border border-outline-variant/25 flex items-center justify-between text-[11px] font-mono">
+                            <div className="mt-2 p-2 rounded-lg bg-[var(--surface-container)] border border-[var(--outline-variant)]/25 flex items-center justify-between gap-2 text-xs">
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="material-symbols-outlined text-[14px] text-primary shrink-0">
+                                <span className="material-symbols-outlined text-[15px] text-[var(--primary)] shrink-0">
                                   {disp.icon}
                                 </span>
-                                <span className="text-on-surface-variant font-semibold">
-                                  {disp.fullLabel} Ref:
+                                <span className="text-[var(--on-surface-variant)] font-medium shrink-0">
+                                  {disp.fullLabel}:
                                 </span>
-                                <span className="font-bold text-on-surface truncate select-all">
+                                <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] truncate select-all">
                                   {group.transactionRef}
                                 </span>
                               </div>
@@ -1282,13 +1398,13 @@ export function NotificationCenter() {
                                 type="button"
                                 onClick={() => {
                                   if (group.transactionRef) {
-                                    navigator.clipboard.writeText(group.transactionRef);
+                                    handleCopyReference(group.transactionRef);
                                   }
                                 }}
-                                className="text-primary hover:underline shrink-0 ml-1.5 flex items-center gap-0.5 text-[10px] font-bold cursor-pointer"
-                                title="Copy reference ID to check in banking app"
+                                className="text-[var(--primary)] hover:underline shrink-0 flex items-center gap-1 text-xs font-bold cursor-pointer min-h-[32px] px-1.5"
+                                title="Copy reference ID"
                               >
-                                <span className="material-symbols-outlined text-[13px]">content_copy</span>
+                                <span className="material-symbols-outlined text-[14px]">content_copy</span>
                                 <span>Copy</span>
                               </button>
                             </div>
@@ -1297,27 +1413,31 @@ export function NotificationCenter() {
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-end gap-2 pt-1.5 border-t border-outline-variant/15">
+                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--outline-variant)]/15">
                       <button
                         type="button"
                         disabled={actionLoadingId === group.groupKey}
-                        onClick={() => handleVerifyRepaymentGroup(group.paymentIds, 'declined', group.groupKey)}
-                        className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-error/30 text-error font-mono text-xs font-bold hover:bg-error/10 transition-colors disabled:opacity-50 cursor-pointer"
+                        onClick={() =>
+                          handleVerifyRepaymentGroup(group.paymentIds, 'declined', group.groupKey)
+                        }
+                        className="px-3 min-h-[40px] rounded-xl border border-[var(--error)]/30 text-[var(--error)] text-xs font-bold hover:bg-[var(--error)]/10 transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         Dispute
                       </button>
                       <button
                         type="button"
                         disabled={actionLoadingId === group.groupKey}
-                        onClick={() => handleVerifyRepaymentGroup(group.paymentIds, 'accepted', group.groupKey)}
-                        className="px-3 py-1.5 min-h-[34px] rounded-lg bg-emerald-600 text-white font-mono text-xs font-bold hover:opacity-90 transition-opacity shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                        onClick={() =>
+                          handleVerifyRepaymentGroup(group.paymentIds, 'accepted', group.groupKey)
+                        }
+                        className="px-3.5 min-h-[40px] rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-colors shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
                       >
-                        <span className="material-symbols-outlined text-[14px]">done_all</span>
+                        <span className="material-symbols-outlined text-[15px]">done_all</span>
                         <span>
                           {actionLoadingId === group.groupKey
                             ? 'Verifying...'
                             : group.items.length > 1
-                              ? `Verify Receipt (${group.items.length})`
+                              ? `Verify All (${group.items.length})`
                               : 'Verify Receipt'}
                         </span>
                       </button>

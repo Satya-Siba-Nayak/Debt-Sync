@@ -21,12 +21,12 @@ export function CopyReceiptButton({ url }: CopyReceiptButtonProps) {
     <button
       type="button"
       onClick={handleCopy}
-      className="px-5 py-3.5 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container-high)] font-mono text-xs font-semibold text-[var(--on-surface)] flex items-center justify-center gap-1.5 min-h-[48px] cursor-pointer transition-colors"
+      className="px-5 py-3.5 rounded-xl border border-[var(--outline-variant)]/45 hover:bg-[var(--surface-container-high)] text-sm font-semibold text-[var(--on-surface)] flex items-center justify-center gap-2 min-h-[48px] cursor-pointer transition-colors"
     >
-      <span className="material-symbols-outlined text-[16px]">
+      <span className="material-symbols-outlined text-[18px]">
         {copied ? 'check' : 'content_copy'}
       </span>
-      <span>{copied ? 'Copied Receipt Link' : 'Copy Receipt Link'}</span>
+      <span>{copied ? 'Copied Link' : 'Copy Receipt Link'}</span>
     </button>
   );
 }

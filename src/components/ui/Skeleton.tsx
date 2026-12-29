@@ -16,18 +16,34 @@ export function Skeleton({ className = '' }: SkeletonProps) {
 
 export function SkeletonBalanceCards() {
   return (
-    <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
-      {[1, 2, 3].map((i) => (
+    <section className="grid grid-cols-1 md:grid-cols-4 gap-4 md:gap-5">
+      {/* Hero Net Position Card (spans 2 columns on desktop to match BalanceCards) */}
+      <div className="md:col-span-2 rounded-2xl p-6 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 shadow-sm space-y-4">
+        <div className="flex items-center justify-between">
+          <Skeleton className="h-4 w-36" />
+          <Skeleton className="h-6 w-24 rounded-full" />
+        </div>
+        <Skeleton className="h-10 w-48" />
+        <Skeleton className="h-2 w-full rounded-full" />
+        <div className="flex justify-between pt-2">
+          <Skeleton className="h-3 w-28" />
+          <Skeleton className="h-3 w-28" />
+        </div>
+      </div>
+
+      {/* Lent & Owed Cards (1 column each on desktop) */}
+      {[1, 2].map((i) => (
         <div
           key={i}
-          className="rounded-2xl p-6 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 shadow-sm space-y-4"
+          className="md:col-span-1 rounded-2xl p-6 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 shadow-sm space-y-4"
         >
           <div className="flex items-center justify-between">
-            <Skeleton className="h-4 w-28" />
+            <Skeleton className="h-4 w-24" />
             <Skeleton className="h-8 w-8 rounded-xl" />
           </div>
-          <Skeleton className="h-9 w-40" />
-          <Skeleton className="h-3 w-32" />
+          <Skeleton className="h-9 w-32" />
+          <Skeleton className="h-5 w-28 rounded-md" />
+          <Skeleton className="h-3 w-24" />
         </div>
       ))}
     </section>

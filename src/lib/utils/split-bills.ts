@@ -1,4 +1,4 @@
-import { Debt, SplitBillDetails, SplitBillParticipant } from '../types/database';
+import { Debt, SplitBillDetails } from '../types/database';
 import { round2 } from './interest';
 import { isSameEmail } from './email-normalize';
 
@@ -18,7 +18,22 @@ export interface TransactionShareSnapshotLog {
   id: string;
   action: string;
   created_at: string;
-  details?: Record<string, any>;
+  details?: Record<string, unknown>;
+}
+
+export interface DebtLike {
+  id?: string | null;
+  split_group_id?: string | null;
+  split_details?: SplitBillDetails | Record<string, unknown> | string | null;
+  share_details?: TransactionShareMetadata | Record<string, unknown> | null;
+  notes?: string | null;
+  lender_id?: string | null;
+  borrower_id?: string | null;
+  created_by?: string | null;
+  lender?: { email?: string | null } | null;
+  borrower?: { email?: string | null } | null;
+  lender_email?: string | null;
+  borrower_email?: string | null;
 }
 
 export interface TransactionShareMetadata {
@@ -89,7 +104,7 @@ export function calculateEqualSplit(totalAmount: number, numParticipants: number
 /**
  * Checks whether a debt record was generated from a group expense split bill.
  */
-export function isSplitDebt(debt: Debt | any): boolean {
+export function isSplitDebt(debt: Debt | DebtLike | null | undefined): boolean {
   if (!debt) return false;
   if (debt.split_group_id || debt.split_details) return true;
   if (typeof debt.notes === 'string' && debt.notes.includes('[SPLIT:')) return true;
@@ -157,20 +172,27 @@ export function findShareTagRange(text: string): { startIdx: number; endIdx: num
  * Robustly parses SplitBillDetails from either native column (split_details)
  * or structured notes fallback tag ([SPLIT:{...}]).
  */
-export function parseSplitDetails(debt: Debt | any): SplitBillDetails | null {
-  if (!debt) return null;
+export function parseSplitDetails(debt: Debt | DebtLike | string | null | undefined): SplitBillDetails | null {
+  if (!debt || typeof debt !== 'object') return null;
 
   // 1. Direct JSON column (Postgres JSONB)
-  if (debt.split_details && typeof debt.split_details === 'object' && debt.split_details.groupId) {
+  if (
+    debt.split_details &&
+    typeof debt.split_details === 'object' &&
+    'groupId' in debt.split_details &&
+    Boolean(debt.split_details.groupId)
+  ) {
     return debt.split_details as SplitBillDetails;
   }
 
   // 2. Stringified JSON column
   if (typeof debt.split_details === 'string') {
     try {
-      const parsed = JSON.parse(debt.split_details);
-      if (parsed && parsed.groupId) return parsed;
-    } catch (_) {}
+      const parsed: unknown = JSON.parse(debt.split_details);
+      if (parsed && typeof parsed === 'object' && 'groupId' in parsed && (parsed as { groupId?: unknown }).groupId) {
+        return parsed as SplitBillDetails;
+      }
+    } catch {}
   }
 
   // 3. Structured Note prefix fallback: [SPLIT:{...}]
@@ -179,8 +201,13 @@ export function parseSplitDetails(debt: Debt | any): SplitBillDetails | null {
       const range = findSplitTagRange(debt.notes);
       if (range) {
         const jsonStr = debt.notes.slice(range.startIdx + 7, range.endIdx);
-        const parsed = JSON.parse(jsonStr);
-        if (parsed && (parsed.groupId || parsed.title)) {
+        const parsed: unknown = JSON.parse(jsonStr);
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          (('groupId' in parsed && (parsed as { groupId?: unknown }).groupId) ||
+            ('title' in parsed && (parsed as { title?: unknown }).title))
+        ) {
           return parsed as SplitBillDetails;
         }
       }
@@ -195,10 +222,15 @@ export function parseSplitDetails(debt: Debt | any): SplitBillDetails | null {
 /**
  * Parses TransactionShareMetadata from a debt's notes ([SHARE:{...}]) or native share_details column.
  */
-export function parseShareMetadata(debt: Debt | any): TransactionShareMetadata | null {
+export function parseShareMetadata(debt: Debt | DebtLike | string | null | undefined): TransactionShareMetadata | null {
   if (!debt) return null;
 
-  if (debt.share_details && typeof debt.share_details === 'object') {
+  if (
+    typeof debt === 'object' &&
+    'share_details' in debt &&
+    debt.share_details &&
+    typeof debt.share_details === 'object'
+  ) {
     return debt.share_details as TransactionShareMetadata;
   }
 
@@ -208,7 +240,7 @@ export function parseShareMetadata(debt: Debt | any): TransactionShareMetadata |
       const range = findShareTagRange(notesStr);
       if (range) {
         const jsonStr = notesStr.slice(range.startIdx + 7, range.endIdx);
-        const parsed = JSON.parse(jsonStr);
+        const parsed: unknown = JSON.parse(jsonStr);
         if (parsed && typeof parsed === 'object') {
           return parsed as TransactionShareMetadata;
         }
@@ -261,9 +293,8 @@ export function getCleanDebtNotes(notes: string | null | undefined): string {
   cleaned = cleaned.replace(/^,?"[^"]*":(?:null|"[^"]*"|\d+|true|false)(?:,[^]]*)*\]*\]*/i, '').trim();
   cleaned = cleaned.replace(/^\]+/, '').trim();
 
-  // 4. Strip auto-generated title fallbacks if user didn't write an explicit personal note
+  // 4. Strip auto-generated generic title fallback only (preserve user notes like "Split: Dinner")
   cleaned = cleaned.replace(/^Group Split Bill(\s*-\s*)?/i, '').trim();
-  cleaned = cleaned.replace(/^Split:\s*[^-\n]+(\s*-\s*)?/i, '').trim();
 
   return cleaned.trim();
 }
@@ -271,7 +302,7 @@ export function getCleanDebtNotes(notes: string | null | undefined): string {
 /**
  * Returns a clean, human-readable title/label for any debt (handling split bills, custom notes, and fallback IDs).
  */
-export function getDebtDisplayLabel(debt: Debt | any): string {
+export function getDebtDisplayLabel(debt: Debt | DebtLike | null | undefined): string {
   if (!debt) return 'Loan';
   const split = parseSplitDetails(debt);
   const cleanNote = getCleanDebtNotes(debt.notes);
@@ -350,7 +381,7 @@ export function buildSplitNotes(
  * of a debt agreement — including the Lender, the Borrower, or any participant in a Split Bill group!
  */
 export function isUserParticipantInDebt(
-  debt: Debt | any,
+  debt: Debt | DebtLike | null | undefined,
   user: { id?: string | null; email?: string | null } | null | undefined,
   userSecondaryEmails: string[] = []
 ): { isParticipant: boolean; role: 'lender' | 'borrower' | 'split_member' | 'none' } {
@@ -376,8 +407,8 @@ export function isUserParticipantInDebt(
   }
 
   // 2. Email match against Lender or Borrower profile email
-  const lenderEmail = debt.lender?.email || debt.lender_email || '';
-  const borrowerEmail = debt.borrower?.email || debt.borrower_email || '';
+  const lenderEmail = debt.lender?.email || ('lender_email' in debt ? debt.lender_email : '') || '';
+  const borrowerEmail = debt.borrower?.email || ('borrower_email' in debt ? debt.borrower_email : '') || '';
 
   if (lenderEmail && allUserEmails.some((ue) => isSameEmail(ue, lenderEmail))) {
     return { isParticipant: true, role: 'lender' };

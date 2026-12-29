@@ -1,13 +1,12 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, Suspense } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
-import { Debt, Payment } from '@/lib/types/database';
-import { calculateDebtBalance, isDebtPurgedByAdmin, round2 } from '@/lib/utils/interest';
-import { formatCurrency } from '@/lib/utils/currency';
+import { Debt, Payment, Profile } from '@/lib/types/database';
+import { calculateDebtBalance, isDebtPurgedByAdmin, round2, SETTLEMENT_TOLERANCE } from '@/lib/utils/interest';
+import { formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { PersonCard, PersonSummary } from '@/components/directory/PersonCard';
-import { AddPersonModal } from '@/components/directory/AddPersonModal';
-import { RecordDebtModal } from '@/components/debts/RecordDebtModal';
 import { isSameEmail } from '@/lib/utils/email-normalize';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
@@ -19,11 +18,24 @@ import {
   getCachedServerTrustScore,
 } from '@/lib/utils/trust-score';
 import { getCleanDebtNotes, parseSplitDetails } from '@/lib/utils/split-bills';
+import { connectViaInviteToken } from '@/lib/utils/profile-lookup';
+import { useToast } from '@/components/ui/ToastProvider';
 
 type SortOption = 'recent' | 'alpha_asc' | 'alpha_desc' | 'balance_desc' | 'trust_score';
 
-export default function PeopleDirectoryPage() {
+interface ContactJoinRow {
+  contact_id: string;
+  nickname: string | null;
+  created_at?: string | null;
+  profile: (Profile & { is_purged?: boolean; is_isolated?: boolean; is_verified?: boolean }) | null;
+}
+
+const SYSTEM_PURGED_ID = '00000000-0000-0000-0000-000000000001';
+
+function PeopleDirectoryContent() {
   const supabase = createClient();
+  const searchParams = useSearchParams();
+  const { toast } = useToast();
 
   const initialCache = getLedgerCache();
   const [loading, setLoading] = useState(!initialCache?.people);
@@ -33,9 +45,26 @@ export default function PeopleDirectoryPage() {
   const [filterTab, setFilterTab] = useState<'all' | 'active' | 'settled'>('all');
   const [sortBy, setSortBy] = useState<SortOption>('recent');
 
-  // Modal states
-  const [isAddPersonOpen, setIsAddPersonOpen] = useState(false);
-  const [selectedPersonForDebt, setSelectedPersonForDebt] = useState<string | null>(null);
+  // Invite token acceptance state (?invite=<token>)
+  const urlInviteToken = searchParams?.get('invite')?.trim() || null;
+  const [dismissedInviteToken, setDismissedInviteToken] = useState<string | null>(null);
+  const pendingInviteToken =
+    urlInviteToken && urlInviteToken !== dismissedInviteToken ? urlInviteToken : null;
+  const setPendingInviteToken = (next: string | null) => {
+    if (next === null && urlInviteToken) {
+      setDismissedInviteToken(urlInviteToken);
+    }
+  };
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
+
+  const stripInviteParamFromUrl = () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('invite');
+      window.history.replaceState({}, '', url.pathname + (url.search || ''));
+    } catch {}
+  };
 
   const fetchDirectoryData = useCallback(async () => {
     try {
@@ -44,7 +73,6 @@ export default function PeopleDirectoryPage() {
 
       await claimUserProfile(user);
 
-      // Fetch settings, contacts, and debts concurrently
       const [settingsRes, contactRowsRes, debtRowsRes] = await Promise.all([
         supabase
           .from('user_settings')
@@ -54,24 +82,25 @@ export default function PeopleDirectoryPage() {
         supabase
           .from('contacts')
           .select(`
-            contact_id, nickname,
-            profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
+            contact_id, nickname, created_at,
+            profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
           `)
           .eq('owner_id', user.id),
         supabase
           .from('debts')
           .select(`
             *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, phone, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, phone, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
+            lender:profiles!debts_lender_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url),
+            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
           `)
           .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`),
       ]);
 
-      if (settingsRes.data?.default_currency) setCurrency(settingsRes.data.default_currency);
+      const activeCurrency = (settingsRes.data?.default_currency || 'inr').toLowerCase();
+      setCurrency(activeCurrency);
 
-      const contactRows = contactRowsRes.data;
-      const allDebts: Debt[] = (debtRowsRes.data as any) || [];
+      const contactRows = (contactRowsRes.data as unknown as ContactJoinRow[] | null) || [];
+      const allDebts: Debt[] = (debtRowsRes.data as Debt[] | null) || [];
       const debtIds = allDebts.map((d) => d.id);
       let allPayments: Payment[] = [];
 
@@ -80,67 +109,57 @@ export default function PeopleDirectoryPage() {
           .from('payments')
           .select('*')
           .in('debt_id', debtIds);
-        allPayments = (paymentRows as any) || [];
+        allPayments = (paymentRows as Payment[] | null) || [];
       }
 
-      // Collect all counterparties (from contacts + from debts)
       const peopleMap = new Map<string, PersonSummary>();
       const profileFlagsMap = new Map<string, { isIsolated?: boolean; isVerified?: boolean }>();
 
-      // Initialize from contacts (excluding purged / system tombstone accounts)
-      if (contactRows) {
-        for (const c of contactRows as any[]) {
-          if (
-            !c.profile ||
-            c.contact_id === '00000000-0000-0000-0000-000000000001' ||
-            Boolean(c.profile.is_purged)
-          ) {
-            continue;
-          }
-          profileFlagsMap.set(c.contact_id, {
-            isIsolated: Boolean(c.profile.is_isolated),
-            isVerified: Boolean(c.profile.is_verified),
-          });
-          const contactCreated = c.created_at ? new Date(c.created_at).getTime() : 0;
-          peopleMap.set(c.contact_id, {
-            id: c.contact_id,
-            name: c.nickname || c.profile.full_name || c.profile.email,
-            email: c.profile.email,
-            phone: c.profile.phone,
-            avatarUrl: c.profile.avatar_url || null,
-            secondaryEmails: c.profile.secondary_emails || [],
-            netBalance: 0,
-            lentAmount: 0,
-            owedAmount: 0,
-            status: c.profile.is_shadow ? 'pending' : 'settled',
-            isShadow: c.profile.is_shadow,
-            notes: [],
-            lastInteractionAt: contactCreated,
-          });
+      for (const c of contactRows) {
+        const prof = Array.isArray(c.profile) ? c.profile[0] : c.profile;
+        if (!prof || c.contact_id === SYSTEM_PURGED_ID || Boolean(prof.is_purged)) {
+          continue;
         }
+        profileFlagsMap.set(c.contact_id, {
+          isIsolated: Boolean(prof.is_isolated),
+          isVerified: Boolean(prof.is_verified),
+        });
+        const contactCreated = c.created_at ? new Date(c.created_at).getTime() : 0;
+        peopleMap.set(c.contact_id, {
+          id: c.contact_id,
+          name: c.nickname || prof.full_name || prof.email,
+          email: prof.email,
+          phone: prof.phone,
+          avatarUrl: prof.avatar_url || null,
+          upiId: prof.upi_id || null,
+          secondaryEmails: prof.secondary_emails || [],
+          netBalance: 0,
+          lentAmount: 0,
+          owedAmount: 0,
+          historicalVolume: 0,
+          balancesByCurrency: {},
+          status: prof.is_shadow ? 'pending' : 'settled',
+          isShadow: prof.is_shadow,
+          notes: [],
+          lastInteractionAt: contactCreated,
+        });
       }
 
-      // Add counterparties from debts and calculate balances
       for (const d of allDebts) {
-        // Privacy & Integrity: Declined or purged requests must NEVER add counterparties to directory
         if (d.status === 'declined' || isDebtPurgedByAdmin(d)) {
           continue;
         }
 
         const isLender = d.lender_id === user.id;
         const otherParty = isLender ? d.borrower : d.lender;
-        if (
-          !otherParty ||
-          otherParty.id === '00000000-0000-0000-0000-000000000001' ||
-          Boolean((otherParty as any).is_purged)
-        ) {
+        if (!otherParty || otherParty.id === SYSTEM_PURGED_ID || Boolean(otherParty.is_purged)) {
           continue;
         }
 
         if (!profileFlagsMap.has(otherParty.id)) {
           profileFlagsMap.set(otherParty.id, {
-            isIsolated: Boolean((otherParty as any).is_isolated),
-            isVerified: Boolean((otherParty as any).is_verified),
+            isIsolated: Boolean(otherParty.is_isolated),
+            isVerified: Boolean(otherParty.is_verified),
           });
         }
 
@@ -150,12 +169,14 @@ export default function PeopleDirectoryPage() {
             name: otherParty.full_name || otherParty.email,
             email: otherParty.email,
             phone: otherParty.phone,
-            avatarUrl: (otherParty as any).avatar_url || null,
-            upiId: (otherParty as any).upi_id || null,
-            secondaryEmails: (otherParty as any).secondary_emails || [],
+            avatarUrl: otherParty.avatar_url || null,
+            upiId: otherParty.upi_id || null,
+            secondaryEmails: otherParty.secondary_emails || [],
             netBalance: 0,
             lentAmount: 0,
             owedAmount: 0,
+            historicalVolume: 0,
+            balancesByCurrency: {},
             status: otherParty.is_shadow ? 'pending' : 'settled',
             isShadow: otherParty.is_shadow,
             notes: [],
@@ -164,8 +185,10 @@ export default function PeopleDirectoryPage() {
         }
 
         const person = peopleMap.get(otherParty.id)!;
+        if (!person.upiId && otherParty.upi_id) {
+          person.upiId = otherParty.upi_id;
+        }
 
-        // Calculate most recent interaction timestamp
         const debtCreatedTime = d.created_at ? new Date(d.created_at).getTime() : 0;
         const debtAcceptedTime = d.accepted_at ? new Date(d.accepted_at).getTime() : 0;
         const debtSettledTime = d.settled_at ? new Date(d.settled_at).getTime() : 0;
@@ -174,7 +197,6 @@ export default function PeopleDirectoryPage() {
           person.lastInteractionAt = maxDebtTime;
         }
 
-        // Collect two-sided notes for instant directory searchability
         const splitInfo = parseSplitDetails(d);
         const cleanNote = getCleanDebtNotes(d.notes);
         const searchableNote = splitInfo?.title
@@ -194,25 +216,39 @@ export default function PeopleDirectoryPage() {
             person.lastInteractionAt = pmTime;
           }
         }
+
+        // Accumulate historical lifetime volume across ALL non-declined/non-purged agreements
+        const debtCode = (d.currency || activeCurrency).toLowerCase();
+        if (debtCode === activeCurrency) {
+          person.historicalVolume = round2((person.historicalVolume || 0) + (Number(d.principal) || 0));
+        } else if (!person.historicalVolume) {
+          person.historicalVolume = round2(Number(d.principal) || 0);
+        }
+
         const calc = calculateDebtBalance(d, debtPayments);
 
-        if (d.status === 'active' && calc.currentBalance > 0) {
+        if ((d.status === 'active' || d.status === 'disputed') && calc.currentBalance > SETTLEMENT_TOLERANCE) {
           person.status = 'active';
         } else if (d.status === 'pending' && person.status !== 'active') {
           person.status = 'pending';
         }
 
-        // Only confirmed active or disputed obligations contribute to active net balances
         if (d.status === 'active' || d.status === 'disputed') {
+          const balMap = person.balancesByCurrency || {};
           if (isLender) {
-            // User lent to person -> person owes user
-            person.lentAmount = round2(person.lentAmount + calc.currentBalance);
-            person.netBalance = round2(person.netBalance + calc.currentBalance);
+            balMap[debtCode] = round2((balMap[debtCode] || 0) + calc.currentBalance);
+            if (debtCode === activeCurrency) {
+              person.lentAmount = round2(person.lentAmount + calc.currentBalance);
+              person.netBalance = round2(person.netBalance + calc.currentBalance);
+            }
           } else {
-            // User borrowed from person -> user owes person
-            person.owedAmount = round2(person.owedAmount + calc.currentBalance);
-            person.netBalance = round2(person.netBalance - calc.currentBalance);
+            balMap[debtCode] = round2((balMap[debtCode] || 0) - calc.currentBalance);
+            if (debtCode === activeCurrency) {
+              person.owedAmount = round2(person.owedAmount + calc.currentBalance);
+              person.netBalance = round2(person.netBalance - calc.currentBalance);
+            }
           }
+          person.balancesByCurrency = balMap;
         }
       }
 
@@ -238,7 +274,6 @@ export default function PeopleDirectoryPage() {
       }
       setPeople(updatedPeople);
 
-      // Fetch authoritative server-provided global trust scores for all people in batch
       const personIds = updatedPeople.map((p) => p.id);
       if (personIds.length > 0) {
         const batchScores = await fetchBatchServerTrustScores(
@@ -260,7 +295,6 @@ export default function PeopleDirectoryPage() {
         });
         setPeople(serverSyncedPeople);
 
-        const activeCurrency = settingsRes.data?.default_currency || currency;
         setLedgerCache({
           userId: user.id,
           debts: allDebts,
@@ -270,7 +304,6 @@ export default function PeopleDirectoryPage() {
           timestamp: Date.now(),
         });
       } else {
-        const activeCurrency = settingsRes.data?.default_currency || currency;
         setLedgerCache({
           userId: user.id,
           debts: allDebts,
@@ -285,190 +318,321 @@ export default function PeopleDirectoryPage() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currency]);
+  }, [supabase]);
 
   useEffect(() => {
-    fetchDirectoryData();
+    const initTimer = setTimeout(() => {
+      void fetchDirectoryData();
+    }, 0);
 
-    const handleRefresh = () => fetchDirectoryData();
+    const handleRefresh = () => {
+      void fetchDirectoryData();
+    };
     window.addEventListener('debtsync:refresh', handleRefresh);
 
     const channel = supabase
       .channel('directory-realtime-updates')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        fetchDirectoryData();
+        void fetchDirectoryData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        fetchDirectoryData();
+        void fetchDirectoryData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'contacts' }, () => {
-        fetchDirectoryData();
+        void fetchDirectoryData();
       })
       .subscribe();
 
     return () => {
+      clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [fetchDirectoryData, supabase]);
 
-  // Aggregate stats across contacts
-  const totalContacts = people.length;
-  const activeDebtsCount = people.filter((p) => p.status === 'active').length;
-  const totalOwedToYou = people.reduce((sum, p) => sum + (p.netBalance > 0 ? p.netBalance : 0), 0);
-  const totalYouOwe = people.reduce((sum, p) => sum + (p.netBalance < 0 ? Math.abs(p.netBalance) : 0), 0);
+  const handleConfirmInvite = async () => {
+    if (!pendingInviteToken || acceptingInvite) return;
+    setAcceptingInvite(true);
+    try {
+      const res = await connectViaInviteToken(pendingInviteToken);
+      if (res.success) {
+        toast.success(
+          res.profile?.full_name
+            ? `Connected with ${res.profile.full_name}!`
+            : 'Successfully connected via invite link!'
+        );
+        setPendingInviteToken(null);
+        stripInviteParamFromUrl();
+        await fetchDirectoryData();
+      } else {
+        toast.error(res.error || 'Could not accept invite link.');
+        setPendingInviteToken(null);
+        stripInviteParamFromUrl();
+      }
+    } catch {
+      toast.error('Failed to process invite link.');
+    } finally {
+      setAcceptingInvite(false);
+    }
+  };
 
-  // Filter & Search
-  const filteredPeople = people
-    .map((p) => {
-      const q = searchQuery.toLowerCase().trim();
-      if (!q) return { ...p, matchingNote: undefined };
+  const handleDismissInvite = () => {
+    setPendingInviteToken(null);
+    stripInviteParamFromUrl();
+  };
 
-      const foundNote = p.notes?.find((n) => n.toLowerCase().includes(q));
+  // Multi-currency aggregate stats
+  const { totalContacts, activeDebtsCount, settledContactsCount, owedToYouSummary, youOweSummary } =
+    useMemo(() => {
+      const lentTotals: Record<string, number> = {};
+      const owedTotals: Record<string, number> = {};
+      let activeCount = 0;
+      let settledCount = 0;
+
+      for (const p of people) {
+        if (p.status === 'active') activeCount += 1;
+        if (p.status === 'settled') settledCount += 1;
+
+        if (p.balancesByCurrency) {
+          for (const [code, val] of Object.entries(p.balancesByCurrency)) {
+            if (val > SETTLEMENT_TOLERANCE) {
+              lentTotals[code] = round2((lentTotals[code] || 0) + val);
+            } else if (val < -SETTLEMENT_TOLERANCE) {
+              owedTotals[code] = round2((owedTotals[code] || 0) + Math.abs(val));
+            }
+          }
+        } else {
+          if (p.netBalance > 0) {
+            lentTotals[currency] = round2((lentTotals[currency] || 0) + p.netBalance);
+          } else if (p.netBalance < 0) {
+            owedTotals[currency] = round2((owedTotals[currency] || 0) + Math.abs(p.netBalance));
+          }
+        }
+      }
+
       return {
-        ...p,
-        matchingNote: foundNote,
+        totalContacts: people.length,
+        activeDebtsCount: activeCount,
+        settledContactsCount: settledCount,
+        owedToYouSummary: formatMultiCurrencySummary(lentTotals, currency, true),
+        youOweSummary: formatMultiCurrencySummary(owedTotals, currency, true),
       };
-    })
-    .filter((p) => {
-      if (filterTab === 'active') return p.status === 'active';
-      if (filterTab === 'settled') return p.status === 'settled';
-      return true;
-    })
-    .filter((p) => {
-      const q = searchQuery.toLowerCase().trim();
-      if (!q) return true;
+    }, [people, currency]);
 
-      const qDigits = q.replace(/[^\d]/g, '');
-      const phoneDigits = p.phone ? p.phone.replace(/[^\d]/g, '') : '';
-      const phoneMatches = Boolean(
-        (p.phone && p.phone.toLowerCase().includes(q)) ||
-        (qDigits.length >= 3 && (
-          phoneDigits.includes(qDigits) ||
-          qDigits.includes(phoneDigits) ||
-          (qDigits.length >= 10 && phoneDigits.length >= 10 && qDigits.slice(-10) === phoneDigits.slice(-10))
-        ))
-      );
+  const filteredPeople = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return people
+      .map((p) => {
+        if (!q) return { ...p, matchingNote: undefined };
+        const foundNote = p.notes?.find((n) => n.toLowerCase().includes(q));
+        return { ...p, matchingNote: foundNote };
+      })
+      .filter((p) => {
+        if (filterTab === 'active') return p.status === 'active';
+        if (filterTab === 'settled') return p.status === 'settled';
+        return true;
+      })
+      .filter((p) => {
+        if (!q) return true;
+        const qDigits = q.replace(/[^\d]/g, '');
+        const phoneDigits = p.phone ? p.phone.replace(/[^\d]/g, '') : '';
+        const phoneMatches = Boolean(
+          (p.phone && p.phone.toLowerCase().includes(q)) ||
+            (qDigits.length >= 3 &&
+              (phoneDigits.includes(qDigits) ||
+                qDigits.includes(phoneDigits) ||
+                (qDigits.length >= 10 &&
+                  phoneDigits.length >= 10 &&
+                  qDigits.slice(-10) === phoneDigits.slice(-10))))
+        );
+        const emailMatches = Boolean(
+          (p.email && p.email.toLowerCase().includes(q)) ||
+            (q.includes('@') && p.email && isSameEmail(p.email, q))
+        );
+        const secondaryMatches = Boolean(
+          p.secondaryEmails &&
+            p.secondaryEmails.some(
+              (sec) =>
+                (sec && sec.toLowerCase().includes(q)) || (q.includes('@') && sec && isSameEmail(sec, q))
+            )
+        );
+        return (
+          (p.name || '').toLowerCase().includes(q) ||
+          emailMatches ||
+          secondaryMatches ||
+          phoneMatches ||
+          Boolean(p.matchingNote)
+        );
+      })
+      .sort((a, b) => {
+        if (sortBy === 'recent') {
+          const timeA = a.lastInteractionAt || 0;
+          const timeB = b.lastInteractionAt || 0;
+          if (timeA !== timeB) return timeB - timeA;
+          return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'alpha_asc') {
+          return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'alpha_desc') {
+          return (b.name || '').localeCompare(a.name || '', undefined, { sensitivity: 'base' });
+        }
+        if (sortBy === 'balance_desc') {
+          return Math.abs(b.netBalance) - Math.abs(a.netBalance);
+        }
+        if (sortBy === 'trust_score') {
+          return (b.trustScore ?? -1) - (a.trustScore ?? -1);
+        }
+        return 0;
+      });
+  }, [people, searchQuery, filterTab, sortBy]);
 
-      const emailMatches = Boolean(
-        (p.email && p.email.toLowerCase().includes(q)) ||
-        (q.includes('@') && p.email && isSameEmail(p.email, q))
-      );
-      const secondaryMatches = Boolean(
-        p.secondaryEmails && p.secondaryEmails.some((sec) =>
-          (sec && sec.toLowerCase().includes(q)) || (q.includes('@') && sec && isSameEmail(sec, q))
-        )
-      );
+  const openAddPersonModal = () => {
+    window.dispatchEvent(new CustomEvent('debtsync:open_add_person'));
+  };
 
-      const noteMatches = Boolean(p.matchingNote);
-
-      return (
-        (p.name || '').toLowerCase().includes(q) ||
-        emailMatches ||
-        secondaryMatches ||
-        phoneMatches ||
-        noteMatches
-      );
-    })
-    .sort((a, b) => {
-      if (sortBy === 'recent') {
-        const timeA = a.lastInteractionAt || 0;
-        const timeB = b.lastInteractionAt || 0;
-        if (timeA !== timeB) return timeB - timeA;
-        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-      }
-      if (sortBy === 'alpha_asc') {
-        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-      }
-      if (sortBy === 'alpha_desc') {
-        return (b.name || '').localeCompare(a.name || '', undefined, { sensitivity: 'base' });
-      }
-      if (sortBy === 'balance_desc') {
-        return Math.abs(b.netBalance) - Math.abs(a.netBalance);
-      }
-      if (sortBy === 'trust_score') {
-        return (b.trustScore ?? -1) - (a.trustScore ?? -1);
-      }
-      return 0;
-    });
-
-  const settledContactsCount = people.filter((p) => p.status === 'settled').length;
+  const openRecordDebtForPerson = (id: string) => {
+    const p = people.find((item) => item.id === id);
+    window.dispatchEvent(
+      new CustomEvent('debtsync:open_record_modal', {
+        detail: {
+          contactId: id,
+          person: p
+            ? {
+                id: p.id,
+                name: p.name,
+                email: p.email,
+                phone: p.phone,
+                avatar_url: p.avatarUrl,
+                trustScore: p.trustScore,
+                trustRating: p.trustRating,
+                isShadow: p.isShadow,
+              }
+            : null,
+        },
+      })
+    );
+  };
 
   return (
-    <div className="page-enter space-y-6 md:space-y-8">
-      {/* Page Title & Action Buttons */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
-            People Directory
-          </h1>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-1">
-            Manage your contacts, inspect bilateral ledgers, or settle balances in one click
-          </p>
-        </div>
+    <div className="page-enter space-y-5 md:space-y-6">
+      {/* Screen-reader / compact controls bar (TopBar already displays desktop H1) */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <p className="text-xs sm:text-sm text-[var(--on-surface-variant)]">
+          Manage your private contacts, trust scores, and bilateral ledgers
+        </p>
 
         <div className="flex items-center gap-2 flex-wrap shrink-0">
           <button
             type="button"
-            onClick={() => setIsAddPersonOpen(true)}
-            className="px-4 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 active:scale-[0.98] transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
+            onClick={openAddPersonModal}
+            className="min-h-[44px] sm:min-h-[40px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 active:scale-[0.98] transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
           >
-            <span className="material-symbols-outlined text-[17px]">person_add</span>
-            <span>Add New Person</span>
+            <span className="material-symbols-outlined text-[18px]">person_add</span>
+            <span>Add or Invite</span>
           </button>
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
-            className="md:hidden px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] font-mono text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+            className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
           >
-            <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">call_split</span>
+            <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">call_split</span>
             <span>Split Bill</span>
           </button>
         </div>
       </div>
 
+      {/* Personal Invite Token Confirmation Banner */}
+      {pendingInviteToken && (
+        <section className="p-4 sm:p-5 rounded-2xl bg-[var(--primary)]/10 border border-[var(--primary)]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4 animate-in fade-in duration-200">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[var(--primary)]/20 text-[var(--primary)] flex items-center justify-center shrink-0">
+              <span className="material-symbols-outlined text-[22px]">handshake</span>
+            </div>
+            <div>
+              <h2 className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                Accept Contact Invite?
+              </h2>
+              <p className="text-xs text-[var(--on-surface-variant)] mt-0.5 leading-relaxed">
+                You opened a personal DebtSync invite link. Confirm to add this friend directly to your contacts directory.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
+            <button
+              type="button"
+              onClick={handleDismissInvite}
+              disabled={acceptingInvite}
+              className="min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] text-xs font-semibold text-[var(--on-surface)] hover:bg-[var(--surface-container)] cursor-pointer"
+            >
+              Not Now
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmInvite()}
+              disabled={acceptingInvite}
+              className="min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">
+                {acceptingInvite ? 'hourglass_top' : 'check_circle'}
+              </span>
+              <span>{acceptingInvite ? 'Connecting...' : 'Connect'}</span>
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* Top Stats Bento Row */}
-      <section className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30">
-          <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
-            Total Contacts
+      <section className="grid grid-cols-2 md:grid-cols-4 gap-3.5 md:gap-4">
+        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-5 border border-[var(--outline-variant)]/30">
+          <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+            Contacts
           </span>
-          <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-2">
+          <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-1.5">
             {totalContacts}
           </div>
         </div>
 
-        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30">
-          <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-5 border border-[var(--outline-variant)]/30">
+          <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             Active Ledgers
           </span>
-          <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-2">
+          <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-1.5">
             {activeDebtsCount}
           </div>
         </div>
 
-        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30">
-          <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-5 border border-[var(--outline-variant)]/30">
+          <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             They Owe You
           </span>
-          <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--secondary)] mt-2">
-            {formatCurrency(totalOwedToYou, currency, { showDecimals: true })}
+          <div className="font-mono tabular-nums text-xl md:text-2xl font-bold text-[var(--secondary)] mt-1.5 break-words">
+            {owedToYouSummary.primary}
           </div>
+          {owedToYouSummary.secondary.length > 0 && (
+            <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-0.5">
+              +{owedToYouSummary.secondary.join(', ')}
+            </div>
+          )}
         </div>
 
-        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30">
-          <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
-            You Owe Others
+        <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-5 border border-[var(--outline-variant)]/30">
+          <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+            You Owe
           </span>
-          <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--error)] mt-2">
-            {formatCurrency(totalYouOwe, currency, { showDecimals: true })}
+          <div className="font-mono tabular-nums text-xl md:text-2xl font-bold text-[var(--error)] mt-1.5 break-words">
+            {youOweSummary.primary}
           </div>
+          {youOweSummary.secondary.length > 0 && (
+            <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-0.5">
+              +{youOweSummary.secondary.join(', ')}
+            </div>
+          )}
         </div>
       </section>
 
       {/* Search, Sort & Tabs Toolbar */}
       <section className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3.5">
-        {/* Left: Filter Tabs & Sort Selector */}
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Tabs */}
           <div className="flex bg-[var(--surface-container)] p-1 rounded-xl border border-[var(--outline-variant)]/20">
@@ -479,47 +643,48 @@ export default function PeopleDirectoryPage() {
             ] as const).map((tab) => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setFilterTab(tab.id)}
-                className={`px-3 py-1.5 font-mono text-xs font-bold rounded-lg tracking-wider transition-all cursor-pointer flex items-center gap-1.5 ${
+                className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
                   filterTab === tab.id
                     ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-sm'
                     : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
                 }`}
               >
                 <span>{tab.label}</span>
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-[var(--surface-container-high)]/70">
+                <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded-full bg-[var(--surface-container-high)]/70 leading-none">
                   {tab.count}
                 </span>
               </button>
             ))}
           </div>
 
-          {/* Sort Selector Dropdown */}
+          {/* Sort Dropdown */}
           <div className="relative">
-            <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[16px] text-[var(--primary)] pointer-events-none">
+            <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[17px] text-[var(--primary)] pointer-events-none">
               swap_vert
             </span>
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as SortOption)}
-              className="pl-8 pr-7 py-1.5 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] text-xs font-mono font-bold text-[var(--on-surface)] outline-none focus:border-[var(--primary)] cursor-pointer shadow-2xs appearance-none min-h-[36px]"
+              className="pl-8 pr-8 py-2 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] text-base md:text-xs font-semibold text-[var(--on-surface)] outline-none focus:border-[var(--primary)] cursor-pointer shadow-2xs appearance-none min-h-[44px] md:min-h-[40px]"
               aria-label="Sort contacts"
             >
-              <option value="recent">Sort: Recently Interacted</option>
-              <option value="alpha_asc">Sort: Name (A → Z)</option>
-              <option value="alpha_desc">Sort: Name (Z → A)</option>
-              <option value="balance_desc">Sort: Highest Balance</option>
-              <option value="trust_score">Sort: Trust Score</option>
+              <option value="recent">Recently Interacted</option>
+              <option value="alpha_asc">Name (A → Z)</option>
+              <option value="alpha_desc">Name (Z → A)</option>
+              <option value="balance_desc">Highest Balance</option>
+              <option value="trust_score">Trust Score</option>
             </select>
-            <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[15px] text-[var(--outline)] pointer-events-none">
+            <span className="material-symbols-outlined absolute right-2 top-1/2 -translate-y-1/2 text-[16px] text-[var(--outline)] pointer-events-none">
               expand_more
             </span>
           </div>
         </div>
 
-        {/* Search Input */}
+        {/* Search Input with Clear Button */}
         <div className="relative flex-1 max-w-md">
-          <span className="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-[20px] text-[var(--outline)]">
+          <span className="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-[20px] text-[var(--outline)] pointer-events-none">
             search
           </span>
           <input
@@ -527,8 +692,19 @@ export default function PeopleDirectoryPage() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search names, emails, or phone..."
-            className="w-full pl-10 pr-4 py-2 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] text-[var(--on-surface)] text-sm font-medium outline-none focus:border-[var(--primary)] shadow-sm"
+            aria-label="Search contacts"
+            className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)] shadow-sm min-h-[44px] md:min-h-[40px]"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[18px]">close</span>
+            </button>
+          )}
         </div>
       </section>
 
@@ -536,66 +712,42 @@ export default function PeopleDirectoryPage() {
       {loading && people.length === 0 ? (
         <SkeletonDirectoryGrid cards={6} />
       ) : (
-        <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 md:gap-6">
           {filteredPeople.map((person) => (
             <PersonCard
               key={person.id}
               person={person}
               currency={currency}
-              onRecordDebt={(id) => setSelectedPersonForDebt(id)}
+              onRecordDebt={openRecordDebtForPerson}
             />
           ))}
 
-          {/* Add New Person Card matching Stitch dashed border mockup */}
-          <div
-            onClick={() => setIsAddPersonOpen(true)}
-            className="rounded-2xl border-2 border-dashed border-[var(--outline-variant)]/50 hover:border-[var(--primary)] p-8 flex flex-col items-center justify-center text-center cursor-pointer group transition-colors min-h-[260px] bg-[var(--surface-container-lowest)]/50 hover:bg-[var(--surface-container-low)]"
+          {/* Add New Person Dashed Card */}
+          <button
+            type="button"
+            onClick={openAddPersonModal}
+            className="rounded-2xl border-2 border-dashed border-[var(--outline-variant)]/50 hover:border-[var(--primary)] p-8 flex flex-col items-center justify-center text-center cursor-pointer group transition-colors min-h-[240px] bg-[var(--surface-container-lowest)]/50 hover:bg-[var(--surface-container-low)]"
           >
-            <div className="w-12 h-12 rounded-full bg-[var(--surface-container)] group-hover:bg-[var(--primary-container)] text-[var(--on-surface-variant)] group-hover:text-[var(--on-primary-container)] flex items-center justify-center mb-3 transition-colors">
+            <div className="w-12 h-12 rounded-full bg-[var(--surface-container)] group-hover:bg-[var(--primary)]/15 text-[var(--on-surface-variant)] group-hover:text-[var(--primary)] flex items-center justify-center mb-3 transition-colors">
               <span className="material-symbols-outlined text-2xl">person_add</span>
             </div>
             <div className="font-heading font-bold text-base text-[var(--on-surface)]">
-              Add New Person
+              Add or Invite Person
             </div>
-            <p className="text-xs text-[var(--on-surface-variant)] font-mono mt-1 max-w-[200px]">
-              Invite a contact by email to start tracking shared expenses
+            <p className="text-xs text-[var(--on-surface-variant)] mt-1 max-w-[220px]">
+              Add by name with email or phone, or share your personal QR invite link
             </p>
-          </div>
+          </button>
         </section>
       )}
-
-      {/* Modals */}
-      <AddPersonModal
-        isOpen={isAddPersonOpen}
-        onClose={() => setIsAddPersonOpen(false)}
-        onPersonAdded={fetchDirectoryData}
-      />
-
-      <RecordDebtModal
-        isOpen={!!selectedPersonForDebt}
-        preselectedContactId={selectedPersonForDebt || undefined}
-        preselectedPerson={
-          selectedPersonForDebt
-            ? (() => {
-                const p = people.find((item) => item.id === selectedPersonForDebt);
-                return p
-                  ? {
-                      id: p.id,
-                      name: p.name,
-                      email: p.email,
-                      phone: p.phone,
-                      avatar_url: p.avatarUrl,
-                      trustScore: p.trustScore,
-                      trustRating: p.trustRating,
-                      isPlatformUser: !p.isShadow,
-                    }
-                  : null;
-              })()
-            : null
-        }
-        onClose={() => setSelectedPersonForDebt(null)}
-        onDebtCreated={fetchDirectoryData}
-      />
     </div>
+  );
+}
+
+export default function PeopleDirectoryPage() {
+  return (
+    <Suspense fallback={<SkeletonDirectoryGrid cards={6} />}>
+      <PeopleDirectoryContent />
+    </Suspense>
   );
 }

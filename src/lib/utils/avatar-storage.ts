@@ -1,11 +1,17 @@
-﻿import { AVATAR_PRESETS } from '@/components/ui/Avatar';
+﻿import type { SupabaseClient } from '@supabase/supabase-js';
+import { AVATAR_PRESETS } from '@/components/ui/Avatar';
 
 /**
  * Checks if a given avatar URL is one of the built-in presets or DiceBear SVGs.
  */
 export function isPresetAvatar(url: string | null): boolean {
   if (!url) return false;
-  return AVATAR_PRESETS.some((p) => p.url === url) || url.includes('api.dicebear.com');
+  if (AVATAR_PRESETS.some((p) => p.url === url)) return true;
+  try {
+    return new URL(url).hostname === 'api.dicebear.com';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -33,7 +39,7 @@ export function getAvatarStoragePath(url: string, bucket: string = 'avatars'): s
  * Deletes a specific custom avatar file from the Supabase storage server.
  */
 export async function deleteCustomAvatarFile(
-  supabase: any,
+  supabase: SupabaseClient,
   userId: string,
   url: string
 ): Promise<boolean> {
@@ -43,9 +49,10 @@ export async function deleteCustomAvatarFile(
 
   try {
     const storagePath = getAvatarStoragePath(url, 'avatars');
-    const pathToDelete = storagePath || `${userId}/${url.split('/').pop()?.split('?')[0]}`;
+    const fallbackName = url.split('/').pop()?.split('?')[0];
+    const pathToDelete = storagePath || (fallbackName ? `${userId}/${fallbackName}` : '');
 
-    if (pathToDelete) {
+    if (pathToDelete && pathToDelete.startsWith(`${userId}/`)) {
       const { error } = await supabase.storage.from('avatars').remove([pathToDelete]);
       if (error) {
         console.warn('Notice deleting avatar file from storage:', error.message);
@@ -65,7 +72,7 @@ export async function deleteCustomAvatarFile(
  * are automatically purged and deleted from the Supabase storage server.
  */
 export async function manageCustomAvatarsOnUpload(
-  supabase: any,
+  supabase: SupabaseClient,
   userId: string,
   newUrl: string,
   currentRecent: string[] = []
@@ -98,7 +105,7 @@ export async function manageCustomAvatarsOnUpload(
 
     if (storageFiles && storageFiles.length > 2) {
       // Sort newest first; files beyond index 1 must be deleted
-      const excessFiles = storageFiles.slice(2).map((f: any) => `${userId}/${f.name}`);
+      const excessFiles = storageFiles.slice(2).map((f: { name: string }) => `${userId}/${f.name}`);
       if (excessFiles.length > 0) {
         await supabase.storage.from('avatars').remove(excessFiles);
       }
@@ -117,7 +124,7 @@ export async function manageCustomAvatarsOnUpload(
  * Removes a custom avatar from both the recent list and the server storage.
  */
 export async function removeCustomAvatar(
-  supabase: any,
+  supabase: SupabaseClient,
   userId: string,
   urlToRemove: string,
   currentRecent: string[] = []
@@ -143,7 +150,7 @@ export function getLocalRecentAvatars(userId: string): string[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed.slice(0, 2);
     }
-  } catch (_) {}
+  } catch {}
   return [];
 }
 
@@ -151,5 +158,5 @@ export function setLocalRecentAvatars(userId: string, urls: string[]): void {
   if (typeof window === 'undefined' || !userId) return;
   try {
     localStorage.setItem(`debtsync_recent_avatars_${userId}`, JSON.stringify(urls.slice(0, 2)));
-  } catch (_) {}
+  } catch {}
 }

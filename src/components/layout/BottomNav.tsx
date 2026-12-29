@@ -10,31 +10,59 @@ interface BottomNavProps {
   isAdmin?: boolean;
 }
 
+let latestAdminTabOverride: string | null = null;
+
+function readAdminTabFromUrl(): string {
+  if (typeof window === 'undefined') return 'overview';
+  const params = new URLSearchParams(window.location.search);
+  const t = params.get('tab') || 'overview';
+  return t === 'live' ? 'overview' : t;
+}
+
+function subscribeAdminTab(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  const handleTabChange = (e: Event) => {
+    const custom = e as CustomEvent<{ tab?: string }>;
+    if (custom.detail?.tab) {
+      const t = custom.detail.tab;
+      latestAdminTabOverride = t === 'live' ? 'overview' : t;
+    }
+    callback();
+  };
+  const handlePopState = () => {
+    latestAdminTabOverride = null;
+    callback();
+  };
+  window.addEventListener('debtsync:admin_tab_changed', handleTabChange);
+  window.addEventListener('popstate', handlePopState);
+  return () => {
+    window.removeEventListener('debtsync:admin_tab_changed', handleTabChange);
+    window.removeEventListener('popstate', handlePopState);
+  };
+}
+
+function getAdminTabSnapshot(): string {
+  return latestAdminTabOverride || readAdminTabFromUrl();
+}
+
 export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
   const pathname = usePathname();
   const { inAdminMode } = useViewMode(isAdmin);
-  const [adminTab, setAdminTab] = React.useState<string>('overview');
-  const [isQuickMenuOpen, setIsQuickMenuOpen] = React.useState(false);
+  const adminTab = React.useSyncExternalStore(
+    subscribeAdminTab,
+    getAdminTabSnapshot,
+    () => 'overview'
+  );
+  const [quickMenuPath, setQuickMenuPath] = React.useState<string | null>(null);
+  const isQuickMenuOpen = quickMenuPath === pathname;
 
-  React.useEffect(() => {
-    setIsQuickMenuOpen(false);
-  }, [pathname]);
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const initialTab = params.get('tab') || 'overview';
-    setAdminTab(initialTab === 'live' ? 'overview' : initialTab);
-
-    const handleTabChange = (e: any) => {
-      if (e.detail?.tab) {
-        const t = e.detail.tab;
-        setAdminTab(t === 'live' ? 'overview' : t);
-      }
-    };
-    window.addEventListener('debtsync:admin_tab_changed', handleTabChange);
-    return () => window.removeEventListener('debtsync:admin_tab_changed', handleTabChange);
-  }, [pathname]);
+  const setIsQuickMenuOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    setQuickMenuPath((prevPath) => {
+      const currentlyOpen = prevPath === pathname;
+      const resolved = typeof next === 'function' ? next(currentlyOpen) : next;
+      return resolved ? pathname : null;
+    });
+  };
 
   const checkIsActive = (href: string) => {
     if (inAdminMode) {
@@ -55,12 +83,14 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
       const t = new URLSearchParams(href.split('?')[1]).get('tab');
       if (t) {
         const resolvedTab = t === 'live' ? 'overview' : t;
-        setAdminTab(resolvedTab);
-        window.dispatchEvent(new CustomEvent('debtsync:admin_tab_changed', { detail: { tab: resolvedTab } }));
+        window.dispatchEvent(
+          new CustomEvent('debtsync:admin_tab_changed', { detail: { tab: resolvedTab } })
+        );
       }
     } else if (href === '/admin') {
-      setAdminTab('overview');
-      window.dispatchEvent(new CustomEvent('debtsync:admin_tab_changed', { detail: { tab: 'overview' } }));
+      window.dispatchEvent(
+        new CustomEvent('debtsync:admin_tab_changed', { detail: { tab: 'overview' } })
+      );
     }
   };
 
@@ -80,7 +110,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
         { label: 'Analytics', href: '/admin?tab=analytics', icon: 'monitoring' },
       ]
     : [
-        { label: 'Transactions', href: '/transactions', icon: 'receipt_long' },
+        { label: 'History', href: '/transactions', icon: 'receipt_long' },
         { label: 'Analytics', href: '/analytics', icon: 'monitoring' },
       ];
 
@@ -95,7 +125,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
           handleNavClick(item.href);
         }}
         aria-current={isActive ? 'page' : undefined}
-        className={`relative flex flex-col items-center justify-center flex-1 min-w-[56px] h-14 rounded-xl transition-colors active:scale-95 ${
+        className={`relative flex flex-col items-center justify-center flex-1 min-w-[52px] h-14 rounded-xl transition-colors active:scale-95 ${
           isActive
             ? 'text-[var(--primary)] dark:text-[var(--primary-fixed-dim)]'
             : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -113,7 +143,11 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
             {item.icon}
           </span>
         </span>
-        <span className={`font-mono text-[10px] tracking-tight mt-0.5 ${isActive ? 'font-bold' : 'font-medium'}`}>
+        <span
+          className={`font-sans text-[10px] tracking-tight mt-0.5 truncate max-w-full px-0.5 ${
+            isActive ? 'font-bold' : 'font-medium'
+          }`}
+        >
           {item.label}
         </span>
       </Link>
@@ -121,31 +155,31 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
   };
 
   const fabClass =
-    'w-14 h-14 rounded-2xl bg-gradient-to-br from-[var(--primary)] to-[var(--primary-container)] text-[var(--on-primary)] shadow-lg shadow-[var(--primary)]/30 flex items-center justify-center ring-4 ring-[var(--surface-container-lowest)] active:scale-90 transition-all cursor-pointer';
+    'hero-accent-card w-14 h-14 rounded-2xl text-white shadow-lg flex items-center justify-center ring-4 ring-[var(--surface-container-lowest)] active:scale-90 transition-all cursor-pointer';
 
   return (
     <>
       {/* Mobile Quick Create Backdrop & Floating Menu */}
       {isQuickMenuOpen && !inAdminMode && (
         <div
-          className="md:hidden fixed inset-0 z-30 bg-black/40 backdrop-blur-[2px] animate-in fade-in duration-150"
+          className="md:hidden fixed inset-0 z-30 bg-black/45 backdrop-blur-[2px] animate-in fade-in duration-150"
           onClick={() => setIsQuickMenuOpen(false)}
         >
           <div
             className="fixed bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 w-[min(21.5rem,calc(100vw-2rem))] bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 rounded-2xl p-3 shadow-2xl space-y-2 animate-in slide-in-from-bottom-4 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-1 pb-1.5 border-b border-[var(--outline-variant)]/20">
-              <span className="font-mono text-[10px] uppercase tracking-wider font-bold text-[var(--on-surface-variant)]">
-                What would you like to do?
+            <div className="flex items-center justify-between pl-2 pr-0.5 pb-1.5 border-b border-[var(--outline-variant)]/20">
+              <span className="text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface-variant)]">
+                Quick Actions
               </span>
               <button
                 type="button"
                 onClick={() => setIsQuickMenuOpen(false)}
-                className="text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] p-0.5 rounded-lg"
+                className="w-10 h-10 rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer"
                 aria-label="Close quick actions"
               >
-                <span className="material-symbols-outlined text-[16px]">close</span>
+                <span className="material-symbols-outlined text-[18px]">close</span>
               </button>
             </div>
 
@@ -155,7 +189,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 setIsQuickMenuOpen(false);
                 onNewTransaction?.();
               }}
-              className="w-full p-3 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer"
+              className="w-full p-3 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] flex items-center justify-center shrink-0 shadow-xs">
                 <span className="material-symbols-outlined text-[20px]">add_card</span>
@@ -164,7 +198,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 <div className="font-heading text-sm font-bold text-[var(--on-surface)]">
                   Record Debt or Loan
                 </div>
-                <div className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
                   Log money you lent or borrowed (1-on-1)
                 </div>
               </div>
@@ -179,7 +213,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 setIsQuickMenuOpen(false);
                 window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'));
               }}
-              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer"
+              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center shrink-0">
                 <span className="material-symbols-outlined text-[20px]">call_split</span>
@@ -188,7 +222,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 <div className="font-heading text-sm font-bold text-[var(--on-surface)]">
                   Split a Group Bill
                 </div>
-                <div className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
                   Divide dinner, rent, or trip expenses
                 </div>
               </div>
@@ -203,17 +237,17 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 setIsQuickMenuOpen(false);
                 window.dispatchEvent(new CustomEvent('debtsync:open_add_person'));
               }}
-              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer"
+              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--secondary)]/15 text-[var(--secondary)] flex items-center justify-center shrink-0">
                 <span className="material-symbols-outlined text-[20px]">person_add</span>
               </div>
               <div className="min-w-0 flex-1">
                 <div className="font-heading text-sm font-bold text-[var(--on-surface)]">
-                  Add New Person
+                  Add Friend
                 </div>
-                <div className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
-                  Add a friend or contact to your directory
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
+                  Add someone new to your People list
                 </div>
               </div>
               <span className="material-symbols-outlined text-[18px] text-[var(--on-surface-variant)]">
@@ -231,14 +265,14 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
         <div className="h-16 px-1 flex items-center">
           <div className="flex items-center flex-1">{leftItems.map(renderItem)}</div>
 
-          {/* Center Floating Action Button (+ Quick Actions or Admin Shield) */}
-          <div className="relative -top-4 px-1.5 shrink-0">
+          {/* Center Floating Action Button */}
+          <div className="relative -top-4 px-1.5 shrink-0 flex flex-col items-center">
             {inAdminMode ? (
               <Link
-                href="/admin"
-                onClick={() => handleNavClick('/admin')}
+                href="/admin?tab=overview"
+                onClick={() => handleNavClick('/admin?tab=overview')}
                 className={fabClass}
-                title="Admin Observatory"
+                title="Observatory"
                 aria-label="Admin Observatory"
               >
                 <span className="material-symbols-outlined text-[26px]">shield_person</span>
@@ -248,7 +282,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 type="button"
                 onClick={() => setIsQuickMenuOpen((prev) => !prev)}
                 className={fabClass}
-                title="Create: Record Debt, Split Bill, or Add Person"
+                title="Create: Record Debt, Split Bill, or Add Friend"
                 aria-label="Open quick create menu"
                 aria-expanded={isQuickMenuOpen}
               >

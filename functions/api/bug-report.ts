@@ -9,12 +9,49 @@ interface Env {
   DISCORD_CONTACT_WEBHOOK_URI?: string;
 }
 
-// Rate limiting for Cloudflare Worker instance: max 5 reports per hour per IP / identifier
 const rateLimitMap = new Map<string, number[]>();
-const RATE_LIMIT_WINDOW = 60 * 60 * 1000; // 1 hour
+const RATE_LIMIT_WINDOW = 60 * 60 * 1000;
 const MAX_REPORTS_PER_WINDOW = 5;
 const MAX_FILES = 5;
-const MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_TOTAL_BYTES = 25 * 1024 * 1024;
+
+const ALLOWED_EXACT_ORIGINS = new Set([
+  'https://debt-sync.satya-nayak.dev',
+  'https://debtsync.satya-nayak.dev',
+  'https://satya-nayak.dev',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+const ALLOWED_MIME_PREFIXES = ['image/', 'video/'];
+const ALLOWED_EXACT_MIMES = new Set(['application/pdf']);
+
+function isAllowedOriginHeader(headerVal: string): boolean {
+  if (!headerVal) return true;
+  try {
+    const parsed = new URL(headerVal);
+    if (ALLOWED_EXACT_ORIGINS.has(parsed.origin)) return true;
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'debt-sync.pages.dev' || /^[a-z0-9-]+\.debt-sync\.pages\.dev$/.test(parsed.hostname))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedAttachment(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  return ALLOWED_MIME_PREFIXES.some((p) => mime.startsWith(p)) || ALLOWED_EXACT_MIMES.has(mime);
+}
+
+function sanitizeFilename(name: string): string {
+  const base = (name || 'attachment').replace(/[/\\]/g, '_').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  return base || 'attachment';
+}
 
 function sanitizeDiscordText(input: string, maxLen = 1500): string {
   const cleaned = input
@@ -48,16 +85,15 @@ function isMultiKeyRateLimited(keys: string[]): boolean {
 
 export const onRequestPost = async (context: { request: Request; env: Env }) => {
   try {
-    // Same-origin / Referer verification against external cross-site spam bots
     const origin = context.request.headers.get('origin') || '';
     const referer = context.request.headers.get('referer') || '';
-    if (origin && !origin.includes('satya-nayak.dev') && !origin.includes('pages.dev') && !origin.includes('localhost')) {
+    if (origin && !isAllowedOriginHeader(origin)) {
       return new Response(
         JSON.stringify({ success: false, error: 'Forbidden origin.' }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (!origin && referer && !referer.includes('satya-nayak.dev') && !referer.includes('pages.dev') && !referer.includes('localhost')) {
+    if (!origin && referer && !isAllowedOriginHeader(referer)) {
       return new Response(
         JSON.stringify({ success: false, error: 'Forbidden referer.' }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
@@ -107,6 +143,15 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
         JSON.stringify({ success: false, error: `Maximum ${MAX_FILES} attachments allowed per report.` }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+
+    for (const file of uploadedFiles) {
+      if (!isAllowedAttachment(file)) {
+        return new Response(
+          JSON.stringify({ success: false, error: 'Only image, video, and PDF attachments are allowed.' }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
     }
 
     const totalSize = uploadedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
@@ -233,22 +278,23 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       });
     }
 
-    if (uploadedFiles.length > 0) {
-      const fileSummary = uploadedFiles
-        .map((f, i) => `#${i + 1} **${sanitizeDiscordText(f.name, 80)}** (${(f.size / (1024 * 1024)).toFixed(2)} MB • ${f.type || 'file'})`)
+    const sanitizedFiles = uploadedFiles.map((file, i) => ({
+      file,
+      safeName: `${i}_${sanitizeFilename(file.name)}`,
+    }));
+
+    if (sanitizedFiles.length > 0) {
+      const fileSummary = sanitizedFiles
+        .map((item, i) => `#${i + 1} **${item.safeName}** (${(item.file.size / (1024 * 1024)).toFixed(2)} MB • ${item.file.type || 'file'})`)
         .join('\n');
       fields.push({
-        name: `📎 Attached Media (${uploadedFiles.length} file${uploadedFiles.length > 1 ? 's' : ''})`,
+        name: `📎 Attached Media (${sanitizedFiles.length} file${sanitizedFiles.length > 1 ? 's' : ''})`,
         value: fileSummary.slice(0, 1000),
         inline: false,
       });
     }
 
-    let embeddedImageAttachment: string | undefined;
-    const firstImageFile = uploadedFiles.find((f) => f.type.startsWith('image/'));
-    if (firstImageFile) {
-      embeddedImageAttachment = firstImageFile.name;
-    }
+    const firstImage = sanitizedFiles.find((item) => item.file.type.startsWith('image/'));
 
     const embed: Record<string, unknown> = {
       title,
@@ -261,8 +307,8 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       timestamp: new Date().toISOString(),
     };
 
-    if (embeddedImageAttachment) {
-      embed.image = { url: `attachment://${embeddedImageAttachment}` };
+    if (firstImage) {
+      embed.image = { url: `attachment://${firstImage.safeName}` };
     }
 
     const discordPayload = {
@@ -274,13 +320,13 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
 
     let discordRes: Response;
 
-    if (uploadedFiles.length > 0) {
+    if (sanitizedFiles.length > 0) {
       const discordFormData = new FormData();
       discordFormData.append('payload_json', JSON.stringify(discordPayload));
 
-      for (let i = 0; i < uploadedFiles.length; i++) {
-        const file = uploadedFiles[i];
-        discordFormData.append(`files[${i}]`, file, file.name);
+      for (let i = 0; i < sanitizedFiles.length; i++) {
+        const item = sanitizedFiles[i];
+        discordFormData.append(`files[${i}]`, item.file, item.safeName);
       }
 
       discordRes = await fetch(webhookUrl, {
@@ -296,8 +342,9 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
     }
 
     if (!discordRes.ok && discordRes.status !== 204) {
+      console.error('[Cloudflare Bug Report] Discord webhook error:', discordRes.status);
       return new Response(
-        JSON.stringify({ success: false, error: `Discord rejected webhook: ${discordRes.status}` }),
+        JSON.stringify({ success: false, error: 'Failed to deliver bug report.' }),
         { status: 502, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -306,9 +353,9 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Internal error';
-    return new Response(JSON.stringify({ success: false, error: message }), {
+  } catch (err) {
+    console.error('[Cloudflare Bug Report] Internal error:', err);
+    return new Response(JSON.stringify({ success: false, error: 'Internal server error.' }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
     });

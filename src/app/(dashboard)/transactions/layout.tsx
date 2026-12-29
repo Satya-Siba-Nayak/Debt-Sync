@@ -12,7 +12,7 @@ export const metadata: Metadata = {
     url: 'https://debt-sync.satya-nayak.dev/transactions',
     images: [
       {
-        url: '/screenshots/debt-detail-upscroll-desktop.png',
+        url: '/screenshots/dashboard-desktop.png',
         width: 1200,
         height: 630,
         alt: 'DebtSync Ledger & Transactions',

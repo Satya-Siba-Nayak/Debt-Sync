@@ -2,5 +2,12 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Disallow: /dash
+Disallow: /admin
+Disallow: /settings
+Disallow: /transactions
+Disallow: /directory
+Disallow: /analytics
+Disallow: /auth/
 
 Sitemap: https://debt-sync.satya-nayak.dev/sitemap.xml

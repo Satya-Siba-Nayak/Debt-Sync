@@ -3,12 +3,12 @@ type DiscordWebhookPurpose = 'bug' | 'contact';
 function pickFirstDefined(env: Record<string, string | undefined>, keys: string[]): string | null {
   for (const key of keys) {
     const value = env[key]?.trim();
-    if (value) return value;
+    if (value && value.startsWith('https://discord.com/api/webhooks/')) return value;
   }
   return null;
 }
 
-/** Resolve Discord webhook from server-only env vars (never NEXT_PUBLIC_). */
+/** Resolve Discord webhook strictly from explicit server-only env vars (never NEXT_PUBLIC_ or env scans). */
 export function resolveDiscordWebhookUrl(
   env: Record<string, string | undefined>,
   purpose: DiscordWebhookPurpose
@@ -24,19 +24,10 @@ export function resolveDiscordWebhookUrl(
 
   const order =
     purpose === 'contact'
-      ? [...contactKeys, ...bugKeys, ...sharedKeys]
-      : [...bugKeys, ...contactKeys, ...sharedKeys];
+      ? [...contactKeys, ...sharedKeys]
+      : [...bugKeys, ...sharedKeys];
 
-  const explicit = pickFirstDefined(env, order);
-  if (explicit) return explicit;
-
-  for (const val of Object.values(env)) {
-    if (typeof val === 'string' && val.trim().startsWith('https://discord.com/api/webhooks/')) {
-      return val.trim();
-    }
-  }
-
-  return null;
+  return pickFirstDefined(env, order);
 }
 
 export function resolveDiscordWebhookFromProcess(purpose: DiscordWebhookPurpose): string | null {

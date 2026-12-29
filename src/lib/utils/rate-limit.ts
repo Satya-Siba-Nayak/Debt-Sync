@@ -17,9 +17,6 @@ export interface AccountStatusResult {
   code?: string;
 }
 
-/**
- * Get or initialize persistent client session UUID in localStorage
- */
 export function getClientSessionId(): string {
   if (typeof window === 'undefined') return 'server_session';
   try {
@@ -29,15 +26,11 @@ export function getClientSessionId(): string {
       localStorage.setItem('debtsync_client_session_id', id);
     }
     return id;
-  } catch (_) {
+  } catch {
     return 'fallback_session';
   }
 }
 
-/**
- * Client-side fast timestamp cache check to avoid unnecessary network calls
- * on repeated button presses or automated script loops
- */
 function checkClientTimestamps(action: RateLimitAction): { allowed: boolean; message?: string; code?: string } {
   if (typeof window === 'undefined') return { allowed: true };
 
@@ -50,7 +43,6 @@ function checkClientTimestamps(action: RateLimitAction): { allowed: boolean; mes
     const timestamps: number[] = raw ? JSON.parse(raw) : [];
 
     if (action === 'signup') {
-      // Clean up records older than 24 hours
       const valid = timestamps.filter((t) => now - t < 24 * 60 * 60 * 1000);
       const last1h = valid.filter((t) => now - t < 60 * 60 * 1000);
 
@@ -77,7 +69,6 @@ function checkClientTimestamps(action: RateLimitAction): { allowed: boolean; mes
         };
       }
     } else {
-      // Email actions ('magic_link', 'password_reset')
       const valid = timestamps.filter((t) => now - t < 6 * 60 * 60 * 1000);
       if (valid.length >= 5) {
         const code = ERROR_CODES.AUTH_RATE_LIMIT_EMAIL_6H;
@@ -93,14 +84,11 @@ function checkClientTimestamps(action: RateLimitAction): { allowed: boolean; mes
     }
 
     return { allowed: true };
-  } catch (_) {
+  } catch {
     return { allowed: true };
   }
 }
 
-/**
- * Record successful action in client-side timestamp cache
- */
 function recordClientTimestamp(action: RateLimitAction) {
   if (typeof window === 'undefined') return;
   try {
@@ -112,24 +100,20 @@ function recordClientTimestamp(action: RateLimitAction) {
     const timestamps: number[] = raw ? JSON.parse(raw) : [];
     timestamps.push(now);
 
-    // Keep array bounded
     const maxAge = action === 'signup' ? 24 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000;
     const filtered = timestamps.filter((t) => now - t < maxAge);
     localStorage.setItem(storageKey, JSON.stringify(filtered));
-  } catch (_) {}
+  } catch {}
 }
 
 /**
- * Full Rate Limit Verification
  * Checks client session cache first, then validates directly against Supabase RPC.
- * Works seamlessly across static exports (Cloudflare Pages), mobile apps, and shared WiFi NATs.
- * Fails OPEN if RPC or network encounters any error to never block legitimate users.
+ * Sends empty string for `p_ip_address` (never a shared literal like `'client-direct'`).
  */
 export async function checkAuthRateLimit(
   action: RateLimitAction,
   identifier?: string
 ): Promise<RateLimitResult> {
-  // 1. Client-side instant evaluation
   const localCheck = checkClientTimestamps(action);
   if (!localCheck.allowed) {
     return {
@@ -139,7 +123,6 @@ export async function checkAuthRateLimit(
     };
   }
 
-  // 2. Direct Supabase RPC check (eliminates reliance on Next.js /api server routes)
   try {
     const clientSessionId = getClientSessionId();
     const supabase = createClient();
@@ -147,26 +130,25 @@ export async function checkAuthRateLimit(
     const { data, error } = await supabase.rpc('check_and_record_rate_limit', {
       p_action: action,
       p_identifier: identifier ? identifier.trim().toLowerCase() : null,
-      p_ip_address: 'client-direct',
+      p_ip_address: '',
       p_session_id: clientSessionId,
     });
 
     if (error) {
-      // Fail-open for legitimate users if RPC is unconfigured or blocked
       recordClientTimestamp(action);
       return { allowed: true };
     }
 
     if (data && data.allowed === false) {
-      const reason = data.reason || 'rate_limit';
+      const reason = String(data.reason || 'rate_limit');
       const code =
         reason === 'session_hourly_limit'
           ? ERROR_CODES.AUTH_RATE_LIMIT_SESSION_1H
           : reason === 'session_daily_limit'
           ? ERROR_CODES.AUTH_RATE_LIMIT_SESSION_24H
-          : reason === 'email_limit'
+          : reason === 'email_target_limit' || reason === 'session_email_limit'
           ? ERROR_CODES.AUTH_RATE_LIMIT_EMAIL_6H
-          : reason === 'ip_daily_limit'
+          : reason === 'ip_daily_limit' || reason === 'ip_email_limit'
           ? ERROR_CODES.AUTH_RATE_LIMIT_IP_24H
           : ERROR_CODES.AUTH_RATE_LIMIT_GENERIC;
 
@@ -181,7 +163,6 @@ export async function checkAuthRateLimit(
       };
     }
 
-    // Record locally on pass
     recordClientTimestamp(action);
     return { allowed: true };
   } catch (err) {
@@ -192,7 +173,8 @@ export async function checkAuthRateLimit(
 }
 
 /**
- * Verify if an account exists for a given email address before triggering magic links or reset emails
+ * Verify account status strictly via `check_account_status_for_login` RPC.
+ * Never performs a direct client-side table scan of `profiles`.
  */
 export async function checkAccountStatusForLogin(
   identifier: string
@@ -213,63 +195,29 @@ export async function checkAccountStatusForLogin(
       const resData = data as AccountStatusResult;
       if (resData.status === 'not_found') {
         resData.code = ERROR_CODES.AUTH_ACCOUNT_NOT_FOUND;
-        resData.message = formatErrorWithCode(resData.message || 'No account found with this email address.', resData.code);
+        resData.message = formatErrorWithCode(
+          resData.message || 'No account found with this email address.',
+          resData.code
+        );
       } else if (resData.status === 'secondary') {
         resData.code = ERROR_CODES.AUTH_MAGIC_LINK_USE_PRIMARY;
-        resData.message = formatErrorWithCode(resData.message || 'Please use your primary email address for magic links.', resData.code);
+        resData.message = formatErrorWithCode(
+          resData.message || 'Please use your primary email address for magic links.',
+          resData.code
+        );
       } else if (resData.status === 'shadow') {
         resData.code = ERROR_CODES.AUTH_SHADOW_SETUP_PENDING;
-        resData.message = formatErrorWithCode(resData.message || 'Account setup pending.', resData.code);
+        resData.message = formatErrorWithCode(
+          resData.message || 'If you have not created an account yet, please sign up using this email.',
+          resData.code
+        );
       }
       return resData;
     }
-  } catch (_) {}
-
-  // Fallback direct check against profiles table if RPC is not yet created
-  try {
-    const { data: primary } = await supabase
-      .from('profiles')
-      .select('email, is_shadow')
-      .ilike('email', clean)
-      .single();
-
-    if (primary) {
-      if (primary.is_shadow) {
-        const code = ERROR_CODES.AUTH_SHADOW_SETUP_PENDING;
-        return {
-          status: 'shadow',
-          primary_email: primary.email,
-          code,
-          message: formatErrorWithCode('This email has recorded peer debts but has not completed account signup yet.', code),
-        };
-      }
-      return { status: 'primary', primary_email: primary.email };
-    }
-
-    const { data: secondaryList } = await supabase
-      .from('profiles')
-      .select('email, secondary_emails')
-      .contains('secondary_emails', [clean]);
-
-    if (secondaryList && secondaryList.length > 0) {
-      const code = ERROR_CODES.AUTH_MAGIC_LINK_USE_PRIMARY;
-      return {
-        status: 'secondary',
-        primary_email: secondaryList[0].email,
-        code,
-        message: formatErrorWithCode('This email is registered as a secondary email for an account.', code),
-      };
-    }
-
-    const code = ERROR_CODES.AUTH_ACCOUNT_NOT_FOUND;
-    return {
-      status: 'not_found',
-      code,
-      message: formatErrorWithCode('No account found with this email address.', code),
-    };
-  } catch (fallbackErr) {
-    console.warn('Account status check fallback error:', fallbackErr);
-    // If table query fails, fail open
-    return { status: 'primary' };
+  } catch (err) {
+    console.warn('Account status check notice:', err);
   }
+
+  // Fail open without probing the profiles table directly
+  return { status: 'primary' };
 }

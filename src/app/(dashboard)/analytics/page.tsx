@@ -1,11 +1,18 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment } from '@/lib/types/database';
-import { calculateDebtBalance, isDebtPurgedByAdmin, round2 } from '@/lib/utils/interest';
-import { formatCurrency } from '@/lib/utils/currency';
+import {
+  calculateDebtBalance,
+  isDebtPurgedByAdmin,
+  isVerifiedEffectivePayment,
+  round2,
+  SETTLEMENT_TOLERANCE,
+} from '@/lib/utils/interest';
+import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
+import { getDueDateInfo } from '@/lib/utils/due-date';
 import { CashflowChart } from '@/components/dashboard/CashflowChart';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
 import { getLedgerCache, setLedgerCache } from '@/lib/stores/ledger-store';
@@ -18,9 +25,27 @@ import {
 } from '@/lib/utils/trust-score';
 import { PAYMENT_METHOD_LABELS, isUPIMethod, PRIMARY_PAYMENT_METHODS } from '@/lib/utils/upi-link';
 import { exportUserDataToCSV } from '@/lib/utils/export-csv';
+import { useToast } from '@/components/ui/ToastProvider';
+
+/**
+ * Parses a YYYY-MM-DD (or ISO timestamp) into a local calendar midnight Date
+ * to prevent UTC midnight timezone shift bugs across maturity forecast buckets.
+ */
+function parseLocalCalendarDate(dateStr: string): Date | null {
+  const cleanDateStr = dateStr.trim().split('T')[0];
+  const parts = cleanDateStr.split('-').map(Number);
+  if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
+    return new Date(parts[0], parts[1] - 1, parts[2]);
+  }
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return null;
+  return new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+}
 
 export default function AnalyticsPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
+  const { toast } = useToast();
+  const [nowMs] = useState(() => Date.now());
 
   const initialCache = getLedgerCache();
   const [loading, setLoading] = useState(!initialCache);
@@ -62,8 +87,8 @@ export default function AnalyticsPage() {
           .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`),
       ]);
 
-      const activeCurrency = settingsRes.data?.default_currency || currency;
-      if (settingsRes.data?.default_currency) setCurrency(settingsRes.data.default_currency);
+      const activeCurrency = (settingsRes.data?.default_currency || 'inr').toLowerCase();
+      setCurrency(activeCurrency);
 
       const flags = {
         isIsolated: Boolean(profileRes.data?.is_isolated),
@@ -71,7 +96,7 @@ export default function AnalyticsPage() {
       };
       setUserFlags(flags);
 
-      const allDebts: Debt[] = (debtRowsRes.data as any) || [];
+      const allDebts: Debt[] = (debtRowsRes.data as Debt[] | null) || [];
       const debtIds = allDebts.map((d) => d.id);
       let allPayments: Payment[] = [];
 
@@ -80,7 +105,7 @@ export default function AnalyticsPage() {
           .from('payments')
           .select('*')
           .in('debt_id', debtIds);
-        allPayments = (paymentRows as any) || [];
+        allPayments = (paymentRows as Payment[] | null) || [];
       }
 
       setDebts(allDebts);
@@ -94,7 +119,6 @@ export default function AnalyticsPage() {
         timestamp: Date.now(),
       });
 
-      // Fetch authoritative server-provided dynamic network trust score
       const srvTrust = await fetchServerTrustScore(
         supabase,
         user.id,
@@ -108,27 +132,32 @@ export default function AnalyticsPage() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currency]);
+  }, [supabase]);
 
   useEffect(() => {
-    fetchAnalyticsData();
+    const initTimer = setTimeout(() => {
+      void fetchAnalyticsData();
+    }, 0);
 
-    const handleRefresh = () => fetchAnalyticsData();
+    const handleRefresh = () => {
+      void fetchAnalyticsData();
+    };
     window.addEventListener('debtsync:refresh', handleRefresh);
 
     const channel = supabase
       .channel('analytics-realtime-updates')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        fetchAnalyticsData();
+        void fetchAnalyticsData();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        fetchAnalyticsData();
+        void fetchAnalyticsData();
       })
       .subscribe();
 
     return () => {
+      clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [fetchAnalyticsData, supabase]);
 
@@ -137,310 +166,415 @@ export default function AnalyticsPage() {
     setExportingCsv(true);
     try {
       await exportUserDataToCSV(supabase, currentUserId);
+      toast.success('CSV archive downloaded.');
+    } catch {
+      toast.error('Could not export CSV archive.');
     } finally {
       setExportingCsv(false);
     }
   };
 
-  // Aggregate metrics
-  let totalLent = 0;
-  let totalOwed = 0;
-  let interestAccrued = 0;
-  let borrowingInterestCost = 0;
-  let simpleInterestTotal = 0;
-  let compoundInterestTotal = 0;
-  let totalRepaymentsReceived = 0;
-  let totalRepaymentsMade = 0;
-  let settledDebtsCount = 0;
-  let activeLentCount = 0;
-  let activeOwedCount = 0;
-  let pendingCount = 0;
-  let lifetimeLentPrincipal = 0;
-  let lifetimeBorrowedPrincipal = 0;
+  // Core analytics computations aligned strictly with /dash:
+  // - Includes 'active' and 'disputed' in active totals
+  // - Excludes 'pending', 'declined', and 'purged' from interest, volume, and counterparty stats
+  const analytics = useMemo(() => {
+    const primaryCode = (currency || 'inr').toLowerCase();
 
-  const counterpartyMap = new Map<
-    string,
-    {
-      id: string;
-      name: string;
-      email: string;
-      lentBalance: number;
-      owedBalance: number;
-      totalPaid: number;
-      totalPrincipal: number;
-      activeCount: number;
-      settledCount: number;
-    }
-  >();
+    const lentByCurr: Record<string, number> = {};
+    const owedByCurr: Record<string, number> = {};
+    const netByCurr: Record<string, number> = {};
 
-  const validDebtIds = new Set<string>();
-  for (const d of debts) {
-    if (d.status === 'declined' || d.status === 'purged' || isDebtPurgedByAdmin(d)) continue;
-    validDebtIds.add(d.id);
-    if (d.status === 'settled') settledDebtsCount++;
-    if (d.status === 'pending') pendingCount++;
+    let totalLent = 0;
+    let totalOwed = 0;
+    let interestAccrued = 0;
+    let borrowingInterestCost = 0;
+    let simpleInterestTotal = 0;
+    let compoundInterestTotal = 0;
+    let totalRepaymentsReceived = 0;
+    let totalRepaymentsMade = 0;
+    let settledDebtsCount = 0;
+    let activeLentCount = 0;
+    let activeOwedCount = 0;
+    let pendingCount = 0;
+    let lifetimeLentPrincipal = 0;
+    let lifetimeBorrowedPrincipal = 0;
 
-    const debtPayments = payments.filter((p) => p.debt_id === d.id);
-    const calc = calculateDebtBalance(d, debtPayments);
-    const isLender = d.lender_id === currentUserId;
-
-    if (isLender) {
-      lifetimeLentPrincipal += Number(d.principal) || 0;
-      if (d.status === 'active') {
-        totalLent += calc.currentBalance;
-        activeLentCount++;
+    const counterpartyMap = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        email: string;
+        lentBalance: number;
+        owedBalance: number;
+        totalPaid: number;
+        totalPrincipal: number;
+        activeCount: number;
+        settledCount: number;
       }
-      interestAccrued += calc.totalAccruedInterest;
-      totalRepaymentsReceived += calc.totalPaid;
-    } else {
-      lifetimeBorrowedPrincipal += Number(d.principal) || 0;
-      if (d.status === 'active') {
-        totalOwed += calc.currentBalance;
-        activeOwedCount++;
-      }
-      borrowingInterestCost += calc.totalAccruedInterest;
-      totalRepaymentsMade += calc.totalPaid;
-    }
+    >();
 
-    if (d.interest_type === 'simple') simpleInterestTotal += calc.totalAccruedInterest;
-    if (d.interest_type === 'compound') compoundInterestTotal += calc.totalAccruedInterest;
-
-    // Counterparty aggregation
-    const otherParty = isLender ? d.borrower : d.lender;
-    const cpId = otherParty?.id || (isLender ? d.borrower_id : d.lender_id) || d.id;
-    const cpName = otherParty?.full_name || otherParty?.email || 'Counterparty';
-    const cpEmail = otherParty?.email || '';
-    const existing = counterpartyMap.get(cpId) || {
-      id: cpId,
-      name: cpName,
-      email: cpEmail,
-      lentBalance: 0,
-      owedBalance: 0,
-      totalPaid: 0,
-      totalPrincipal: 0,
-      activeCount: 0,
-      settledCount: 0,
-    };
-
-    if (d.status === 'active') {
-      if (isLender) existing.lentBalance = round2(existing.lentBalance + calc.currentBalance);
-      else existing.owedBalance = round2(existing.owedBalance + calc.currentBalance);
-      existing.activeCount += 1;
-    } else if (d.status === 'settled') {
-      existing.settledCount += 1;
-    }
-    existing.totalPaid = round2(existing.totalPaid + calc.totalPaid);
-    existing.totalPrincipal = round2(existing.totalPrincipal + (Number(d.principal) || 0));
-    counterpartyMap.set(cpId, existing);
-  }
-
-  totalLent = round2(totalLent);
-  totalOwed = round2(totalOwed);
-  interestAccrued = round2(interestAccrued);
-  borrowingInterestCost = round2(borrowingInterestCost);
-  simpleInterestTotal = round2(simpleInterestTotal);
-  compoundInterestTotal = round2(compoundInterestTotal);
-  totalRepaymentsReceived = round2(totalRepaymentsReceived);
-  totalRepaymentsMade = round2(totalRepaymentsMade);
-  lifetimeLentPrincipal = round2(lifetimeLentPrincipal);
-  lifetimeBorrowedPrincipal = round2(lifetimeBorrowedPrincipal);
-  const netPosition = round2(totalLent - totalOwed);
-
-  const topCounterparties = Array.from(counterpartyMap.values())
-    .sort((a, b) => (b.lentBalance + b.owedBalance + b.totalPrincipal) - (a.lentBalance + a.owedBalance + a.totalPrincipal))
-    .slice(0, 5);
-
-  // Real Repayment Velocity:
-  // % of total obligations (lent + borrowed) that have been repaid
-  const grandObligations = totalLent + totalRepaymentsReceived + totalOwed + totalRepaymentsMade;
-  const totalRepaidBothWays = totalRepaymentsReceived + totalRepaymentsMade;
-  const repaymentVelocityPercent = grandObligations > 0
-    ? Math.min(100, Math.round((totalRepaidBothWays / grandObligations) * 100))
-    : validDebtIds.size === 0 ? 100 : 0;
-
-  // Comprehensive Server-Provided Network Trust Score Breakdown & Performance Factors
-  const trustBreakdown =
-    serverTrustBreakdown ||
-    calculateTrustScore(debts, payments, currentUserId || undefined, userFlags);
-  const trustScore = trustBreakdown.score;
-  const trustRating = trustBreakdown.rating;
-  const trustRatingColor = trustBreakdown.ratingColor;
-  const trustFactors = trustBreakdown.factors;
-  const trustPillars = trustBreakdown.pillars;
-
-  // Payment Channel & Methods Distribution (Consolidated under UPI with TPAP app breakdown)
-  const channelStats: Record<string, { count: number; volume: number }> = {
-    upi: { count: 0, volume: 0 },
-    bank_transfer: { count: 0, volume: 0 },
-    cash: { count: 0, volume: 0 },
-    other: { count: 0, volume: 0 },
-  };
-
-  const upiAppBreakdown: Record<string, { label: string; count: number; volume: number }> = {
-    gpay: { label: 'Google Pay', count: 0, volume: 0 },
-    phonepe: { label: 'PhonePe', count: 0, volume: 0 },
-    paytm: { label: 'Paytm', count: 0, volume: 0 },
-    other_upi: { label: 'BHIM & Bank UPI', count: 0, volume: 0 },
-  };
-
-  for (const p of payments) {
-    if (!p.is_verified || !validDebtIds.has(p.debt_id)) continue;
-    const mode = (p.payment_method || 'other').toLowerCase();
-    const amount = Number(p.amount) || 0;
-
-    if (isUPIMethod(mode)) {
-      channelStats.upi.count += 1;
-      channelStats.upi.volume = round2(channelStats.upi.volume + amount);
-
-      const noteText = typeof p.note === 'string' ? p.note.toUpperCase() : '';
-      if (mode === 'gpay' || mode === 'google_pay' || noteText.includes('[UPI: GPAY]') || noteText.includes('GOOGLE PAY')) {
-        upiAppBreakdown.gpay.count += 1;
-        upiAppBreakdown.gpay.volume = round2(upiAppBreakdown.gpay.volume + amount);
-      } else if (mode === 'phonepe' || noteText.includes('[UPI: PHONEPE]') || noteText.includes('PHONEPE')) {
-        upiAppBreakdown.phonepe.count += 1;
-        upiAppBreakdown.phonepe.volume = round2(upiAppBreakdown.phonepe.volume + amount);
-      } else if (mode === 'paytm' || noteText.includes('[UPI: PAYTM]') || noteText.includes('PAYTM')) {
-        upiAppBreakdown.paytm.count += 1;
-        upiAppBreakdown.paytm.volume = round2(upiAppBreakdown.paytm.volume + amount);
-      } else {
-        upiAppBreakdown.other_upi.count += 1;
-        upiAppBreakdown.other_upi.volume = round2(upiAppBreakdown.other_upi.volume + amount);
-      }
-    } else if (mode === 'bank_transfer') {
-      channelStats.bank_transfer.count += 1;
-      channelStats.bank_transfer.volume = round2(channelStats.bank_transfer.volume + amount);
-    } else if (mode === 'cash') {
-      channelStats.cash.count += 1;
-      channelStats.cash.volume = round2(channelStats.cash.volume + amount);
-    } else {
-      channelStats.other.count += 1;
-      channelStats.other.volume = round2(channelStats.other.volume + amount);
-    }
-  }
-
-  // Debt Age Distribution (using remaining unpaid balance on active non-purged debts)
-  const ageBuckets: Record<string, { amount: number; count: number }> = {
-    '0-30d': { amount: 0, count: 0 },
-    '31-60d': { amount: 0, count: 0 },
-    '61-90d': { amount: 0, count: 0 },
-    '91-120d': { amount: 0, count: 0 },
-    '>120d': { amount: 0, count: 0 },
-  };
-  const now = Date.now();
-  for (const d of debts) {
-    if (d.status !== 'active' || isDebtPurgedByAdmin(d)) continue;
-    const debtPayments = payments.filter((p) => p.debt_id === d.id);
-    const remBal = calculateDebtBalance(d, debtPayments).currentBalance;
-    if (remBal <= 0) continue;
-    const days = Math.floor((now - new Date(d.created_at).getTime()) / (1000 * 60 * 60 * 24));
-    const key =
-      days <= 30
-        ? '0-30d'
-        : days <= 60
-        ? '31-60d'
-        : days <= 90
-        ? '61-90d'
-        : days <= 120
-        ? '91-120d'
-        : '>120d';
-    ageBuckets[key].amount = round2(ageBuckets[key].amount + remBal);
-    ageBuckets[key].count += 1;
-  }
-
-  const bucketAmounts = Object.values(ageBuckets).map((b) => b.amount);
-  const totalAgeExposure = round2(bucketAmounts.reduce((s, v) => s + v, 0));
-  const maxBucketVal = Math.max(...bucketAmounts, 1);
-
-  // Real 6-month Liquidity & Maturity Forecast combining scheduled due_dates and open receivables
-  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const nowDate = new Date();
-  const undatedLentTotal = debts
-    .filter((d) => d.status === 'active' && d.lender_id === currentUserId && !d.due_date && !isDebtPurgedByAdmin(d))
-    .reduce((sum, d) => {
-      const p = payments.filter((pay) => pay.debt_id === d.id);
-      return sum + calculateDebtBalance(d, p).currentBalance;
-    }, 0);
-  const undatedOwedTotal = debts
-    .filter((d) => d.status === 'active' && d.borrower_id === currentUserId && !d.due_date && !isDebtPurgedByAdmin(d))
-    .reduce((sum, d) => {
-      const p = payments.filter((pay) => pay.debt_id === d.id);
-      return sum + calculateDebtBalance(d, p).currentBalance;
-    }, 0);
-
-  const liquidityForecast = Array.from({ length: 6 }).map((_, idx) => {
-    const targetDate = new Date(nowDate.getFullYear(), nowDate.getMonth() + idx, 1);
-    const targetYear = targetDate.getFullYear();
-    const targetMonth = targetDate.getMonth();
-    const label = `${monthNames[targetMonth]} ${targetYear}`;
-
-    let scheduledReceivable = 0;
-    let scheduledPayable = 0;
-    let dueCount = 0;
+    const confirmedDebtIds = new Set<string>();
 
     for (const d of debts) {
-      if (d.status !== 'active' || !d.due_date || isDebtPurgedByAdmin(d)) continue;
-      const due = new Date(d.due_date);
-      const isDueThisMonth =
-        due.getFullYear() === targetYear && due.getMonth() === targetMonth;
-      const isOverdueIntoCurrentMonth =
-        idx === 0 && due.getTime() < targetDate.getTime();
+      if (d.status === 'declined' || d.status === 'purged' || isDebtPurgedByAdmin(d)) {
+        continue;
+      }
+      if (d.status === 'pending') {
+        pendingCount += 1;
+        continue;
+      }
 
-      if (isDueThisMonth || isOverdueIntoCurrentMonth) {
-        const p = payments.filter((pay) => pay.debt_id === d.id);
-        const bal = calculateDebtBalance(d, p).currentBalance;
-        if (bal > 0) {
-          dueCount += 1;
-          if (d.lender_id === currentUserId) scheduledReceivable += bal;
-          else scheduledPayable += bal;
+      confirmedDebtIds.add(d.id);
+      const isSettled = d.status === 'settled';
+      const isActiveOrDisputed = d.status === 'active' || d.status === 'disputed';
+      if (isSettled) settledDebtsCount += 1;
+
+      const debtPayments = payments.filter((p) => p.debt_id === d.id);
+      const calc = calculateDebtBalance(d, debtPayments);
+      const isLender = d.lender_id === currentUserId;
+      const code = (d.currency || primaryCode).toLowerCase();
+
+      if (isActiveOrDisputed && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+        if (isLender) {
+          lentByCurr[code] = round2((lentByCurr[code] || 0) + calc.currentBalance);
+          netByCurr[code] = round2((netByCurr[code] || 0) + calc.currentBalance);
+        } else {
+          owedByCurr[code] = round2((owedByCurr[code] || 0) + calc.currentBalance);
+          netByCurr[code] = round2((netByCurr[code] || 0) - calc.currentBalance);
         }
+      }
+
+      // Primary-currency detailed metrics
+      if (code === primaryCode) {
+        if (isLender) {
+          lifetimeLentPrincipal += Number(d.principal) || 0;
+          if (isActiveOrDisputed && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+            totalLent += calc.currentBalance;
+            activeLentCount += 1;
+          }
+          interestAccrued += calc.totalAccruedInterest;
+          totalRepaymentsReceived += calc.totalPaid;
+        } else {
+          lifetimeBorrowedPrincipal += Number(d.principal) || 0;
+          if (isActiveOrDisputed && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+            totalOwed += calc.currentBalance;
+            activeOwedCount += 1;
+          }
+          borrowingInterestCost += calc.totalAccruedInterest;
+          totalRepaymentsMade += calc.totalPaid;
+        }
+
+        if (d.interest_type === 'simple') simpleInterestTotal += calc.totalAccruedInterest;
+        if (d.interest_type === 'compound') compoundInterestTotal += calc.totalAccruedInterest;
+
+        const otherParty = isLender ? d.borrower : d.lender;
+        const cpId = otherParty?.id || (isLender ? d.borrower_id : d.lender_id) || d.id;
+        const cpName = otherParty?.full_name || otherParty?.email || 'Counterparty';
+        const cpEmail = otherParty?.email || '';
+        const existing = counterpartyMap.get(cpId) || {
+          id: cpId,
+          name: cpName,
+          email: cpEmail,
+          lentBalance: 0,
+          owedBalance: 0,
+          totalPaid: 0,
+          totalPrincipal: 0,
+          activeCount: 0,
+          settledCount: 0,
+        };
+
+        if (isActiveOrDisputed) {
+          if (isLender) existing.lentBalance = round2(existing.lentBalance + calc.currentBalance);
+          else existing.owedBalance = round2(existing.owedBalance + calc.currentBalance);
+          existing.activeCount += 1;
+        } else if (isSettled) {
+          existing.settledCount += 1;
+        }
+        existing.totalPaid = round2(existing.totalPaid + calc.totalPaid);
+        existing.totalPrincipal = round2(existing.totalPrincipal + (Number(d.principal) || 0));
+        counterpartyMap.set(cpId, existing);
+      } else if (isActiveOrDisputed && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+        if (isLender) activeLentCount += 1;
+        else activeOwedCount += 1;
       }
     }
 
-    const projectedOpenInflow = undatedLentTotal > 0 ? undatedLentTotal / 6 : 0;
-    const projectedOpenOutflow = undatedOwedTotal > 0 ? undatedOwedTotal / 6 : 0;
+    totalLent = round2(totalLent);
+    totalOwed = round2(totalOwed);
+    interestAccrued = round2(interestAccrued);
+    borrowingInterestCost = round2(borrowingInterestCost);
+    simpleInterestTotal = round2(simpleInterestTotal);
+    compoundInterestTotal = round2(compoundInterestTotal);
+    totalRepaymentsReceived = round2(totalRepaymentsReceived);
+    totalRepaymentsMade = round2(totalRepaymentsMade);
+    lifetimeLentPrincipal = round2(lifetimeLentPrincipal);
+    lifetimeBorrowedPrincipal = round2(lifetimeBorrowedPrincipal);
+    const netPosition = round2(totalLent - totalOwed);
 
-    const totalExpectedInflow = round2(scheduledReceivable + projectedOpenInflow);
-    const totalExpectedOutflow = round2(scheduledPayable + projectedOpenOutflow);
-    const netFlow = round2(totalExpectedInflow - totalExpectedOutflow);
+    const topCounterparties = Array.from(counterpartyMap.values())
+      .sort(
+        (a, b) =>
+          b.lentBalance + b.owedBalance + b.totalPrincipal -
+          (a.lentBalance + a.owedBalance + a.totalPrincipal)
+      )
+      .slice(0, 5);
+
+    // Repayment velocity: null when user has 0 confirmed agreements (never falsely claim 100%)
+    const grandObligations = totalLent + totalRepaymentsReceived + totalOwed + totalRepaymentsMade;
+    const totalRepaidBothWays = totalRepaymentsReceived + totalRepaymentsMade;
+    const repaymentVelocityPercent =
+      confirmedDebtIds.size === 0 || grandObligations <= SETTLEMENT_TOLERANCE
+        ? null
+        : Math.min(100, Math.round((totalRepaidBothWays / grandObligations) * 100));
+
+    // Payment channels & UPI TPAP breakdown (verified non-disputed payments on confirmed debts only)
+    const channelStats: Record<string, { count: number; volume: number }> = {
+      upi: { count: 0, volume: 0 },
+      bank_transfer: { count: 0, volume: 0 },
+      cash: { count: 0, volume: 0 },
+      other: { count: 0, volume: 0 },
+    };
+
+    const upiAppBreakdown: Record<string, { label: string; count: number; volume: number }> = {
+      gpay: { label: 'Google Pay', count: 0, volume: 0 },
+      phonepe: { label: 'PhonePe', count: 0, volume: 0 },
+      paytm: { label: 'Paytm', count: 0, volume: 0 },
+      other_upi: { label: 'BHIM & Bank UPI', count: 0, volume: 0 },
+    };
+
+    for (const p of payments) {
+      if (!isVerifiedEffectivePayment(p) || !confirmedDebtIds.has(p.debt_id)) continue;
+      const mode = (p.payment_method || 'other').toLowerCase();
+      const amount = Number(p.amount) || 0;
+
+      if (isUPIMethod(mode)) {
+        channelStats.upi.count += 1;
+        channelStats.upi.volume = round2(channelStats.upi.volume + amount);
+
+        const noteText = typeof p.note === 'string' ? p.note.toUpperCase() : '';
+        if (
+          mode === 'gpay' ||
+          mode === 'google_pay' ||
+          noteText.includes('[UPI: GPAY]') ||
+          noteText.includes('GOOGLE PAY')
+        ) {
+          upiAppBreakdown.gpay.count += 1;
+          upiAppBreakdown.gpay.volume = round2(upiAppBreakdown.gpay.volume + amount);
+        } else if (
+          mode === 'phonepe' ||
+          noteText.includes('[UPI: PHONEPE]') ||
+          noteText.includes('PHONEPE')
+        ) {
+          upiAppBreakdown.phonepe.count += 1;
+          upiAppBreakdown.phonepe.volume = round2(upiAppBreakdown.phonepe.volume + amount);
+        } else if (
+          mode === 'paytm' ||
+          noteText.includes('[UPI: PAYTM]') ||
+          noteText.includes('PAYTM')
+        ) {
+          upiAppBreakdown.paytm.count += 1;
+          upiAppBreakdown.paytm.volume = round2(upiAppBreakdown.paytm.volume + amount);
+        } else {
+          upiAppBreakdown.other_upi.count += 1;
+          upiAppBreakdown.other_upi.volume = round2(upiAppBreakdown.other_upi.volume + amount);
+        }
+      } else if (mode === 'bank_transfer') {
+        channelStats.bank_transfer.count += 1;
+        channelStats.bank_transfer.volume = round2(channelStats.bank_transfer.volume + amount);
+      } else if (mode === 'cash') {
+        channelStats.cash.count += 1;
+        channelStats.cash.volume = round2(channelStats.cash.volume + amount);
+      } else {
+        channelStats.other.count += 1;
+        channelStats.other.volume = round2(channelStats.other.volume + amount);
+      }
+    }
+
+    // Debt Age Distribution (active + disputed in primary currency)
+    const ageBuckets: Record<string, { amount: number; count: number }> = {
+      '0-30d': { amount: 0, count: 0 },
+      '31-60d': { amount: 0, count: 0 },
+      '61-90d': { amount: 0, count: 0 },
+      '91-120d': { amount: 0, count: 0 },
+      '>120d': { amount: 0, count: 0 },
+    };
+    for (const d of debts) {
+      if ((d.status !== 'active' && d.status !== 'disputed') || isDebtPurgedByAdmin(d)) continue;
+      if ((d.currency || primaryCode).toLowerCase() !== primaryCode) continue;
+      const debtPayments = payments.filter((p) => p.debt_id === d.id);
+      const remBal = calculateDebtBalance(d, debtPayments).currentBalance;
+      if (remBal <= SETTLEMENT_TOLERANCE) continue;
+      const days = Math.floor((nowMs - new Date(d.created_at).getTime()) / (1000 * 60 * 60 * 24));
+      const key =
+        days <= 30
+          ? '0-30d'
+          : days <= 60
+          ? '31-60d'
+          : days <= 90
+          ? '61-90d'
+          : days <= 120
+          ? '91-120d'
+          : '>120d';
+      ageBuckets[key].amount = round2(ageBuckets[key].amount + remBal);
+      ageBuckets[key].count += 1;
+    }
+
+    const bucketAmounts = Object.values(ageBuckets).map((b) => b.amount);
+    const totalAgeExposure = round2(bucketAmounts.reduce((s, v) => s + v, 0));
+    const maxBucketVal = Math.max(...bucketAmounts, 1);
+
+    // 6-Month Maturity & Liquidity Forecast using local YYYY-MM-DD calendar parsing
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const nowDate = new Date();
+    const undatedLentTotal = debts
+      .filter(
+        (d) =>
+          (d.status === 'active' || d.status === 'disputed') &&
+          d.lender_id === currentUserId &&
+          !d.due_date &&
+          !isDebtPurgedByAdmin(d) &&
+          (d.currency || primaryCode).toLowerCase() === primaryCode
+      )
+      .reduce((sum, d) => {
+        const p = payments.filter((pay) => pay.debt_id === d.id);
+        return sum + calculateDebtBalance(d, p).currentBalance;
+      }, 0);
+    const undatedOwedTotal = debts
+      .filter(
+        (d) =>
+          (d.status === 'active' || d.status === 'disputed') &&
+          d.borrower_id === currentUserId &&
+          !d.due_date &&
+          !isDebtPurgedByAdmin(d) &&
+          (d.currency || primaryCode).toLowerCase() === primaryCode
+      )
+      .reduce((sum, d) => {
+        const p = payments.filter((pay) => pay.debt_id === d.id);
+        return sum + calculateDebtBalance(d, p).currentBalance;
+      }, 0);
+
+    const liquidityForecast = Array.from({ length: 6 }).map((_, idx) => {
+      const targetDate = new Date(nowDate.getFullYear(), nowDate.getMonth() + idx, 1);
+      const targetYear = targetDate.getFullYear();
+      const targetMonth = targetDate.getMonth();
+      const label = `${monthNames[targetMonth]} ${targetYear}`;
+
+      let scheduledReceivable = 0;
+      let scheduledPayable = 0;
+      let dueCount = 0;
+
+      for (const d of debts) {
+        if (
+          (d.status !== 'active' && d.status !== 'disputed') ||
+          !d.due_date ||
+          isDebtPurgedByAdmin(d) ||
+          (d.currency || primaryCode).toLowerCase() !== primaryCode
+        ) {
+          continue;
+        }
+        const due = parseLocalCalendarDate(d.due_date);
+        if (!due) continue;
+
+        const isDueThisMonth =
+          due.getFullYear() === targetYear && due.getMonth() === targetMonth;
+        const dueInfo = getDueDateInfo(d.due_date, d.status);
+        const isOverdueIntoCurrentMonth =
+          idx === 0 && (Boolean(dueInfo?.isOverdue) || due.getTime() < targetDate.getTime());
+
+        if (isDueThisMonth || isOverdueIntoCurrentMonth) {
+          const p = payments.filter((pay) => pay.debt_id === d.id);
+          const bal = calculateDebtBalance(d, p).currentBalance;
+          if (bal > SETTLEMENT_TOLERANCE) {
+            dueCount += 1;
+            if (d.lender_id === currentUserId) scheduledReceivable += bal;
+            else scheduledPayable += bal;
+          }
+        }
+      }
+
+      const projectedOpenInflow = undatedLentTotal > 0 ? undatedLentTotal / 6 : 0;
+      const projectedOpenOutflow = undatedOwedTotal > 0 ? undatedOwedTotal / 6 : 0;
+
+      const totalExpectedInflow = round2(scheduledReceivable + projectedOpenInflow);
+      const totalExpectedOutflow = round2(scheduledPayable + projectedOpenOutflow);
+      const netFlow = round2(totalExpectedInflow - totalExpectedOutflow);
+
+      return {
+        month: label,
+        inflow: totalExpectedInflow,
+        outflow: totalExpectedOutflow,
+        netFlow,
+        dueCount,
+        status:
+          dueCount > 0
+            ? `${dueCount} Scheduled`
+            : totalExpectedInflow > 0 || totalExpectedOutflow > 0
+            ? 'Projected'
+            : 'Clear',
+      };
+    });
 
     return {
-      month: label,
-      inflow: totalExpectedInflow,
-      outflow: totalExpectedOutflow,
-      netFlow,
-      dueCount,
-      status: dueCount > 0 ? `${dueCount} Scheduled` : totalExpectedInflow > 0 || totalExpectedOutflow > 0 ? 'Projected' : 'Clear',
+      totalLent,
+      totalOwed,
+      netPosition,
+      lentSummary: formatMultiCurrencySummary(lentByCurr, primaryCode),
+      owedSummary: formatMultiCurrencySummary(owedByCurr, primaryCode),
+      netSummary: formatMultiCurrencySummary(netByCurr, primaryCode),
+      interestAccrued,
+      borrowingInterestCost,
+      simpleInterestTotal,
+      compoundInterestTotal,
+      totalRepaymentsReceived,
+      totalRepaymentsMade,
+      settledDebtsCount,
+      activeLentCount,
+      activeOwedCount,
+      pendingCount,
+      lifetimeLentPrincipal,
+      lifetimeBorrowedPrincipal,
+      topCounterparties,
+      repaymentVelocityPercent,
+      channelStats,
+      upiAppBreakdown,
+      ageBuckets,
+      totalAgeExposure,
+      maxBucketVal,
+      liquidityForecast,
     };
-  });
+  }, [debts, payments, currentUserId, currency, nowMs]);
+
+  const trustBreakdown = useMemo(
+    () =>
+      serverTrustBreakdown ||
+      calculateTrustScore(debts, payments, currentUserId || undefined, userFlags),
+    [serverTrustBreakdown, debts, payments, currentUserId, userFlags]
+  );
+
+  const trustScore = trustBreakdown.score;
+  const isNewScore = trustScore === -1;
 
   return (
-    <div className="page-enter space-y-6 md:space-y-8">
-      {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
-            Analytics &amp; Performance Hub
-          </h1>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-1">
-            Comprehensive portfolio health, counterparty exposure, and maturity schedule
-          </p>
-        </div>
+    <div className="page-enter space-y-5 md:space-y-6">
+      {/* Compact Header Bar (TopBar already renders desktop H1) */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <p className="text-xs sm:text-sm text-[var(--on-surface-variant)]">
+          Portfolio health, counterparty exposure, repayment speed, and maturity schedule
+        </p>
 
-        <div className="flex items-center gap-2.5 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={handleExportCSV}
-            disabled={exportingCsv || !currentUserId}
-            className="px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] font-mono text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
-            title="Download full financial ledger archive as CSV"
-          >
-            <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">download</span>
-            <span>{exportingCsv ? 'Exporting...' : 'Export CSV Archive'}</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => void handleExportCSV()}
+          disabled={exportingCsv || !currentUserId}
+          className="self-start sm:self-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
+        >
+          <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">download</span>
+          <span>{exportingCsv ? 'Exporting...' : 'Export CSV Archive'}</span>
+        </button>
       </div>
 
-      {/* Top 4 Institutional KPI Summary Cards */}
+      {/* Top 4 KPI Summary Cards */}
       {loading && debts.length === 0 ? (
         <SkeletonBalanceCards />
       ) : (
@@ -449,20 +583,32 @@ export default function AnalyticsPage() {
           <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                   Active Receivable
                 </span>
                 <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center">
                   <span className="material-symbols-outlined text-[18px]">call_made</span>
                 </div>
               </div>
-              <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
-                {formatCurrency(totalLent, currency)}
+              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
+                {analytics.lentSummary.primary}
               </div>
+              {analytics.lentSummary.secondary.length > 0 && (
+                <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
+                  +{analytics.lentSummary.secondary.join(', ')}
+                </div>
+              )}
             </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-[11px] font-mono text-[var(--on-surface-variant)]">
-              <span>Collected: <strong className="text-[var(--secondary)]">{formatCurrency(totalRepaymentsReceived, currency)}</strong></span>
-              <span>{activeLentCount} active</span>
+            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+              <span>
+                Collected:{' '}
+                <strong className="font-mono tabular-nums text-[var(--secondary)]">
+                  {formatCurrency(analytics.totalRepaymentsReceived, currency)}
+                </strong>
+              </span>
+              <span>
+                <span className="font-mono tabular-nums">{analytics.activeLentCount}</span> active
+              </span>
             </div>
           </div>
 
@@ -470,43 +616,66 @@ export default function AnalyticsPage() {
           <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                   Active Payable
                 </span>
                 <div className="w-8 h-8 rounded-xl bg-red-500/12 text-[var(--error)] flex items-center justify-center">
                   <span className="material-symbols-outlined text-[18px]">call_received</span>
                 </div>
               </div>
-              <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--error)]">
-                {formatCurrency(totalOwed, currency)}
+              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--error)]">
+                {analytics.owedSummary.primary}
               </div>
+              {analytics.owedSummary.secondary.length > 0 && (
+                <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
+                  +{analytics.owedSummary.secondary.join(', ')}
+                </div>
+              )}
             </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-[11px] font-mono text-[var(--on-surface-variant)]">
-              <span>Repaid: <strong className="text-[var(--on-surface)]">{formatCurrency(totalRepaymentsMade, currency)}</strong></span>
-              <span>{activeOwedCount} active</span>
+            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+              <span>
+                Repaid:{' '}
+                <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                  {formatCurrency(analytics.totalRepaymentsMade, currency)}
+                </strong>
+              </span>
+              <span>
+                <span className="font-mono tabular-nums">{analytics.activeOwedCount}</span> active
+              </span>
             </div>
           </div>
 
-          {/* Net Portfolio Position */}
-          <div className="bg-[var(--primary)] text-[var(--on-primary)] p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
-            <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full bg-white/10 blur-xl pointer-events-none" />
-            <div>
+          {/* Net Portfolio Position (.hero-accent-card for guaranteed >8:1 contrast in light & dark modes) */}
+          <div className="hero-accent-card p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
+            <div className="relative z-10">
               <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-xs uppercase tracking-wider font-semibold opacity-90">
+                <span className="text-xs uppercase tracking-wider font-semibold text-teal-100/90">
                   Net Position
                 </span>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-black/20 text-white">
-                  {netPosition > 0 ? 'Creditor' : netPosition < 0 ? 'Borrower' : 'Balanced'}
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/15 text-white border border-white/15">
+                  {analytics.netPosition > 0 ? 'Creditor' : analytics.netPosition < 0 ? 'Borrower' : 'Balanced'}
                 </span>
               </div>
-              <div className="font-heading text-2xl md:text-3xl font-bold">
-                {netPosition > 0 ? '+' : ''}
-                {formatCurrency(netPosition, currency)}
+              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-white">
+                {analytics.netPosition > 0 ? '+' : ''}
+                {analytics.netSummary.primary}
               </div>
+              {analytics.netSummary.secondary.length > 0 && (
+                <div className="font-mono tabular-nums text-[11px] text-teal-100/85 mt-1">
+                  +{analytics.netSummary.secondary.join(', ')}
+                </div>
+              )}
             </div>
-            <div className="mt-4 pt-3 border-t border-white/15 flex items-center justify-between text-[11px] font-mono opacity-90">
-              <span>Lifetime Vol: {formatCurrency(lifetimeLentPrincipal + lifetimeBorrowedPrincipal, currency)}</span>
-              <span>{settledDebtsCount} settled</span>
+            <div className="relative z-10 mt-4 pt-3 border-t border-white/15 flex items-center justify-between text-xs text-teal-50/90">
+              <span>
+                Volume:{' '}
+                <span className="font-mono tabular-nums font-semibold">
+                  {formatCurrency(analytics.lifetimeLentPrincipal + analytics.lifetimeBorrowedPrincipal, currency)}
+                </span>
+              </span>
+              <span>
+                <span className="font-mono tabular-nums">{analytics.settledDebtsCount}</span> settled
+              </span>
             </div>
           </div>
 
@@ -514,20 +683,25 @@ export default function AnalyticsPage() {
           <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
             <div>
               <div className="flex items-center justify-between mb-2">
-                <span className="font-mono text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                   Interest Yield
                 </span>
                 <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
                   <span className="material-symbols-outlined text-[18px]">monitoring</span>
                 </div>
               </div>
-              <div className="font-heading text-2xl md:text-3xl font-bold text-[var(--secondary)]">
-                +{formatCurrency(interestAccrued, currency, { showDecimals: true })}
+              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--secondary)]">
+                +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
               </div>
             </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-[11px] font-mono text-[var(--on-surface-variant)]">
-              <span>Borrow Cost: {formatCurrency(borrowingInterestCost, currency, { showDecimals: true })}</span>
-              <span>{pendingCount > 0 ? `${pendingCount} pending` : 'Verified'}</span>
+            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+              <span>
+                Cost:{' '}
+                <span className="font-mono tabular-nums">
+                  {formatCurrency(analytics.borrowingInterestCost, currency, { showDecimals: true })}
+                </span>
+              </span>
+              <span>{analytics.pendingCount > 0 ? `${analytics.pendingCount} pending` : 'Verified'}</span>
             </div>
           </div>
         </section>
@@ -543,34 +717,43 @@ export default function AnalyticsPage() {
 
       {/* 2-Column Analytics Grid */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left: Net Flow, Age Distribution, Forecast & Counterparty Exposure */}
         <div className="lg:col-span-8 space-y-6">
           {/* Debt Age Distribution */}
-          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm">
+          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
             <div className="flex justify-between items-center mb-6 flex-wrap gap-2">
               <div>
                 <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
                   Active Debt Age Distribution
                 </h3>
-                <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
                   Unpaid active balance grouped by days elapsed since origination
                 </p>
               </div>
-              <span className="font-mono text-xs font-bold text-[var(--on-surface)] bg-[var(--surface-container)] px-3 py-1 rounded-lg border border-[var(--outline-variant)]/20">
-                Active Exposure: {formatCurrency(totalAgeExposure, currency)}
+              <span className="text-xs font-bold text-[var(--on-surface)] bg-[var(--surface-container)] px-3 py-1.5 rounded-xl border border-[var(--outline-variant)]/20">
+                Exposure:{' '}
+                <span className="font-mono tabular-nums">
+                  {formatCurrency(analytics.totalAgeExposure, currency)}
+                </span>
               </span>
             </div>
 
-            <div className="h-52 flex items-end gap-3 sm:gap-5 pt-8 border-b border-[var(--outline-variant)]/20 pb-3">
-              {Object.entries(ageBuckets).map(([bucket, data], idx) => {
+            <div className="h-52 flex items-end gap-2.5 sm:gap-5 pt-6 border-b border-[var(--outline-variant)]/20 pb-3">
+              {Object.entries(analytics.ageBuckets).map(([bucket, data], idx) => {
                 const { amount, count } = data;
-                const heightPercent = amount > 0 ? Math.max(14, Math.round((amount / maxBucketVal) * 100)) : 3;
-                const shareOfTotal = totalAgeExposure > 0 ? Math.round((amount / totalAgeExposure) * 100) : 0;
+                const heightPercent =
+                  amount > 0 ? Math.max(14, Math.round((amount / analytics.maxBucketVal) * 100)) : 3;
+                const shareOfTotal =
+                  analytics.totalAgeExposure > 0
+                    ? Math.round((amount / analytics.totalAgeExposure) * 100)
+                    : 0;
                 const isOverdueRisk = idx >= 3;
                 return (
-                  <div key={bucket} className="flex-1 flex flex-col items-center gap-1.5 group h-full justify-end min-w-0">
+                  <div
+                    key={bucket}
+                    className="flex-1 flex flex-col items-center gap-1.5 group h-full justify-end min-w-0"
+                  >
                     <span
-                      className={`font-mono text-[10px] sm:text-[11px] font-bold truncate max-w-full ${
+                      className={`font-mono tabular-nums text-[10px] sm:text-[11px] font-bold truncate max-w-full ${
                         amount > 0
                           ? isOverdueRisk
                             ? 'text-[var(--error)]'
@@ -590,15 +773,21 @@ export default function AnalyticsPage() {
                             : 'bg-[var(--secondary)]/85 group-hover:bg-[var(--secondary)] shadow-xs'
                         }`}
                         style={{ height: `${heightPercent}%` }}
-                        title={`${bucket}: ${formatCurrency(amount, currency)} (${count} active ${count === 1 ? 'contract' : 'contracts'})`}
+                        title={`${bucket}: ${formatCurrency(amount, currency)} (${count} active)`}
                       />
                     </div>
                     <div className="text-center mt-1">
-                      <span className="font-mono text-xs text-[var(--on-surface)] font-semibold block">
+                      <span className="font-mono tabular-nums text-xs text-[var(--on-surface)] font-semibold block">
                         {bucket}
                       </span>
-                      <span className="font-mono text-[10px] text-[var(--on-surface-variant)] block">
-                        {amount > 0 ? `${shareOfTotal}% (${count})` : '0 txns'}
+                      <span className="text-[10px] text-[var(--on-surface-variant)] block">
+                        {amount > 0 ? (
+                          <span className="font-mono tabular-nums">
+                            {shareOfTotal}% ({count})
+                          </span>
+                        ) : (
+                          '0'
+                        )}
                       </span>
                     </div>
                   </div>
@@ -607,45 +796,104 @@ export default function AnalyticsPage() {
             </div>
           </div>
 
-          {/* 6-Month Liquidity & Maturity Forecast Table */}
-          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm">
+          {/* 6-Month Liquidity & Maturity Forecast (Mobile Cards + Desktop Table) */}
+          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
             <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
               <div>
                 <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-                  6-Month Maturity &amp; Liquidity Schedule
+                  6-Month Maturity Schedule
                 </h3>
-                <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
-                  Scheduled due-date settlements combined with amortized open receivables
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  Scheduled due-date settlements combined with amortized open balances
                 </p>
               </div>
-              <span className="font-mono text-[11px] text-[var(--on-surface-variant)] bg-[var(--surface-container)] px-2.5 py-1 rounded-lg">
-                Rolling 6M Window
+              <span className="text-xs font-semibold text-[var(--on-surface-variant)] bg-[var(--surface-container)] px-2.5 py-1 rounded-lg">
+                Rolling 6 Months
               </span>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left font-body-md text-xs">
+            {/* Mobile Card Rows */}
+            <div className="md:hidden space-y-2.5">
+              {analytics.liquidityForecast.map((row) => (
+                <div
+                  key={row.month}
+                  className="p-3.5 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)]">
+                      {row.month}
+                    </span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        row.dueCount > 0
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                          : row.inflow > 0 || row.outflow > 0
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                          : 'bg-[var(--surface-container-high)] text-[var(--on-surface-variant)]'
+                      }`}
+                    >
+                      {row.status}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-xs pt-1.5 border-t border-[var(--outline-variant)]/15">
+                    <div>
+                      <span className="text-[10px] text-[var(--on-surface-variant)] block">Inflow</span>
+                      <span className="font-mono tabular-nums font-bold text-[var(--secondary)]">
+                        +{formatCurrency(row.inflow, currency)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-[var(--on-surface-variant)] block">Outflow</span>
+                      <span className="font-mono tabular-nums font-semibold text-[var(--error)]">
+                        {row.outflow > 0 ? `-${formatCurrency(row.outflow, currency)}` : formatCurrency(0, currency)}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-[10px] text-[var(--on-surface-variant)] block">Net</span>
+                      <span
+                        className={`font-mono tabular-nums font-bold ${
+                          row.netFlow > 0
+                            ? 'text-[var(--primary)]'
+                            : row.netFlow < 0
+                            ? 'text-[var(--error)]'
+                            : 'text-[var(--on-surface-variant)]'
+                        }`}
+                      >
+                        {row.netFlow > 0 ? '+' : ''}
+                        {formatCurrency(row.netFlow, currency)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
                 <thead>
-                  <tr className="border-b border-[var(--outline-variant)]/20 font-mono text-[var(--on-surface-variant)] uppercase">
-                    <th className="pb-3 font-semibold">Period</th>
-                    <th className="pb-3 font-semibold">Expected Inflow</th>
-                    <th className="pb-3 font-semibold">Payable Outflow</th>
-                    <th className="pb-3 font-semibold">Net Cashflow</th>
+                  <tr className="border-b border-[var(--outline-variant)]/20 text-[var(--on-surface-variant)] uppercase tracking-wider">
+                    <th className="pb-3 font-semibold pr-3">Period</th>
+                    <th className="pb-3 font-semibold pr-3">Expected Inflow</th>
+                    <th className="pb-3 font-semibold pr-3">Payable Outflow</th>
+                    <th className="pb-3 font-semibold pr-3">Net Cashflow</th>
                     <th className="pb-3 font-semibold text-right">Schedule</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--outline-variant)]/10 font-mono">
-                  {liquidityForecast.map((row) => (
+                <tbody className="divide-y divide-[var(--outline-variant)]/10">
+                  {analytics.liquidityForecast.map((row) => (
                     <tr key={row.month} className="hover:bg-[var(--surface-container-low)]/50">
-                      <td className="py-3 font-semibold text-[var(--on-surface)]">{row.month}</td>
-                      <td className="py-3 font-bold text-[var(--secondary)]">
+                      <td className="py-3 pr-3 font-mono tabular-nums font-semibold text-[var(--on-surface)]">
+                        {row.month}
+                      </td>
+                      <td className="py-3 pr-3 font-mono tabular-nums font-bold text-[var(--secondary)]">
                         +{formatCurrency(row.inflow, currency)}
                       </td>
-                      <td className="py-3 text-[var(--error)]">
+                      <td className="py-3 pr-3 font-mono tabular-nums text-[var(--error)]">
                         {row.outflow > 0 ? `-${formatCurrency(row.outflow, currency)}` : formatCurrency(0, currency)}
                       </td>
                       <td
-                        className={`py-3 font-bold ${
+                        className={`py-3 pr-3 font-mono tabular-nums font-bold ${
                           row.netFlow > 0
                             ? 'text-[var(--primary)]'
                             : row.netFlow < 0
@@ -676,21 +924,21 @@ export default function AnalyticsPage() {
             </div>
           </div>
 
-          {/* Counterparty Exposure & Concentration */}
-          {topCounterparties.length > 0 && (
-            <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm">
+          {/* Counterparty Exposure */}
+          {analytics.topCounterparties.length > 0 && (
+            <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
               <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
                 <div>
                   <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
                     Top Counterparty Exposure
                   </h3>
-                  <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
                     Bilateral concentration and repayment progress by contact
                   </p>
                 </div>
                 <Link
                   href="/directory"
-                  className="font-mono text-xs font-bold text-[var(--primary)] hover:underline flex items-center gap-0.5"
+                  className="text-xs font-bold text-[var(--primary)] hover:underline flex items-center gap-0.5"
                 >
                   <span>Directory</span>
                   <span className="material-symbols-outlined text-[15px]">chevron_right</span>
@@ -698,13 +946,13 @@ export default function AnalyticsPage() {
               </div>
 
               <div className="space-y-3">
-                {topCounterparties.map((cp) => {
+                {analytics.topCounterparties.map((cp) => {
                   const cpNet = round2(cp.lentBalance - cp.owedBalance);
                   const cpTotalObligation = cp.lentBalance + cp.owedBalance + cp.totalPaid;
                   const cpRepaidPct =
                     cpTotalObligation > 0
                       ? Math.min(100, Math.round((cp.totalPaid / cpTotalObligation) * 100))
-                      : 100;
+                      : 0;
 
                   return (
                     <Link
@@ -717,13 +965,15 @@ export default function AnalyticsPage() {
                           <div className="font-heading font-bold text-sm text-[var(--on-surface)] truncate">
                             {cp.name}
                           </div>
-                          <div className="font-mono text-[11px] text-[var(--on-surface-variant)]">
-                            {cp.activeCount} active &bull; {cp.settledCount} settled &bull; Repaid {cpRepaidPct}%
+                          <div className="text-[11px] text-[var(--on-surface-variant)]">
+                            <span className="font-mono tabular-nums">{cp.activeCount}</span> active •{' '}
+                            <span className="font-mono tabular-nums">{cp.settledCount}</span> settled • Repaid{' '}
+                            <span className="font-mono tabular-nums">{cpRepaidPct}%</span>
                           </div>
                         </div>
                         <div className="text-right shrink-0">
                           <div
-                            className={`font-mono text-sm font-bold ${
+                            className={`font-mono tabular-nums text-sm font-bold ${
                               cpNet > 0
                                 ? 'text-[var(--secondary)]'
                                 : cpNet < 0
@@ -734,8 +984,8 @@ export default function AnalyticsPage() {
                             {cpNet > 0 ? '+' : ''}
                             {formatCurrency(cpNet, currency)}
                           </div>
-                          <span className="font-mono text-[10px] text-[var(--on-surface-variant)]">
-                            {cpNet > 0 ? 'Owes You' : cpNet < 0 ? 'You Owe' : 'Settled'}
+                          <span className="text-[10px] text-[var(--on-surface-variant)]">
+                            {cpNet > 0 ? 'Owes you' : cpNet < 0 ? 'You owe' : 'Settled'}
                           </span>
                         </div>
                       </div>
@@ -752,26 +1002,23 @@ export default function AnalyticsPage() {
             </div>
           )}
 
-          {/* Payment Channels & Modes Distribution */}
-          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm">
+          {/* Payment Channels */}
+          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
             <div className="flex justify-between items-center mb-4">
               <div>
                 <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-                  Payment Channels &amp; Modes
+                  Payment Channels
                 </h3>
-                <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
-                  Repayment volumes grouped by verified transaction method
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  Verified repayment volumes grouped by method
                 </p>
               </div>
-              <span className="font-mono text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container)] px-3 py-1 rounded-lg">
-                Channels
-              </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
               {PRIMARY_PAYMENT_METHODS.map((mode) => {
                 const meta = PAYMENT_METHOD_LABELS[mode];
-                const stats = channelStats[mode] || { count: 0, volume: 0 };
+                const stats = analytics.channelStats[mode] || { count: 0, volume: 0 };
                 return (
                   <div
                     key={mode}
@@ -781,15 +1028,15 @@ export default function AnalyticsPage() {
                       <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
                         {meta?.icon || 'payment'}
                       </span>
-                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] font-semibold">
-                        {stats.count} txns
+                      <span className="font-mono tabular-nums text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] font-semibold">
+                        {stats.count}
                       </span>
                     </div>
                     <div>
-                      <span className="font-mono text-[11px] text-[var(--on-surface-variant)] block">
+                      <span className="text-xs text-[var(--on-surface-variant)] block">
                         {meta?.label || mode}
                       </span>
-                      <span className="font-mono font-bold text-sm text-[var(--on-surface)]">
+                      <span className="font-mono tabular-nums font-bold text-sm text-[var(--on-surface)]">
                         {formatCurrency(stats.volume, currency)}
                       </span>
                     </div>
@@ -798,26 +1045,30 @@ export default function AnalyticsPage() {
               })}
             </div>
 
-            {/* UPI TPAP Apps Breakdown */}
-            {channelStats.upi.count > 0 && (
+            {analytics.channelStats.upi.count > 0 && (
               <div className="mt-4 p-3.5 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-[var(--on-surface)]">
+                <div className="flex items-center justify-between flex-wrap gap-1">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--on-surface)]">
                     <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">apps</span>
-                    <span>UPI App Ecosystem (TPAPs)</span>
+                    <span>UPI App Ecosystem</span>
                   </div>
-                  <span className="text-[10px] font-mono text-[var(--on-surface-variant)]">
-                    All apps settle through NPCI Unified Payments Interface
+                  <span className="text-[11px] text-[var(--on-surface-variant)]">
+                    NPCI Unified Payments Interface
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {Object.entries(upiAppBreakdown).map(([key, stat]) => (
-                    <div key={key} className="p-2.5 rounded-lg bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/15 text-xs font-mono">
+                  {Object.entries(analytics.upiAppBreakdown).map(([key, stat]) => (
+                    <div
+                      key={key}
+                      className="p-2.5 rounded-lg bg-[var(--surface-container-high)]/70 border border-[var(--outline-variant)]/15 text-xs"
+                    >
                       <div className="flex items-center justify-between text-[10px] text-[var(--on-surface-variant)] mb-1">
                         <span className="font-semibold">{stat.label}</span>
-                        <span className="px-1.5 py-0.2 rounded bg-[var(--surface-container)]">{stat.count} txns</span>
+                        <span className="font-mono tabular-nums px-1.5 py-0.5 rounded bg-[var(--surface-container)]">
+                          {stat.count}
+                        </span>
                       </div>
-                      <div className="font-bold text-[var(--on-surface)]">
+                      <div className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
                         {formatCurrency(stat.volume, currency)}
                       </div>
                     </div>
@@ -828,65 +1079,76 @@ export default function AnalyticsPage() {
           </div>
         </div>
 
-        {/* Right: Trust Score & Velocity */}
+        {/* Right Column: Trust Score & Velocity */}
         <div className="lg:col-span-4 space-y-6">
-          {/* Trust Score Card matching Stitch with Factor Breakdown */}
-          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col items-center text-center">
-            <div className={`w-10 h-10 rounded-xl flex items-center justify-center mb-3 ${
-              trustScore === -1
-                ? 'bg-[var(--surface-container-high)] text-[var(--outline)]'
-                : 'bg-[var(--surface-container-high)] text-[var(--primary)]'
-            }`}>
+          {/* Network Trust Score Card */}
+          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col items-center text-center">
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center mb-3 bg-[var(--surface-container-high)] ${
+                isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
+              }`}
+            >
               <span className="material-symbols-outlined text-[22px]">
-                {trustScore === -1 ? 'history_toggle_off' : 'verified_user'}
+                {isNewScore ? 'sparkle' : 'verified_user'}
               </span>
             </div>
-            <span className="font-mono text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)]">
+            <span className="text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)]">
               Network Trust Score
             </span>
 
-            {/* Geometric diamond badge */}
+            {/* Geometric Diamond Badge */}
             <div className="my-6 relative w-36 h-36 flex items-center justify-center">
               <div
                 className={`absolute inset-0 border-2 rotate-45 rounded-2xl ${
-                  trustScore === -1
-                    ? 'border-[var(--outline-variant)]/60'
-                    : 'border-[var(--primary)]'
+                  isNewScore ? 'border-[var(--outline-variant)]/60' : 'border-[var(--primary)]'
                 }`}
               />
               <div className="relative z-10 flex flex-col items-center">
-                <span className={`font-numeric-ticker text-4xl font-bold ${
-                  trustScore === -1 ? 'text-[var(--outline)]' : 'text-[var(--on-surface)]'
-                }`}>
-                  {trustScore}
-                </span>
-                <span className={`font-mono text-xs font-bold uppercase mt-0.5 ${
-                  trustScore === -1 ? 'text-[var(--outline)]' : trustRatingColor
-                }`}>
-                  {trustRating}
-                </span>
+                {isNewScore ? (
+                  <>
+                    <span className="font-heading text-2xl font-bold text-[var(--on-surface)]">
+                      New
+                    </span>
+                    <span className="text-[11px] font-semibold text-[var(--on-surface-variant)] mt-0.5">
+                      Unrated yet
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="font-mono tabular-nums text-4xl font-bold text-[var(--on-surface)]">
+                      {trustScore}
+                    </span>
+                    <span className={`text-xs font-bold uppercase mt-0.5 ${trustBreakdown.ratingColor}`}>
+                      {trustBreakdown.rating}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
 
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed mb-4">
-              {trustScore === -1
-                ? 'No confirmed agreements on-ledger yet. Your server-calibrated network score (300–850) will dynamically activate as soon as your first agreement is accepted or settled.'
-                : `Server-calibrated across ${settledDebtsCount} settled cycles, ${trustPillars.debtClearance}% obligation clearance, and on-time records.`}
+            <p className="text-xs text-[var(--on-surface-variant)] leading-relaxed mb-4">
+              {isNewScore
+                ? 'No confirmed agreements on-ledger yet. Your network score (300–850) activates automatically once your first agreement is accepted or settled.'
+                : `Calibrated across ${analytics.settledDebtsCount} settled cycles, ${trustBreakdown.pillars.debtClearance}% clearance, and on-time records.`}
             </p>
 
-            {/* 4-Pillar Mini Bars when rated */}
-            {trustScore !== -1 && (
+            {!isNewScore && (
               <div className="w-full grid grid-cols-2 gap-2 mb-4 text-left">
                 {[
-                  { label: 'Punctuality', val: trustPillars.paymentHistory },
-                  { label: 'Clearance', val: trustPillars.debtClearance },
-                  { label: 'Peer Breadth', val: trustPillars.networkBreadth },
-                  { label: 'Dispute-Free', val: trustPillars.disputeCleanliness },
+                  { label: 'Punctuality', val: trustBreakdown.pillars.paymentHistory },
+                  { label: 'Clearance', val: trustBreakdown.pillars.debtClearance },
+                  { label: 'Peer Breadth', val: trustBreakdown.pillars.networkBreadth },
+                  { label: 'Dispute-Free', val: trustBreakdown.pillars.disputeCleanliness },
                 ].map((pil) => (
-                  <div key={pil.label} className="p-2 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20">
-                    <div className="flex items-center justify-between font-mono text-[10px] mb-1">
+                  <div
+                    key={pil.label}
+                    className="p-2.5 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20"
+                  >
+                    <div className="flex items-center justify-between text-[11px] mb-1">
                       <span className="text-[var(--on-surface-variant)]">{pil.label}</span>
-                      <span className="font-bold text-[var(--on-surface)]">{pil.val}%</span>
+                      <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
+                        {pil.val}%
+                      </span>
                     </div>
                     <div className="h-1.5 rounded-full bg-[var(--surface-container-highest)] overflow-hidden">
                       <div
@@ -899,29 +1161,26 @@ export default function AnalyticsPage() {
               </div>
             )}
 
-            {/* Factor breakdown toggle button */}
             <button
               type="button"
               onClick={() => setShowTrustDetails(!showTrustDetails)}
-              className="w-full py-2 px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--primary)] font-mono text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
+              className="w-full min-h-[44px] py-2 px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--primary)] text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
             >
               <span className="material-symbols-outlined text-[16px]">tune</span>
-              <span>{showTrustDetails ? 'Hide Score Breakdown' : 'Why this score? (Factors & Tips)'}</span>
+              <span>{showTrustDetails ? 'Hide Breakdown' : 'How Score Works'}</span>
             </button>
 
-            {/* Expandable Breakdown Panel */}
             {showTrustDetails && (
               <div className="w-full mt-4 text-left space-y-4 pt-4 border-t border-[var(--outline-variant)]/20 animate-in fade-in duration-200">
-                {/* Contributing Factors */}
                 <div>
-                  <span className="font-mono text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface)] block mb-2">
+                  <span className="text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface)] block mb-2">
                     Score Contributions
                   </span>
                   <div className="space-y-1.5">
-                    {trustFactors.map((f) => (
+                    {trustBreakdown.factors.map((f) => (
                       <div
                         key={f.name}
-                        className="p-2 rounded-xl bg-[var(--surface-container)] flex items-center justify-between text-xs"
+                        className="p-2.5 rounded-xl bg-[var(--surface-container)] flex items-center justify-between text-xs"
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <span className="material-symbols-outlined text-[16px] text-[var(--primary)] shrink-0">
@@ -937,9 +1196,9 @@ export default function AnalyticsPage() {
                           </div>
                         </div>
                         <span
-                          className={`font-mono font-bold text-xs shrink-0 ml-2 ${
+                          className={`font-mono tabular-nums font-bold text-xs shrink-0 ml-2 ${
                             f.points > 0
-                              ? 'text-emerald-600 dark:text-emerald-400'
+                              ? 'text-emerald-700 dark:text-emerald-400'
                               : f.points < 0
                               ? 'text-[var(--error)]'
                               : 'text-[var(--on-surface-variant)]'
@@ -952,29 +1211,27 @@ export default function AnalyticsPage() {
                   </div>
                 </div>
 
-                {/* How to Increase */}
                 <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-mono text-[11px] font-bold uppercase tracking-wider">
+                  <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 text-[11px] font-bold uppercase tracking-wider">
                     <span className="material-symbols-outlined text-[15px]">trending_up</span>
-                    <span>How to Increase Score</span>
+                    <span>How to Improve</span>
                   </div>
-                  <ul className="text-[11px] font-mono text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-emerald-500">
-                    <li>Settle dated agreements on or before the due date (+18 pts each) or open agreements (+12 pts).</li>
-                    <li>Maintain obligation clearance ≥ 85% (+30 pts) and active agreements with 0 overdue balances (+15 pts).</li>
-                    <li>Build verified settlements across 3+ distinct counterparties (+25 to +40 network breadth bonus).</li>
+                  <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-emerald-500">
+                    <li>Settle dated agreements on or before the due date (+18 pts each).</li>
+                    <li>Maintain clearance ≥ 85% (+30 pts) with zero overdue balances (+15 pts).</li>
+                    <li>Build verified settlements across 3+ distinct contacts (+25 to +40 pts).</li>
                   </ul>
                 </div>
 
-                {/* Actions that Lower Score */}
                 <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-red-700 dark:text-red-400 font-mono text-[11px] font-bold uppercase tracking-wider">
+                  <div className="flex items-center gap-1.5 text-red-700 dark:text-red-400 text-[11px] font-bold uppercase tracking-wider">
                     <span className="material-symbols-outlined text-[15px]">warning</span>
                     <span>What Lowers Your Score</span>
                   </div>
-                  <ul className="text-[11px] font-mono text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-red-500">
-                    <li>Active overdue debts incur graduated delinquency deductions (-25 to -65 pts per overdue debt).</li>
-                    <li>Contested or disputed transactions deduct -40 points until resolved.</li>
-                    <li>Settling past the agreed due date (-12 pts) or repeated rejected outbound proposals (-20 pts).</li>
+                  <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-red-500">
+                    <li>Overdue active debts incur graduated penalties (-25 to -65 pts each).</li>
+                    <li>Disputed transactions deduct -40 points until resolved.</li>
+                    <li>Settling past the agreed due date (-12 pts) or rejected proposals (-20 pts).</li>
                   </ul>
                 </div>
               </div>
@@ -983,63 +1240,81 @@ export default function AnalyticsPage() {
 
           {/* Repayment Velocity Card */}
           <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm">
-            <div className="flex justify-between items-center mb-2">
-              <span className="font-mono text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)]">
+            <div className="flex justify-between items-center mb-2 gap-2">
+              <span className="text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)]">
                 Repayment Velocity
               </span>
-              <span className="font-mono text-xs text-[var(--secondary)] font-bold">
-                {repaymentVelocityPercent}% Completed
-              </span>
+              {analytics.repaymentVelocityPercent !== null ? (
+                <span className="font-mono tabular-nums text-xs text-[var(--secondary)] font-bold">
+                  {analytics.repaymentVelocityPercent}% Completed
+                </span>
+              ) : (
+                <span className="text-xs text-[var(--on-surface-variant)] font-medium">
+                  No history
+                </span>
+              )}
             </div>
 
-            <div className="font-heading text-3xl font-bold text-[var(--on-surface)] my-2">
-              {repaymentVelocityPercent}%
-            </div>
+            {analytics.repaymentVelocityPercent === null ? (
+              <div className="py-3 space-y-1">
+                <div className="font-mono tabular-nums text-3xl font-bold text-[var(--outline)]">
+                  —
+                </div>
+                <p className="text-xs text-[var(--on-surface-variant)]">
+                  No settled agreements yet
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="font-mono tabular-nums text-3xl font-bold text-[var(--on-surface)] my-2">
+                  {analytics.repaymentVelocityPercent}%
+                </div>
 
-            {/* Velocity Bar */}
-            <div className="w-full h-2.5 bg-[var(--surface-container)] rounded-full overflow-hidden flex my-3">
-              <div
-                className="bg-[var(--secondary)] h-full rounded-full transition-all"
-                style={{ width: `${repaymentVelocityPercent}%` }}
-              />
-              <div
-                className="bg-[var(--error)]/70 h-full transition-all"
-                style={{ width: `${100 - repaymentVelocityPercent}%` }}
-              />
-            </div>
+                <div className="w-full h-2.5 bg-[var(--surface-container)] rounded-full overflow-hidden flex my-3">
+                  <div
+                    className="bg-[var(--secondary)] h-full rounded-full transition-all"
+                    style={{ width: `${analytics.repaymentVelocityPercent}%` }}
+                  />
+                  <div
+                    className="bg-[var(--error)]/70 h-full rounded-full transition-all"
+                    style={{ width: `${100 - analytics.repaymentVelocityPercent}%` }}
+                  />
+                </div>
 
-            <div className="flex justify-between font-mono text-[11px] text-[var(--on-surface-variant)]">
-              <span>Healthy Range</span>
-              <span>Pending Obligations</span>
-            </div>
+                <div className="flex justify-between text-[11px] text-[var(--on-surface-variant)]">
+                  <span>Repaid to date</span>
+                  <span>Remaining balance</span>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Interest Yield Breakdown */}
           <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm">
-            <span className="font-mono text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)] block mb-1">
-              Interest Yield
+            <span className="text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)] block mb-1">
+              Interest Yield Breakdown
             </span>
-            <div className="font-numeric-ticker text-2xl font-bold text-[var(--on-surface)]">
-              {formatCurrency(interestAccrued, currency, { showDecimals: true })}
+            <div className="font-mono tabular-nums text-2xl font-bold text-[var(--on-surface)]">
+              {formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
             </div>
 
-            <div className="mt-4 space-y-2 text-xs font-mono">
+            <div className="mt-4 space-y-2 text-xs">
               <div className="flex justify-between text-[var(--on-surface-variant)]">
                 <span className="flex items-center gap-1.5">
-                  <div className="w-2.5 h-2.5 rounded-full bg-[var(--primary)]" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-[var(--primary)]" />
                   Compound Accrual
                 </span>
-                <span className="font-bold text-[var(--on-surface)]">
-                  {formatCurrency(compoundInterestTotal, currency, { showDecimals: true })}
+                <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
+                  {formatCurrency(analytics.compoundInterestTotal, currency, { showDecimals: true })}
                 </span>
               </div>
               <div className="flex justify-between text-[var(--on-surface-variant)]">
                 <span className="flex items-center gap-1.5">
-                  <div className="w-2.5 h-2.5 rounded-full bg-[var(--secondary)]" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-[var(--secondary)]" />
                   Simple Accrual
                 </span>
-                <span className="font-bold text-[var(--on-surface)]">
-                  {formatCurrency(simpleInterestTotal, currency, { showDecimals: true })}
+                <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
+                  {formatCurrency(analytics.simpleInterestTotal, currency, { showDecimals: true })}
                 </span>
               </div>
             </div>

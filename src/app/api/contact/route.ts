@@ -10,10 +10,43 @@ interface ContactInquiryData {
   optInCommunications: boolean;
 }
 
-// Rate limiting: strict 2 inquiries per 24 hours (86,400,000 ms) per device, IP, AND email
 const rateLimitMap = new Map<string, number[]>();
-const RATE_LIMIT_WINDOW = 24 * 60 * 60 * 1000; // 24 hours
-const MAX_INQUIRIES_PER_WINDOW = 2; // max 2 per day
+const RATE_LIMIT_WINDOW = 24 * 60 * 60 * 1000;
+const MAX_INQUIRIES_PER_WINDOW = 2;
+
+const ALLOWED_EXACT_ORIGINS = new Set([
+  'https://debt-sync.satya-nayak.dev',
+  'https://debtsync.satya-nayak.dev',
+  'https://satya-nayak.dev',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+function isAllowedOriginHeader(headerVal: string): boolean {
+  if (!headerVal) return true;
+  try {
+    const parsed = new URL(headerVal);
+    if (ALLOWED_EXACT_ORIGINS.has(parsed.origin)) return true;
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'debt-sync.pages.dev' || /^[a-z0-9-]+\.debt-sync\.pages\.dev$/.test(parsed.hostname))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function sanitizeDiscordText(input: string, maxLen = 1800): string {
   const cleaned = input
@@ -47,10 +80,18 @@ function isMultiKeyRateLimited(keys: string[]): boolean {
 
 export async function POST(request: NextRequest) {
   try {
+    const origin = request.headers.get('origin') || '';
+    const referer = request.headers.get('referer') || '';
+    if (origin && !isAllowedOriginHeader(origin)) {
+      return NextResponse.json({ success: false, error: 'Forbidden origin.' }, { status: 403 });
+    }
+    if (!origin && referer && !isAllowedOriginHeader(referer)) {
+      return NextResponse.json({ success: false, error: 'Forbidden referer.' }, { status: 403 });
+    }
+
     const body: ContactInquiryData = await request.json();
     const { fullName, email, phone, category, message, optInCommunications } = body;
 
-    // Only email and message are compulsory
     if (!email?.trim() || !email.includes('@') || email.length > 254 || !message?.trim()) {
       return NextResponse.json(
         { success: false, error: 'Please provide a valid email address and your message.' },
@@ -102,7 +143,6 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Category labels
     const categoryLabels: Record<string, string> = {
       support: '🛠️ Technical & Account Support',
       deletion: '🗑️ Account & Data Deletion Request',
@@ -113,7 +153,8 @@ export async function POST(request: NextRequest) {
 
     const safeName = sanitizeDiscordText(fullName?.trim() || 'Website Visitor', 120);
     const safeEmail = sanitizeDiscordText(cleanEmail, 160);
-    const safePhone = phone?.trim() ? `\`${sanitizeDiscordText(phone.trim(), 40)}\`` : '_Not Provided (Email Only)_';
+    const safePhoneRaw = phone?.trim() || '';
+    const safePhone = safePhoneRaw ? `\`${sanitizeDiscordText(safePhoneRaw, 40)}\`` : '_Not Provided (Email Only)_';
     const safeMessage = sanitizeDiscordText(message.trim(), 1800);
 
     const fields = [
@@ -146,7 +187,7 @@ export async function POST(request: NextRequest) {
 
     const embed = {
       title: `📬 Public Contact Inquiry: ${categoryLabel}`,
-      color: 0x00A896, // DebtSync Teal
+      color: 0x00A896,
       fields,
       footer: {
         text: `DebtSync Contact • 2/day device limit • ${new Date().toISOString()}`,
@@ -191,12 +232,12 @@ export async function POST(request: NextRequest) {
             html: `
               <div style="font-family: sans-serif; max-width: 600px; padding: 20px; color: #1e293b;">
                 <h2 style="color: #00818d;">New Website Inquiry Received</h2>
-                <p><strong>Name:</strong> ${safeName}</p>
-                <p><strong>Email:</strong> ${safeEmail}</p>
-                <p><strong>Phone:</strong> ${phone?.trim() || 'Not Provided'}</p>
-                <p><strong>Category:</strong> ${categoryLabel}</p>
+                <p><strong>Name:</strong> ${escapeHtml(safeName)}</p>
+                <p><strong>Email:</strong> ${escapeHtml(safeEmail)}</p>
+                <p><strong>Phone:</strong> ${escapeHtml(safePhoneRaw || 'Not Provided')}</p>
+                <p><strong>Category:</strong> ${escapeHtml(categoryLabel)}</p>
                 <div style="background-color: #f8fafc; padding: 15px; border-radius: 8px; border: 1px solid #e2e8f0; margin-top: 15px;">
-                  <p style="margin: 0; white-space: pre-wrap;">${message.trim()}</p>
+                  <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(message.trim())}</p>
                 </div>
               </div>
             `,
@@ -224,10 +265,10 @@ export async function POST(request: NextRequest) {
       success: true,
       message: 'Inquiry successfully delivered.',
     });
-  } catch (err: any) {
+  } catch (err) {
     console.error('[Contact Route] Submission error:', err);
     return NextResponse.json(
-      { success: false, error: err.message || 'An error occurred while submitting inquiry.' },
+      { success: false, error: 'An error occurred while submitting inquiry.' },
       { status: 500 }
     );
   }

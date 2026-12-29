@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Modal } from '../ui/Modal';
+import { useToast } from '../ui/ToastProvider';
 import { createClient } from '@/lib/supabase/client';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
 import { getDeviceContext, DeviceContext } from '@/lib/utils/device-info';
@@ -25,7 +26,7 @@ interface BugReportModalProps {
   initialCategory?: ReportCategory;
 }
 
-const MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB Discord limit
+const MAX_TOTAL_BYTES = 25 * 1024 * 1024; // 25MB attachment limit
 const MAX_FILE_COUNT = 5;
 
 export function BugReportModal({
@@ -34,11 +35,33 @@ export function BugReportModal({
   initialError = null,
   initialCategory = 'bug',
 }: BugReportModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <BugReportModalContent
+      key={`${initialCategory}:${initialError ?? ''}`}
+      onClose={onClose}
+      initialError={initialError}
+      initialCategory={initialCategory}
+    />
+  );
+}
+
+function BugReportModalContent({
+  onClose,
+  initialError = null,
+  initialCategory = 'bug',
+}: Omit<BugReportModalProps, 'isOpen'>) {
+  const { toast } = useToast();
   const [category, setCategory] = useState<ReportCategory>(initialCategory);
   const [description, setDescription] = useState('');
-  const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
-  const [currentRoute, setCurrentRoute] = useState('');
-  const [device, setDevice] = useState<DeviceContext | null>(null);
+  const [errorMessage] = useState<string | null>(initialError || null);
+  const [currentRoute] = useState(() =>
+    typeof window !== 'undefined' ? window.location.pathname + window.location.search : ''
+  );
+  const [device] = useState<DeviceContext | null>(() =>
+    typeof window !== 'undefined' ? getDeviceContext() : null
+  );
   const [attachments, setAttachments] = useState<AttachedMedia[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -48,9 +71,9 @@ export function BugReportModal({
   const [userProfile, setUserProfile] = useState<{ id?: string; email?: string; name?: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const supabase = useMemo(() => createClient(), []);
 
-  // Compute total size of all attached files
   const totalAttachmentBytes = useMemo(() => {
     return attachments.reduce((sum, a) => sum + a.size, 0);
   }, [attachments]);
@@ -61,39 +84,32 @@ export function BugReportModal({
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
-  // Reset & load context on modal open
   useEffect(() => {
-    if (!isOpen) return;
-
-    setCategory(initialCategory);
-    setErrorMessage(initialError || null);
-    setDescription('');
-    setAttachments([]);
-    setSuccess(false);
-    setError('');
-    setShowDiagnostics(false);
-
-    if (typeof window !== 'undefined') {
-      setCurrentRoute(window.location.pathname + window.location.search);
-      setDevice(getDeviceContext());
-    }
+    let active = true;
 
     async function loadUser() {
       try {
         const u = await getCurrentUserFast(supabase);
-        if (u) {
+        if (active && u) {
           setUserProfile({
             id: u.id,
             email: u.email,
             name: u.user_metadata?.full_name || u.email?.split('@')[0],
           });
         }
-      } catch (_) {}
+      } catch {}
     }
     loadUser();
-  }, [isOpen, initialError, initialCategory, supabase]);
 
-  // Clean up object URLs on unmount or when attachments change
+    return () => {
+      active = false;
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [supabase]);
+
   useEffect(() => {
     return () => {
       attachments.forEach((a) => {
@@ -104,51 +120,52 @@ export function BugReportModal({
     };
   }, [attachments]);
 
-  // Handle adding files with size and count validation
-  const handleAddFiles = (files: FileList | File[]) => {
-    setError('');
-    const fileArray = Array.from(files);
+  const handleAddFiles = useCallback(
+    (files: FileList | File[]) => {
+      setError('');
+      const fileArray = Array.from(files);
 
-    if (attachments.length + fileArray.length > MAX_FILE_COUNT) {
-      setError(`You can attach a maximum of ${MAX_FILE_COUNT} files per report.`);
-      return;
-    }
-
-    const newAttachments: AttachedMedia[] = [];
-    let accumulatedBytes = totalAttachmentBytes;
-
-    for (const file of fileArray) {
-      // Validate supported format: image or video
-      const isImage = file.type.startsWith('image/');
-      const isVideo = file.type.startsWith('video/');
-
-      if (!isImage && !isVideo) {
-        setError(`"${file.name}" is not a supported image or video file.`);
-        continue;
+      if (attachments.length + fileArray.length > MAX_FILE_COUNT) {
+        setError(`You can attach a maximum of ${MAX_FILE_COUNT} files per report.`);
+        return;
       }
 
-      if (accumulatedBytes + file.size > MAX_TOTAL_BYTES) {
-        setError('Total attachments exceed Discord\'s 25MB limit. Please attach smaller clips or photos.');
-        break;
+      const newAttachments: AttachedMedia[] = [];
+      let accumulatedBytes = totalAttachmentBytes;
+
+      for (const file of fileArray) {
+        const isImage = file.type.startsWith('image/');
+        const isVideo = file.type.startsWith('video/');
+
+        if (!isImage && !isVideo) {
+          setError(`"${file.name}" is not a supported image or video file.`);
+          continue;
+        }
+
+        if (accumulatedBytes + file.size > MAX_TOTAL_BYTES) {
+          setError('Total attachments exceed the 25MB attachment limit. Please attach smaller files.');
+          break;
+        }
+
+        accumulatedBytes += file.size;
+        const previewUrl = URL.createObjectURL(file);
+        newAttachments.push({
+          file,
+          id: crypto.randomUUID(),
+          previewUrl,
+          name: file.name,
+          size: file.size,
+          isImage,
+          isVideo,
+        });
       }
 
-      accumulatedBytes += file.size;
-      const previewUrl = URL.createObjectURL(file);
-      newAttachments.push({
-        file,
-        id: crypto.randomUUID(),
-        previewUrl,
-        name: file.name,
-        size: file.size,
-        isImage,
-        isVideo,
-      });
-    }
-
-    if (newAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...newAttachments]);
-    }
-  };
+      if (newAttachments.length > 0) {
+        setAttachments((prev) => [...prev, ...newAttachments]);
+      }
+    },
+    [attachments.length, totalAttachmentBytes]
+  );
 
   const handleRemoveAttachment = (id: string) => {
     setAttachments((prev) => {
@@ -160,10 +177,7 @@ export function BugReportModal({
     });
   };
 
-  // Clipboard Paste Support (Ctrl+V / Cmd+V screenshot paste)
   useEffect(() => {
-    if (!isOpen) return;
-
     const handlePaste = (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
       if (!items) return;
@@ -190,9 +204,8 @@ export function BugReportModal({
 
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [isOpen, attachments, totalAttachmentBytes]);
+  }, [handleAddFiles]);
 
-  // Drag and drop handlers
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingOver(true);
@@ -219,7 +232,7 @@ export function BugReportModal({
     }
 
     if (totalAttachmentBytes > MAX_TOTAL_BYTES) {
-      setError('Total file size exceeds Discord\'s 25MB limit. Please remove or compress some attachments.');
+      setError('Total file size exceeds the 25MB attachment limit. Please remove some attachments.');
       return;
     }
 
@@ -251,52 +264,52 @@ export function BugReportModal({
       });
 
       if (!res.ok) {
-        let errMessage = 'Could not deliver report. Please check your network connection or reach out to support@satya-nayak.dev.';
+        let errMessage =
+          'Could not submit report. Please check your connection or email support@satya-nayak.dev.';
         try {
           const data = await res.json();
           if (data?.error) errMessage = data.error;
-        } catch (_) {}
+        } catch {}
         throw new Error(errMessage);
       }
 
       setSuccess(true);
-      setTimeout(() => {
+      toast.success('Feedback received! Thank you for helping improve DebtSync.');
+      closeTimerRef.current = setTimeout(() => {
         onClose();
-      }, 2200);
-    } catch (err: any) {
+      }, 1800);
+    } catch (err: unknown) {
       console.error('Error submitting bug report:', err);
-      setError(err.message || 'Could not send report. Please try again.');
+      setError(err instanceof Error ? err.message : 'Could not send feedback. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
-  if (!isOpen) return null;
-
   return (
     <Modal
-      isOpen={isOpen}
+      isOpen
       onClose={onClose}
       title="Report an Issue or Feedback"
-      subtitle="Help us improve DebtSync — auto-captures diagnostics and attaches media"
+      subtitle="Share bugs, UI glitches, or ideas — optional screenshots welcome"
       maxWidth="max-w-xl"
     >
       {success ? (
         <div className="py-8 px-4 text-center space-y-3">
-          <div className="w-12 h-12 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 mx-auto flex items-center justify-center">
+          <div className="w-12 h-12 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center">
             <span className="material-symbols-outlined text-[28px]">check_circle</span>
           </div>
           <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-            Report &amp; Media Sent to Discord!
+            Report Submitted
           </h3>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] max-w-sm mx-auto">
-            Your feedback, diagnostics, and media attachments were delivered directly to the team. Thank you!
+          <p className="text-sm text-[var(--on-surface-variant)] max-w-sm mx-auto">
+            Your feedback and attachments were delivered directly to the DebtSync team. Thank you!
           </p>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           {error && (
-            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 font-mono text-xs flex items-center gap-2">
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs flex items-center gap-2">
               <span className="material-symbols-outlined text-[16px] shrink-0">error</span>
               <span>{error}</span>
             </div>
@@ -304,7 +317,7 @@ export function BugReportModal({
 
           {/* 1. Category Chips */}
           <div className="space-y-1.5">
-            <label className="font-mono text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold block">
+            <label className="text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold block">
               Category
             </label>
             <div className="grid grid-cols-3 gap-2">
@@ -317,10 +330,10 @@ export function BugReportModal({
                   key={c.id}
                   type="button"
                   onClick={() => setCategory(c.id)}
-                  className={`py-2 px-2.5 rounded-xl border font-mono text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  className={`min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                     category === c.id
                       ? 'border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--primary)] shadow-xs'
-                      : 'border-[var(--outline-variant)]/30 bg-[var(--surface-container)] hover:border-[var(--outline-variant)]/60 text-[var(--on-surface-variant)]'
+                      : 'border-[var(--outline-variant)]/35 bg-[var(--surface-container)] hover:border-[var(--outline-variant)]/60 text-[var(--on-surface-variant)]'
                   }`}
                 >
                   <span className="material-symbols-outlined text-[16px]">{c.icon}</span>
@@ -330,50 +343,55 @@ export function BugReportModal({
             </div>
           </div>
 
-          {/* 2. In-Error Banner (if triggered from error modal) */}
+          {/* 2. Captured Error Banner */}
           {errorMessage && (
-            <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-[var(--error)] text-xs font-mono flex items-start gap-2">
-              <span className="material-symbols-outlined text-[15px] shrink-0 mt-0.5">warning</span>
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-[var(--error)] text-xs flex items-start gap-2">
+              <span className="material-symbols-outlined text-[16px] shrink-0 mt-0.5">warning</span>
               <div className="min-w-0 flex-1">
-                <span className="font-bold block text-[10px] uppercase text-red-500">Captured Error:</span>
-                <span className="line-clamp-2">{errorMessage}</span>
+                <span className="font-bold block text-[10px] uppercase text-red-600 dark:text-red-400">
+                  Captured Error
+                </span>
+                <span className="line-clamp-2 font-mono">{errorMessage}</span>
               </div>
             </div>
           )}
 
           {/* 3. Description Textarea */}
           <div className="space-y-1.5">
-            <label className="font-mono text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold block">
+            <label
+              htmlFor="bug-report-description"
+              className="text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold block"
+            >
               What happened? <span className="text-[var(--error)]">*</span>
             </label>
             <textarea
+              id="bug-report-description"
               rows={3}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder={
                 category === 'bug'
-                  ? 'Describe what happened or the steps to reproduce...'
+                  ? 'Describe what happened or steps to reproduce...'
                   : category === 'ui'
-                  ? 'Describe what looked out of place or broken on your screen...'
-                  : 'Describe the feature, improvement, or design you would like to see...'
+                  ? 'Describe what looked out of place on your screen...'
+                  : 'Describe the feature or improvement you would like to see...'
               }
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm font-body-md outline-none focus:border-[var(--primary)] focus:ring-1 focus:ring-[var(--primary)]/30 transition-all resize-none"
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/45 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)] focus:ring-2 focus:ring-[var(--primary)]/20 transition-all resize-none"
             />
           </div>
 
-          {/* 4. Media & Video Attachments (Up to 25MB Discord limit) */}
+          {/* 4. Media & Video Attachments */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="font-mono text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold flex items-center gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-[15px]">attach_file</span>
-                <span>Screenshots &amp; Screen Recordings</span>
+                <span>Screenshots &amp; Clips</span>
               </label>
-              <span className="font-mono text-[10px] text-[var(--on-surface-variant)]/70">
-                {attachments.length}/{MAX_FILE_COUNT} files &bull; {formatFileSize(totalAttachmentBytes)} / 25MB
+              <span className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)]">
+                {attachments.length}/{MAX_FILE_COUNT} &bull; {formatFileSize(totalAttachmentBytes)} / 25MB
               </span>
             </div>
 
-            {/* Hidden native file input */}
             <input
               ref={fileInputRef}
               type="file"
@@ -386,7 +404,6 @@ export function BugReportModal({
               }}
             />
 
-            {/* Drag & Drop Upload Zone */}
             <div
               onDragOver={handleDragOver}
               onDragLeave={handleDragLeave}
@@ -395,66 +412,61 @@ export function BugReportModal({
               className={`p-3.5 rounded-xl border-2 border-dashed transition-all cursor-pointer flex flex-col items-center justify-center gap-1 text-center ${
                 isDraggingOver
                   ? 'border-[var(--primary)] bg-[var(--primary)]/10 scale-[1.01]'
-                  : 'border-[var(--outline-variant)]/40 hover:border-[var(--primary)]/60 bg-[var(--surface-container)]/40'
+                  : 'border-[var(--outline-variant)]/45 hover:border-[var(--primary)]/60 bg-[var(--surface-container)]/40'
               }`}
             >
               <div className="flex items-center gap-2 text-[var(--on-surface-variant)]">
-                <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">add_photo_alternate</span>
-                <span className="font-mono text-xs font-semibold text-[var(--on-surface)]">
-                  Click to browse, drag &amp; drop, or press <kbd className="px-1 py-0.5 rounded bg-[var(--surface-container-highest)] border border-[var(--outline-variant)]/40 text-[10px]">Ctrl+V</kbd> to paste
+                <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">
+                  add_photo_alternate
+                </span>
+                <span className="text-xs font-semibold text-[var(--on-surface)]">
+                  Click to browse, drag &amp; drop, or paste a screenshot
                 </span>
               </div>
-              <p className="font-mono text-[10px] text-[var(--on-surface-variant)]/70">
-                Supports PNG, JPG, WebP, GIF, MP4, WebM clips (Max 25MB total)
+              <p className="text-[11px] text-[var(--on-surface-variant)]">
+                PNG, JPG, WebP, GIF, MP4, or WebM (25MB attachment limit)
               </p>
             </div>
 
-            {/* Attachment Thumbnails Grid */}
             {attachments.length > 0 && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                 {attachments.map((att) => (
                   <div
                     key={att.id}
-                    className="relative group rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] p-1.5 flex items-center gap-2 overflow-hidden shadow-xs"
+                    className="relative rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] p-2 flex items-center gap-2.5 overflow-hidden shadow-xs pr-10"
                   >
-                    {/* Media Thumbnail */}
-                    <div className="w-11 h-11 rounded-lg overflow-hidden bg-black/10 shrink-0 flex items-center justify-center relative">
+                    <div className="w-11 h-11 rounded-lg overflow-hidden bg-black/10 shrink-0 flex items-center justify-center">
                       {att.isImage ? (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          src={att.previewUrl}
-                          alt={att.name}
-                          className="w-full h-full object-cover"
-                        />
+                        <img src={att.previewUrl} alt={att.name} className="w-full h-full object-cover" />
                       ) : (
                         <div className="w-full h-full bg-slate-900 text-white flex flex-col items-center justify-center">
                           <span className="material-symbols-outlined text-[18px]">videocam</span>
-                          <span className="text-[8px] font-mono uppercase">VIDEO</span>
+                          <span className="text-[8px] font-bold uppercase">Video</span>
                         </div>
                       )}
                     </div>
 
-                    {/* File Meta */}
-                    <div className="min-w-0 flex-1 pr-5">
-                      <p className="font-mono text-[11px] font-semibold text-[var(--on-surface)] truncate" title={att.name}>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[var(--on-surface)] truncate" title={att.name}>
                         {att.name}
                       </p>
-                      <p className="font-mono text-[10px] text-[var(--on-surface-variant)]/80">
+                      <p className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)]">
                         {formatFileSize(att.size)}
                       </p>
                     </div>
 
-                    {/* Delete button */}
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleRemoveAttachment(att.id);
                       }}
-                      className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/60 hover:bg-red-600 text-white flex items-center justify-center transition-colors cursor-pointer"
+                      aria-label={`Remove ${att.name}`}
+                      className="absolute top-1.5 right-1.5 w-8 h-8 rounded-full bg-black/65 hover:bg-red-600 text-white flex items-center justify-center transition-colors cursor-pointer"
                       title="Remove file"
                     >
-                      <span className="material-symbols-outlined text-[13px]">close</span>
+                      <span className="material-symbols-outlined text-[16px]">close</span>
                     </button>
                   </div>
                 ))}
@@ -462,67 +474,57 @@ export function BugReportModal({
             )}
           </div>
 
-          {/* 5. Auto-Captured Environment Context & Diagnostics */}
-          <div className="rounded-xl bg-[var(--surface-container)]/60 border border-[var(--outline-variant)]/20 overflow-hidden text-[11px] font-mono text-[var(--on-surface-variant)]">
+          {/* 5. Auto-Captured Environment Context */}
+          <div className="rounded-xl bg-[var(--surface-container)]/60 border border-[var(--outline-variant)]/20 overflow-hidden text-xs text-[var(--on-surface-variant)]">
             <button
               type="button"
               onClick={() => setShowDiagnostics(!showDiagnostics)}
-              className="w-full p-2.5 flex items-center justify-between text-left hover:bg-[var(--surface-container-high)]/40 transition-colors cursor-pointer"
+              className="w-full p-3 flex items-center justify-between text-left hover:bg-[var(--surface-container-high)]/40 transition-colors cursor-pointer"
             >
               <div className="flex items-center gap-1.5 truncate">
-                <span className="material-symbols-outlined text-[15px] text-[var(--on-surface-variant)]/70 shrink-0">
+                <span className="material-symbols-outlined text-[16px] shrink-0">
                   {showDiagnostics ? 'expand_less' : 'expand_more'}
                 </span>
                 <span className="truncate">
-                  Auto-attaching: <span className="font-semibold text-[var(--on-surface)]">{currentRoute || '/'}</span>
+                  Page: <span className="font-mono text-[var(--on-surface)]">{currentRoute || '/'}</span>
                 </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {device && (
-                  <span className="text-[10px] text-[var(--on-surface-variant)]/70">
-                    {device.isMobile ? 'Mobile' : 'Desktop'} &bull; {device.network}
-                  </span>
-                )}
-                <span className="text-[10px] text-[var(--primary)] underline">
-                  {showDiagnostics ? 'Hide' : 'Inspect'}
-                </span>
-              </div>
+              <span className="text-xs text-[var(--primary)] font-semibold shrink-0 ml-2">
+                {showDiagnostics ? 'Hide details' : 'View details'}
+              </span>
             </button>
 
-            {/* Collapsible Full Diagnostic Specifications */}
             {showDiagnostics && device && (
-              <div className="p-3 pt-1 border-t border-[var(--outline-variant)]/20 bg-[var(--surface-container-lowest)]/50 space-y-2 text-[10px]">
+              <div className="p-3 pt-2 border-t border-[var(--outline-variant)]/20 bg-[var(--surface-container-lowest)]/50 space-y-2 text-[11px]">
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
                   <div>
-                    <span className="text-[var(--outline)] block">Device &amp; OS:</span>
-                    <span className="font-semibold text-[var(--on-surface)]">{device.os} ({device.browser})</span>
+                    <span className="text-[var(--outline)] block">Device &amp; OS</span>
+                    <span className="font-semibold text-[var(--on-surface)]">
+                      {device.os} ({device.browser})
+                    </span>
                   </div>
                   <div>
-                    <span className="text-[var(--outline)] block">Display Specs:</span>
-                    <span className="font-semibold text-[var(--on-surface)]">{device.screenResolution} ({device.viewportSize}, {device.pixelRatio})</span>
+                    <span className="text-[var(--outline)] block">Display</span>
+                    <span className="font-mono tabular-nums font-semibold text-[var(--on-surface)]">
+                      {device.screenResolution} ({device.viewportSize})
+                    </span>
                   </div>
                   <div>
-                    <span className="text-[var(--outline)] block">Network &amp; Speed:</span>
+                    <span className="text-[var(--outline)] block">Network</span>
                     <span className="font-semibold text-[var(--on-surface)]">{device.network}</span>
                   </div>
                   <div>
-                    <span className="text-[var(--outline)] block">Timezone &amp; Local:</span>
-                    <span className="font-semibold text-[var(--on-surface)]">{device.timezone} ({device.localTime})</span>
-                  </div>
-                  <div>
-                    <span className="text-[var(--outline)] block">Theme &amp; Mode:</span>
-                    <span className="font-semibold text-[var(--on-surface)]">{device.theme} {device.isPWA ? '• PWA Standalone' : ''}</span>
-                  </div>
-                  <div>
-                    <span className="text-[var(--outline)] block">Hardware:</span>
-                    <span className="font-semibold text-[var(--on-surface)]">{device.cores || 'N/A'} {device.memory ? `• ${device.memory}` : ''}</span>
+                    <span className="text-[var(--outline)] block">Theme</span>
+                    <span className="font-semibold text-[var(--on-surface)]">
+                      {device.theme} {device.isPWA ? '• Installed App' : ''}
+                    </span>
                   </div>
                 </div>
 
                 {device.recentErrors && device.recentErrors.length > 0 && (
                   <div className="pt-1.5 border-t border-[var(--outline-variant)]/20">
-                    <span className="text-[var(--error)] font-bold block mb-1">Captured Client Exceptions:</span>
-                    <div className="p-2 rounded-lg bg-red-500/10 border border-red-500/20 text-[var(--error)] max-h-24 overflow-y-auto font-mono text-[9px] space-y-1">
+                    <span className="text-[var(--error)] font-bold block mb-1">Recent Client Errors</span>
+                    <div className="p-2 rounded-lg bg-red-500/10 border border-red-500/20 text-[var(--error)] max-h-24 overflow-y-auto font-mono text-[10px] space-y-1">
                       {device.recentErrors.map((errStr, idx) => (
                         <div key={idx} className="truncate">{errStr}</div>
                       ))}
@@ -533,36 +535,31 @@ export function BugReportModal({
             )}
           </div>
 
-          {/* 6. Form Footer Actions */}
-          <div className="pt-2 border-t border-[var(--outline-variant)]/20 flex items-center justify-between gap-2">
-            <span className="font-mono text-[10px] text-[var(--on-surface-variant)]/70 truncate hidden sm:inline">
-              Sends encrypted webhook embed to Discord
-            </span>
-            <div className="flex items-center gap-2 ml-auto">
-              <button
-                type="button"
-                onClick={onClose}
-                className="py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/30 font-mono text-xs font-bold text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-all cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={loading || !description.trim() || totalAttachmentBytes > MAX_TOTAL_BYTES}
-                className="py-2.5 px-5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 shadow-md active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <span className="material-symbols-outlined text-[16px]">
-                  {loading ? 'progress_activity' : 'send'}
-                </span>
-                <span>
-                  {loading
-                    ? 'Delivering to Discord...'
-                    : attachments.length > 0
-                    ? `Send to Discord (${attachments.length} file${attachments.length > 1 ? 's' : ''})`
-                    : 'Send to Discord'}
-                </span>
-              </button>
-            </div>
+          {/* 6. Footer Actions */}
+          <div className="pt-3 border-t border-[var(--outline-variant)]/20 flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] px-4 rounded-xl border border-[var(--outline-variant)]/40 text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-all cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={loading || !description.trim() || totalAttachmentBytes > MAX_TOTAL_BYTES}
+              className="min-h-[44px] px-5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 shadow-md active:scale-[0.98] transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <span className={`material-symbols-outlined text-[16px] ${loading ? 'animate-spin' : ''}`}>
+                {loading ? 'progress_activity' : 'send'}
+              </span>
+              <span>
+                {loading
+                  ? 'Sending...'
+                  : attachments.length > 0
+                  ? `Send Feedback (${attachments.length})`
+                  : 'Send Feedback'}
+              </span>
+            </button>
           </div>
         </form>
       )}

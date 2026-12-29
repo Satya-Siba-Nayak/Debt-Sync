@@ -1,9 +1,11 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useSyncExternalStore, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
+import type { User } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
+import type { Debt, Payment, PaymentMethod, ActivityLogEntry } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import { calculateDebtBalance, getEffectiveDebtStatus } from '@/lib/utils/interest';
 import { Avatar } from '@/components/ui/Avatar';
@@ -28,7 +30,15 @@ function maskEmailAddress(email?: string | null): string {
   return `${local[0]}***${local.slice(-1)}@${domain}`;
 }
 
-function extractShareParams(searchParams: URLSearchParams | null): {
+function formatSafeDisplayName(name?: string | null, fallback = 'A participant'): string {
+  if (!name) return fallback;
+  return name.includes('@') ? maskEmailAddress(name) : name;
+}
+
+function extractShareParams(
+  searchParams: URLSearchParams | null,
+  includeWindow = false
+): {
   debtId: string;
   token: string;
   mode: string;
@@ -64,29 +74,22 @@ function extractShareParams(searchParams: URLSearchParams | null): {
       ).trim();
     }
     if (!mode) {
-      mode = (
-        p.get('mode') ||
-        p.get('amp;mode') ||
-        ''
-      ).trim();
+      mode = (p.get('mode') || p.get('amp;mode') || '').trim();
     }
   };
 
-  // 1. Next.js searchParams
   if (searchParams) {
     scanParams(searchParams);
   }
 
-  // 2. Client-side browser inspection (handles hydration, redirect services, and in-app webviews)
-  if (typeof window !== 'undefined') {
-    // 2a. Direct check from window.location.search
+  // Strictly read URL only (never fall back to sessionStorage — avoids leaking an unrelated previously viewed debt!)
+  if (includeWindow && typeof window !== 'undefined') {
     if (window.location.search) {
       try {
         scanParams(new URLSearchParams(window.location.search));
-      } catch (_) {}
+      } catch {}
     }
 
-    // 2b. Full decoded window.location.href scan (immune to URL parsing quirks, &amp; or %26 encoding)
     if (!debtId || !token || !mode) {
       try {
         const fullHref = decodeURIComponent(window.location.href);
@@ -94,7 +97,9 @@ function extractShareParams(searchParams: URLSearchParams | null): {
         scanParams(urlObj.searchParams);
 
         if (!debtId) {
-          const idMatch = fullHref.match(/(?:[?&#]|(?:&amp;))(?:id|debt|debt_id|debtId|transaction_id)=([0-9a-f-]{36}|[a-zA-Z0-9_-]+)/i);
+          const idMatch = fullHref.match(
+            /(?:[?&#]|(?:&amp;))(?:id|debt|debt_id|debtId|transaction_id)=([0-9a-f-]{36}|[a-zA-Z0-9_-]+)/i
+          );
           if (idMatch) debtId = idMatch[1].trim();
         }
         if (!token) {
@@ -105,19 +110,19 @@ function extractShareParams(searchParams: URLSearchParams | null): {
           const modeMatch = fullHref.match(/(?:[?&#]|(?:&amp;))mode=([a-zA-Z0-9_-]+)/i);
           if (modeMatch) mode = modeMatch[1].trim();
         }
-      } catch (_) {}
+      } catch {}
     }
 
-    // 2c. Fallback to hash: e.g. #?id=... or #id=... or #/share?id=...
     if ((!debtId || !token) && window.location.hash) {
       try {
         const rawHash = window.location.hash.replace(/^[#?/]+/, '');
-        const hashParams = new URLSearchParams(rawHash.includes('?') ? rawHash.split('?')[1] : rawHash);
+        const hashParams = new URLSearchParams(
+          rawHash.includes('?') ? rawHash.split('?')[1] : rawHash
+        );
         scanParams(hashParams);
-      } catch (_) {}
+      } catch {}
     }
 
-    // 2d. Fallback to pathname UUID: e.g. /share/<uuid>
     if (!debtId) {
       const pathMatch = window.location.pathname.match(
         /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
@@ -126,27 +131,14 @@ function extractShareParams(searchParams: URLSearchParams | null): {
         debtId = pathMatch[0];
       }
     }
-
-    // 2e. Fallback to full href and referrer UUID: search whole URL for ANY valid UUID!
-    if (!debtId) {
-      const fullUrlStr = `${window.location.href} ${document.referrer || ''}`;
-      const anyUuidMatch = fullUrlStr.match(
-        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-      );
-      if (anyUuidMatch) {
-        debtId = anyUuidMatch[0];
-      }
-    }
   }
 
-  // 3. If token is a UUID and debtId is empty, token was passed as the debt ID
   const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!debtId && token && UUID_REGEX.test(token)) {
     debtId = token;
     token = '';
   }
 
-  // 4. Sanitize: if debtId swallowed unencoded &token=
   if (debtId && debtId.includes('&')) {
     const parts = debtId.split('&');
     debtId = parts[0];
@@ -154,22 +146,6 @@ function extractShareParams(searchParams: URLSearchParams | null): {
       if (p.startsWith('token=') && !token) {
         token = p.replace('token=', '');
       }
-    }
-  }
-
-  // 5. Session storage persistence & fallback
-  if (typeof window !== 'undefined') {
-    if (debtId && UUID_REGEX.test(debtId)) {
-      try {
-        sessionStorage.setItem('debtsync_last_share_id', debtId);
-      } catch (_) {}
-    } else if (!debtId) {
-      try {
-        const cached = sessionStorage.getItem('debtsync_last_share_id');
-        if (cached && UUID_REGEX.test(cached)) {
-          debtId = cached;
-        }
-      } catch (_) {}
     }
   }
 
@@ -185,7 +161,9 @@ function parseArbitraryShareInput(input: string): { debtId: string; token: strin
 
   try {
     if (clean.includes('://') || clean.includes('/share')) {
-      const parsedUrl = new URL(clean.startsWith('http') ? clean : `https://example.com/${clean.replace(/^\//, '')}`);
+      const parsedUrl = new URL(
+        clean.startsWith('http') ? clean : `https://example.com/${clean.replace(/^\//, '')}`
+      );
       debtId = (
         parsedUrl.searchParams.get('id') ||
         parsedUrl.searchParams.get('amp;id') ||
@@ -201,10 +179,12 @@ function parseArbitraryShareInput(input: string): { debtId: string; token: strin
       ).trim();
       mode = (parsedUrl.searchParams.get('mode') || '').trim();
     }
-  } catch (_) {}
+  } catch {}
 
   if (!debtId) {
-    const idMatch = clean.match(/(?:[?&#]|(?:&amp;))(?:id|debt|debt_id|debtId|transaction_id)=([0-9a-f-]{36}|[a-zA-Z0-9_-]+)/i);
+    const idMatch = clean.match(
+      /(?:[?&#]|(?:&amp;))(?:id|debt|debt_id|debtId|transaction_id)=([0-9a-f-]{36}|[a-zA-Z0-9_-]+)/i
+    );
     if (idMatch) debtId = idMatch[1].trim();
   }
   if (!token) {
@@ -233,7 +213,7 @@ function fallbackCopyTextToClipboard(text: string): boolean {
     const successful = document.execCommand('copy');
     document.body.removeChild(textArea);
     return successful;
-  } catch (_) {
+  } catch {
     return false;
   }
 }
@@ -245,31 +225,97 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch (_) {}
+  } catch {}
   return fallbackCopyTextToClipboard(text);
+}
+
+interface ShareUserProfile {
+  id: string;
+  email: string;
+  full_name?: string | null;
+  secondary_emails?: string[] | null;
+  is_isolated?: boolean | null;
+  is_admin?: boolean | null;
+  is_super_admin?: boolean | null;
+}
+
+interface RealtimeDebtPayload {
+  new?: Partial<Debt> | null;
+}
+
+const emptySubscribe = () => () => {};
+
+function mapSnapshotPayments(shareMeta: TransactionShareMetadata | null): Payment[] {
+  if (!shareMeta?.snapshot?.payments) return [];
+  return shareMeta.snapshot.payments.map((p) => ({
+    id: p.id,
+    debt_id: '',
+    paid_by: null,
+    amount: p.amount,
+    currency: p.currency,
+    created_at: p.created_at,
+    is_verified: p.is_verified !== false,
+    verified_at: p.verified_at || null,
+    payment_method: (p.payment_method as PaymentMethod | null) || null,
+    transaction_ref: p.transaction_ref || null,
+    note: p.note || null,
+  }));
+}
+
+function mapSnapshotAuditLogs(shareMeta: TransactionShareMetadata | null): ActivityLogEntry[] {
+  if (!shareMeta?.snapshot?.auditLog) return [];
+  return shareMeta.snapshot.auditLog.map((a) => ({
+    id: a.id,
+    user_id: null,
+    debt_id: null,
+    action: a.action,
+    created_at: a.created_at,
+    details: a.details || {},
+  }));
 }
 
 function ShareTransactionContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const [params, setParams] = useState(() => extractShareParams(searchParams));
-
-  useEffect(() => {
-    setParams(extractShareParams(searchParams));
-  }, [searchParams]);
+  const isClient = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const urlParams = useMemo(
+    () => extractShareParams(searchParams, isClient),
+    [searchParams, isClient]
+  );
+  const [paramsOverride, setParamsOverride] = useState<
+    Partial<ReturnType<typeof extractShareParams>> | null
+  >(null);
+  const params = useMemo(
+    () => ({ ...urlParams, ...(paramsOverride || {}) }),
+    [urlParams, paramsOverride]
+  );
+  const setParams = useCallback(
+    (
+      updater:
+        | ReturnType<typeof extractShareParams>
+        | ((prev: ReturnType<typeof extractShareParams>) => ReturnType<typeof extractShareParams>)
+    ) => {
+      setParamsOverride((prev) => {
+        const current = { ...urlParams, ...(prev || {}) };
+        return typeof updater === 'function' ? updater(current) : updater;
+      });
+    },
+    [urlParams]
+  );
+  const paramsReady = isClient;
 
   const debtId = params.debtId;
   const mode = params.mode;
   const token = params.token;
 
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
   const [loading, setLoading] = useState(true);
-  const [debt, setDebt] = useState<any>(null);
-  const [currentUser, setCurrentUser] = useState<any>(null);
-  const [userProfile, setUserProfile] = useState<any>(null);
-  const [payments, setPayments] = useState<any[]>([]);
-  const [activityLogs, setActivityLogs] = useState<any[]>([]);
+  const [debt, setDebt] = useState<Debt | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<ShareUserProfile | null>(null);
+  const [payments, setPayments] = useState<Payment[]>([]);
+  const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
   const [shareMeta, setShareMeta] = useState<TransactionShareMetadata | null>(null);
   const [shareLoading, setShareLoading] = useState(false);
   const [copiedType, setCopiedType] = useState<'participant' | 'global' | null>(null);
@@ -280,145 +326,117 @@ function ShareTransactionContent() {
   const [error, setError] = useState('');
   const [manualInput, setManualInput] = useState('');
 
-  const loadSharedTransaction = useCallback(async (forcedDebtId?: string, forcedToken?: string) => {
-    let effectiveDebtId = forcedDebtId || debtId;
-    let effectiveToken = forcedToken || token;
+  const loadSharedTransaction = useCallback(
+    async (forcedDebtId?: string, forcedToken?: string) => {
+      let effectiveDebtId = forcedDebtId || debtId;
+      let effectiveToken = forcedToken !== undefined ? forcedToken : token;
 
-    if (!effectiveDebtId) {
-      const live = extractShareParams(searchParams);
-      if (live.debtId) {
-        effectiveDebtId = live.debtId;
-        effectiveToken = live.token || effectiveToken;
-        setParams(live);
-      }
-    }
-
-    // If still empty during hydration frame 0, delay up to 350ms before concluding
-    if (!effectiveDebtId && typeof window !== 'undefined') {
-      await new Promise((r) => setTimeout(r, 350));
-      const liveAgain = extractShareParams(searchParams);
-      if (liveAgain.debtId) {
-        effectiveDebtId = liveAgain.debtId;
-        effectiveToken = liveAgain.token || effectiveToken;
-        setParams(liveAgain);
-      }
-    }
-
-    // Fallback: If no debtId was in URL but a global token was provided, attempt to locate debt by token
-    if (!effectiveDebtId && effectiveToken) {
-      try {
-        const { data: matched } = await supabase
-          .from('debts')
-          .select('id')
-          .ilike('notes', `%"globalToken":"${effectiveToken}"%`)
-          .limit(1);
-        if (matched && matched.length > 0 && matched[0].id) {
-          effectiveDebtId = matched[0].id;
-          setParams((prev) => ({ ...prev, debtId: effectiveDebtId }));
-        }
-      } catch (_) {}
-    }
-
-    if (!effectiveDebtId) {
-      if (effectiveToken) {
-        setError('The public share link you followed has expired or has been rotated by the owner.');
-      } else {
-        setError('No transaction ID or token was found in this share link.');
-      }
-      setLoading(false);
-      return;
-    }
-
-    setLoading(true);
-    setError('');
-
-    try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
-      setCurrentUser(user || null);
-
-      if (user) {
-        await claimUserProfile(user);
-        const { data: pData } = await supabase
-          .from('profiles')
-          .select('id, email, full_name, secondary_emails, is_isolated')
-          .eq('id', user.id)
-          .maybeSingle();
-        setUserProfile(pData);
-      }
-
-      let resolvedDebt: any = null;
-
-      // 1. Try direct query first (provides richest columns like counterparty_notes when RLS allows)
-      if (user) {
-        const { data: directDebt } = await supabase
-          .from('debts')
-          .select(
-            `
-            *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
-          `
-          )
-          .eq('id', effectiveDebtId)
-          .maybeSingle();
-
-        if (directDebt) {
-          resolvedDebt = directDebt;
+      if (!effectiveDebtId) {
+        const live = extractShareParams(searchParams, true);
+        if (live.debtId) {
+          effectiveDebtId = live.debtId;
+          effectiveToken = live.token || effectiveToken;
+          setParams(live);
         }
       }
 
-      // 2. Fallback to SECURITY DEFINER RPC (works for unauthenticated global link viewers & split group members)
-      if (!resolvedDebt) {
+      if (!effectiveDebtId && typeof window !== 'undefined') {
+        await new Promise((r) => setTimeout(r, 250));
+        const liveAgain = extractShareParams(searchParams, true);
+        if (liveAgain.debtId) {
+          effectiveDebtId = liveAgain.debtId;
+          effectiveToken = liveAgain.token || effectiveToken;
+          setParams(liveAgain);
+        }
+      }
+
+      if (!effectiveDebtId && effectiveToken) {
         try {
-          const { data: rpcData, error: rpcErr } = await supabase.rpc('get_debt_for_acceptance', {
-            p_debt_id: effectiveDebtId,
-          });
-
-          if (!rpcErr && rpcData && rpcData.length > 0) {
-            const d = rpcData[0];
-            resolvedDebt = {
-              ...d,
-              lender: {
-                id: d.lender_id,
-                full_name: d.lender_name,
-                email: d.lender_email,
-                avatar_url: d.lender_avatar,
-              },
-              borrower: {
-                id: d.borrower_id,
-                full_name: d.borrower_name,
-                email: d.borrower_email,
-                avatar_url: d.borrower_avatar,
-              },
-            };
+          const { data: matched } = await supabase
+            .from('debts')
+            .select('id')
+            .ilike('notes', `%"globalToken":"${effectiveToken}"%`)
+            .limit(1);
+          if (matched && matched.length > 0 && matched[0].id) {
+            effectiveDebtId = matched[0].id;
+            setParams((prev) => ({ ...prev, debtId: effectiveDebtId }));
           }
-        } catch (_) {}
+        } catch {}
       }
 
-      // 3. Fallback to anonymous client (prevents expired browser JWT tokens from failing RPC)
-      if (!resolvedDebt) {
-        try {
-          const supabaseUrl =
-            process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
-            'https://bqnqtnpeyxruriiwjxbi.supabase.co';
-          const supabaseAnonKey =
-            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
-            'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJxbnF0bnBleXhydXJpaXdqeGJpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODkxMjM4NjUsImV4cCI6MjEwNDY5OTg2NX0.TuqQEfoHbQ800oJ9JcjjHaTjUAMZ69BMsUTYQn7U3rU';
-          const anonRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_debt_for_acceptance`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: supabaseAnonKey,
-              Authorization: `Bearer ${supabaseAnonKey}`,
-            },
-            body: JSON.stringify({ p_debt_id: effectiveDebtId }),
-          });
-          if (anonRes.ok) {
-            const rows = await anonRes.json();
-            if (Array.isArray(rows) && rows.length > 0) {
-              const d = rows[0];
+      if (!effectiveDebtId) {
+        if (effectiveToken) {
+          setError('The public share link you followed has expired or has been rotated by the owner.');
+        } else {
+          setError('No transaction ID or token was found in this share link.');
+        }
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
+      setError('');
+
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        setCurrentUser(user || null);
+
+        if (user) {
+          await claimUserProfile(user);
+          const { data: pData, error: pErr } = await supabase
+            .from('profiles')
+            .select('id, email, full_name, secondary_emails, is_isolated, is_admin, is_super_admin')
+            .eq('id', user.id)
+            .maybeSingle();
+
+          if (!pErr && pData) {
+            setUserProfile(pData);
+          } else {
+            const { data: fallbackProfile } = await supabase
+              .from('profiles')
+              .select('id, email, full_name, secondary_emails, is_isolated, is_admin')
+              .eq('id', user.id)
+              .maybeSingle();
+            setUserProfile(fallbackProfile);
+          }
+        }
+
+        let resolvedDebt: Debt | null = null;
+
+        // 1. Direct query when authenticated and permitted by RLS
+        if (user) {
+          const { data: directDebt } = await supabase
+            .from('debts')
+            .select(`
+              *,
+              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
+              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
+            `)
+            .eq('id', effectiveDebtId)
+            .maybeSingle();
+
+          if (directDebt) {
+            resolvedDebt = directDebt;
+          }
+        }
+
+        // 2. SECURITY DEFINER RPC passing p_share_token (fallback to 1-arg ONLY on PGRST202 before migration 032)
+        if (!resolvedDebt) {
+          try {
+            let rpcRes = await supabase.rpc('get_debt_for_acceptance', {
+              p_debt_id: effectiveDebtId,
+              p_share_token: effectiveToken || null,
+            });
+            if (rpcRes.error && (rpcRes.error.code === 'PGRST202' || rpcRes.error.code === '42883')) {
+              rpcRes = await supabase.rpc('get_debt_for_acceptance', {
+                p_debt_id: effectiveDebtId,
+              });
+            }
+
+            if (!rpcRes.error && rpcRes.data && rpcRes.data.length > 0) {
+              const d = rpcRes.data[0];
               resolvedDebt = {
                 ...d,
                 lender: {
@@ -435,88 +453,131 @@ function ShareTransactionContent() {
                 },
               };
             }
-          }
-        } catch (_) {}
-      }
+          } catch {}
+        }
 
-      if (!resolvedDebt) {
-        setError('Transaction record not found or has been removed.');
+        // 3. Anonymous REST RPC fallback (guards against stale browser session tokens)
+        if (!resolvedDebt) {
+          try {
+            const supabaseUrl =
+              process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
+              'https://bqnqtnpeyxruriiwjxbi.supabase.co';
+            const supabaseAnonKey =
+              process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
+              'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJxbnF0bnBleXhydXJpaXdqeGJpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODkxMjM4NjUsImV4cCI6MjEwNDY5OTg2NX0.TuqQEfoHbQ800oJ9JcjjHaTjUAMZ69BMsUTYQn7U3rU';
+
+            let anonRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_debt_for_acceptance`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                apikey: supabaseAnonKey,
+                Authorization: `Bearer ${supabaseAnonKey}`,
+              },
+              body: JSON.stringify({
+                p_debt_id: effectiveDebtId,
+                p_share_token: effectiveToken || null,
+              }),
+            });
+
+            if (anonRes.status === 404) {
+              anonRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_debt_for_acceptance`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  apikey: supabaseAnonKey,
+                  Authorization: `Bearer ${supabaseAnonKey}`,
+                },
+                body: JSON.stringify({ p_debt_id: effectiveDebtId }),
+              });
+            }
+
+            if (anonRes.ok) {
+              const rows = await anonRes.json();
+              if (Array.isArray(rows) && rows.length > 0) {
+                const d = rows[0];
+                resolvedDebt = {
+                  ...d,
+                  lender: {
+                    id: d.lender_id,
+                    full_name: d.lender_name,
+                    email: d.lender_email,
+                    avatar_url: d.lender_avatar,
+                  },
+                  borrower: {
+                    id: d.borrower_id,
+                    full_name: d.borrower_name,
+                    email: d.borrower_email,
+                    avatar_url: d.borrower_avatar,
+                  },
+                };
+              }
+            }
+          } catch {}
+        }
+
+        if (!resolvedDebt) {
+          setError('Transaction record not found or has been removed.');
+          setLoading(false);
+          return;
+        }
+
+        const parsedShare = parseShareMetadata(resolvedDebt);
+        setShareMeta(parsedShare);
+
+        let resolvedPayments: Payment[] = [];
+        let resolvedLogs: ActivityLogEntry[] = [];
+
+        if (user) {
+          const [payRes, logRes] = await Promise.all([
+            supabase
+              .from('payments')
+              .select('*')
+              .eq('debt_id', effectiveDebtId)
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('activity_log')
+              .select('*')
+              .eq('debt_id', effectiveDebtId)
+              .order('created_at', { ascending: false })
+              .limit(25),
+          ]);
+
+          if (payRes.data && payRes.data.length > 0) resolvedPayments = payRes.data;
+          if (logRes.data && logRes.data.length > 0) resolvedLogs = logRes.data;
+        }
+
+        if (resolvedPayments.length === 0) {
+          resolvedPayments = mapSnapshotPayments(parsedShare);
+        }
+        if (resolvedLogs.length === 0) {
+          resolvedLogs = mapSnapshotAuditLogs(parsedShare);
+        }
+
+        if (!resolvedDebt.counterparty_notes && parsedShare?.snapshot?.counterpartyNotes) {
+          resolvedDebt.counterparty_notes = parsedShare.snapshot.counterpartyNotes;
+        }
+
+        setDebt(resolvedDebt);
+        setPayments(resolvedPayments);
+        setActivityLogs(resolvedLogs);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : 'Unable to load shared transaction.');
+      } finally {
         setLoading(false);
-        return;
       }
-
-      const parsedShare = parseShareMetadata(resolvedDebt);
-      setShareMeta(parsedShare);
-
-      // Fetch live payments & activity logs if authenticated & authorized, otherwise fallback to snapshot
-      let resolvedPayments: any[] = [];
-      let resolvedLogs: any[] = [];
-
-      if (user) {
-        const [payRes, logRes] = await Promise.all([
-          supabase
-            .from('payments')
-            .select('*')
-            .eq('debt_id', effectiveDebtId)
-            .order('created_at', { ascending: false }),
-          supabase
-            .from('activity_log')
-            .select('*')
-            .eq('debt_id', effectiveDebtId)
-            .order('created_at', { ascending: false })
-            .limit(25),
-        ]);
-
-        if (payRes.data && payRes.data.length > 0) {
-          resolvedPayments = payRes.data;
-        }
-        if (logRes.data && logRes.data.length > 0) {
-          resolvedLogs = logRes.data;
-        }
-      }
-
-      if (resolvedPayments.length === 0 && parsedShare?.snapshot?.payments) {
-        resolvedPayments = parsedShare.snapshot.payments.map((p) => ({
-          id: p.id,
-          amount: p.amount,
-          currency: p.currency,
-          created_at: p.created_at,
-          is_verified: p.is_verified !== false,
-          verified_at: p.verified_at || null,
-          payment_method: p.payment_method || null,
-          transaction_ref: p.transaction_ref || null,
-          note: p.note || null,
-        }));
-      }
-
-      if (resolvedLogs.length === 0 && parsedShare?.snapshot?.auditLog) {
-        resolvedLogs = parsedShare.snapshot.auditLog.map((a) => ({
-          id: a.id,
-          action: a.action,
-          created_at: a.created_at,
-          details: a.details || {},
-        }));
-      }
-
-      if (!resolvedDebt.counterparty_notes && parsedShare?.snapshot?.counterpartyNotes) {
-        resolvedDebt.counterparty_notes = parsedShare.snapshot.counterpartyNotes;
-      }
-
-      setDebt(resolvedDebt);
-      setPayments(resolvedPayments);
-      setActivityLogs(resolvedLogs);
-    } catch (err: any) {
-      setError(err.message || 'Unable to load shared transaction.');
-    } finally {
-      setLoading(false);
-    }
-  }, [debtId, token, supabase, searchParams]);
+    },
+    [debtId, token, supabase, searchParams, setParams]
+  );
 
   useEffect(() => {
-    loadSharedTransaction();
-  }, [loadSharedTransaction]);
+    if (!paramsReady) return;
+    const timer = setTimeout(() => {
+      void loadSharedTransaction();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [paramsReady, loadSharedTransaction]);
 
-  // Real-time subscription so if either party disables global sharing while viewer has page open, it revokes immediately
+  // Real-time subscription: updates debt, shareMeta, AND refreshes snapshot payments/activityLogs
   useEffect(() => {
     if (!debtId) return;
     const channel = supabase
@@ -529,10 +590,20 @@ function ShareTransactionContent() {
           table: 'debts',
           filter: `id=eq.${debtId}`,
         },
-        (payload: any) => {
+        (payload: RealtimeDebtPayload) => {
           if (payload.new) {
-            setDebt((prev: any) => (prev ? { ...prev, ...payload.new } : prev));
-            setShareMeta(parseShareMetadata(payload.new as any));
+            const nextDebt = payload.new;
+            const nextShare = parseShareMetadata(nextDebt.notes || null);
+            setDebt((prev) => (prev ? { ...prev, ...nextDebt } : prev));
+            setShareMeta(nextShare);
+            if (nextShare?.snapshot) {
+              if (Array.isArray(nextShare.snapshot.payments)) {
+                setPayments(mapSnapshotPayments(nextShare));
+              }
+              if (Array.isArray(nextShare.snapshot.auditLog)) {
+                setActivityLogs(mapSnapshotAuditLogs(nextShare));
+              }
+            }
           }
         }
       )
@@ -543,7 +614,7 @@ function ShareTransactionContent() {
     };
   }, [debtId, supabase]);
 
-  // Synchronize document title at top-level (always runs before early returns)
+  // Synchronize document title at top-level
   useEffect(() => {
     if (!debt) return;
     try {
@@ -561,18 +632,21 @@ function ShareTransactionContent() {
 
       const formattedAmt = formatCurrency(debt.principal, debtCurrency);
       let statusText = 'Agreement';
-      if (isPurged) statusText = 'Purged by Admin';
+      if (isPurged) statusText = 'Admin Purged';
       else if (debt.status === 'settled' || calc.currentBalance <= 0) statusText = 'Settled';
       else if (debt.status === 'pending') statusText = 'Pending';
       else if (debt.status === 'active') statusText = 'Active';
       document.title = `${formattedAmt} • ${statusText} — DebtSync`;
-    } catch (_) {}
+    } catch {}
   }, [debt, payments]);
+
+  const isAdminViewer = Boolean(userProfile?.is_admin || userProfile?.is_super_admin);
 
   const isParticipant = Boolean(
     debt &&
       currentUser &&
-      isUserParticipantInDebt(debt, currentUser, userProfile?.secondary_emails || []).isParticipant
+      (isAdminViewer ||
+        isUserParticipantInDebt(debt, currentUser, userProfile?.secondary_emails || []).isParticipant)
   );
 
   const isDirectParty = Boolean(
@@ -581,8 +655,12 @@ function ShareTransactionContent() {
       (debt.lender_id === currentUser.id ||
         debt.borrower_id === currentUser.id ||
         debt.created_by === currentUser.id ||
-        (debt.lender?.email && currentUser.email && debt.lender.email.toLowerCase() === currentUser.email.toLowerCase()) ||
-        (debt.borrower?.email && currentUser.email && debt.borrower.email.toLowerCase() === currentUser.email.toLowerCase()))
+        (debt.lender?.email &&
+          currentUser.email &&
+          debt.lender.email.toLowerCase() === currentUser.email.toLowerCase()) ||
+        (debt.borrower?.email &&
+          currentUser.email &&
+          debt.borrower.email.toLowerCase() === currentUser.email.toLowerCase()))
   );
 
   const isGlobalAccessValid = Boolean(
@@ -595,9 +673,7 @@ function ShareTransactionContent() {
   );
 
   const isOutdatedToken = Boolean(
-    token &&
-      shareMeta?.globalToken &&
-      token !== shareMeta.globalToken
+    token && shareMeta?.globalToken && token !== shareMeta.globalToken
   );
 
   const canViewTransaction = isParticipant || isGlobalAccessValid;
@@ -609,7 +685,7 @@ function ShareTransactionContent() {
 
     try {
       if (userProfile?.is_isolated && action !== 'disable') {
-        throw new Error('Your account is currently restricted from creating public global links.');
+        throw new Error('Your account is currently restricted from creating public share links.');
       }
 
       const actorName =
@@ -642,7 +718,7 @@ function ShareTransactionContent() {
               id: p.id,
               amount: Number(p.amount) || 0,
               currency: p.currency || debtCurrency,
-              created_at: p.created_at || p.paid_at,
+              created_at: p.created_at,
               is_verified: p.is_verified !== false,
               verified_at: p.verified_at || null,
               payment_method: p.payment_method || null,
@@ -719,13 +795,13 @@ function ShareTransactionContent() {
         },
       });
 
-      setDebt((prev: any) => (prev ? { ...prev, notes: updatedNotes, updated_at: nowIso } : prev));
+      setDebt((prev) => (prev ? { ...prev, notes: updatedNotes, updated_at: nowIso } : prev));
       setShareMeta(nextShareMeta);
 
       if (action === 'disable') {
         setFeedbackMessage({
           type: 'info',
-          text: 'Global public link has been turned OFF. Anyone with the public link can no longer view this transaction.',
+          text: 'Global public link has been turned OFF. Public visitors can no longer view this record.',
         });
         setParams((prev) => ({ ...prev, token: '', mode: 'participants' }));
         router.replace(`/share?id=${debt.id}&mode=participants`);
@@ -744,16 +820,16 @@ function ShareTransactionContent() {
           type: 'success',
           text:
             action === 'enable'
-              ? 'Global public link enabled and copied to clipboard!'
-              : 'Global link rotated! Previous public links are now invalidated.',
+              ? 'Public link enabled and copied to clipboard!'
+              : 'Public link rotated! Previous public links are now inactive.',
         });
         setParams((prev) => ({ ...prev, token: nextShareMeta.globalToken || '', mode: '' }));
         router.replace(`/share?id=${debt.id}&token=${nextShareMeta.globalToken}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setFeedbackMessage({
         type: 'error',
-        text: err.message || 'Could not update sharing settings.',
+        text: err instanceof Error ? err.message : 'Could not update sharing settings.',
       });
     } finally {
       setShareLoading(false);
@@ -765,7 +841,7 @@ function ShareTransactionContent() {
       <div className="min-h-screen bg-[var(--surface)] flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3">
           <div className="w-7 h-7 rounded-full border-2 border-[var(--primary)] border-t-transparent animate-spin" />
-          <div className="font-mono text-xs text-[var(--on-surface-variant)]">
+          <div className="text-sm text-[var(--on-surface-variant)]">
             Verifying transaction link &amp; access permissions...
           </div>
         </div>
@@ -781,26 +857,24 @@ function ShareTransactionContent() {
     return (
       <div className="min-h-screen bg-[var(--surface)] flex flex-col">
         <header className="w-full px-4 md:px-8 py-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between">
-          <Link href="/">
-            <BrandLogo size="sm" showTagline={false} />
-          </Link>
-          <ThemeToggle />
+          <BrandLogo size="sm" showTagline={false} href="/" />
+          <ThemeToggle compact />
         </header>
         <div className="flex-1 flex items-center justify-center p-6">
-          <div className="bg-[var(--surface-container-lowest)] p-8 rounded-2xl border border-[var(--outline-variant)]/30 max-w-md w-full text-center shadow-xl space-y-4">
+          <div className="bg-[var(--surface-container-lowest)] p-7 sm:p-8 rounded-2xl border border-[var(--outline-variant)]/30 max-w-md w-full text-center shadow-xl space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center mx-auto text-red-500">
               <span className="material-symbols-outlined text-2xl">error</span>
             </div>
-            <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
+            <h1 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               {error?.includes('No transaction ID')
                 ? 'Missing Transaction ID'
                 : error?.includes('expired or has been rotated')
                 ? 'Link Expired or Rotated'
                 : 'Transaction Not Found'}
-            </h2>
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
+            </h1>
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
               {error?.includes('No transaction ID')
-                ? 'No transaction ID or token was found in this share link. If someone shared this transaction with you, please make sure the full link was copied.'
+                ? 'No transaction ID or token was found in this link. Make sure the complete URL was copied.'
                 : error || 'This transaction link is invalid or the record has been deleted.'}
             </p>
             {error?.includes('No transaction ID') && (
@@ -814,22 +888,26 @@ function ShareTransactionContent() {
                     loadSharedTransaction(parsed.debtId, parsed.token);
                   }
                 }}
-                className="pt-1 text-left space-y-1.5"
+                className="pt-1 text-left space-y-2"
               >
-                <label className="font-mono text-[11px] text-[var(--on-surface-variant)] block text-center">
-                  Have the share link or transaction ID?
+                <label
+                  htmlFor="manual-share-link"
+                  className="text-xs font-medium text-[var(--on-surface-variant)] block text-center"
+                >
+                  Paste a share link or transaction ID
                 </label>
                 <div className="flex gap-2">
                   <input
+                    id="manual-share-link"
                     type="text"
                     value={manualInput}
                     onChange={(e) => setManualInput(e.target.value)}
-                    placeholder="Paste link (https://.../share?id=...) or ID"
-                    className="flex-1 bg-[var(--surface-container)] border border-[var(--outline-variant)]/40 rounded-xl px-3 py-2 font-mono text-xs text-[var(--on-surface)] placeholder:text-[var(--on-surface-variant)]/50 focus:outline-none focus:border-[var(--primary)] text-base md:text-xs"
+                    placeholder="https://.../share?id=... or UUID"
+                    className="flex-1 min-w-0 bg-[var(--surface-container)] border border-[var(--outline-variant)]/40 rounded-xl px-3 py-2.5 min-h-[44px] text-base md:text-sm text-[var(--on-surface)] placeholder:text-[var(--on-surface-variant)]/60 focus:outline-none focus:border-[var(--primary)]"
                   />
                   <button
                     type="submit"
-                    className="px-4 py-2 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl font-mono text-xs font-bold shrink-0 min-h-[44px] cursor-pointer hover:opacity-90 transition-opacity"
+                    className="px-4 min-h-[44px] bg-[var(--primary)] text-[var(--on-primary)] rounded-xl text-sm font-bold shrink-0 cursor-pointer hover:opacity-90 transition-opacity"
                   >
                     Open
                   </button>
@@ -840,7 +918,7 @@ function ShareTransactionContent() {
               <Link
                 href="/transactions"
                 rel="nofollow"
-                className="px-5 py-2.5 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl font-mono text-xs font-bold inline-flex items-center justify-center gap-1.5 min-h-[44px]"
+                className="px-5 py-2.5 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl text-sm font-bold inline-flex items-center justify-center gap-1.5 min-h-[44px]"
               >
                 <span className="material-symbols-outlined text-[16px]">receipt_long</span>
                 <span>View Transactions</span>
@@ -848,7 +926,7 @@ function ShareTransactionContent() {
               <Link
                 href="/dash"
                 rel="nofollow"
-                className="px-5 py-2.5 border border-[var(--outline-variant)]/40 text-[var(--on-surface)] rounded-xl font-mono text-xs font-semibold hover:bg-[var(--surface-container)] inline-flex items-center justify-center min-h-[44px]"
+                className="px-5 py-2.5 border border-[var(--outline-variant)]/40 text-[var(--on-surface)] rounded-xl text-sm font-semibold hover:bg-[var(--surface-container)] inline-flex items-center justify-center min-h-[44px]"
               >
                 Go to Dashboard
               </Link>
@@ -859,20 +937,19 @@ function ShareTransactionContent() {
     );
   }
 
-  // Access Gate when viewer is neither a verified participant nor holds an active global token
+  // Verification gate when viewer is neither a participant/admin nor holds a valid public token
   if (!canViewTransaction) {
     const wasGlobalLinkAttempt = Boolean(token);
-    const disabledByInfo = shareMeta?.disabledByName
-      ? `Global sharing was turned off by ${shareMeta.disabledByName}.`
-      : 'Global public sharing is currently turned OFF for this transaction.';
+    const safeDisabledBy = formatSafeDisplayName(shareMeta?.disabledByName, '');
+    const disabledByInfo = safeDisabledBy
+      ? `Public sharing was turned off by ${safeDisabledBy}.`
+      : 'Public sharing is currently turned OFF for this transaction.';
 
     return (
       <div className="min-h-screen bg-[var(--surface)] flex flex-col">
         <header className="w-full px-4 md:px-8 py-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between">
-          <Link href="/">
-            <BrandLogo size="sm" showTagline={false} />
-          </Link>
-          <ThemeToggle />
+          <BrandLogo size="sm" showTagline={false} href="/" />
+          <ThemeToggle compact />
         </header>
         <div className="flex-1 flex items-center justify-center p-4 md:p-6">
           <div className="w-full max-w-md bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-xl text-center space-y-5">
@@ -883,14 +960,14 @@ function ShareTransactionContent() {
             </div>
 
             <div className="space-y-2">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-container-high)] font-mono text-[10px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)]">
-                <span className="material-symbols-outlined text-[12px]">verified_user</span>
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[var(--surface-container-high)] text-[11px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)]">
+                <span className="material-symbols-outlined text-[13px]">verified_user</span>
                 <span>
                   {isOutdatedToken
-                    ? 'Global Token Rotated'
+                    ? 'Link Rotated'
                     : wasGlobalLinkAttempt
-                    ? 'Global Link Inactive'
-                    : 'Participants-Only Protected Link'}
+                    ? 'Public Link Inactive'
+                    : 'Participants-Only Link'}
                 </span>
               </div>
               <h1 className="font-heading text-xl font-bold text-[var(--on-surface)]">
@@ -900,23 +977,23 @@ function ShareTransactionContent() {
                   ? 'Public Link Disabled or Expired'
                   : 'Participant Verification Required'}
               </h1>
-              <p className="text-xs text-[var(--on-surface-variant)] leading-relaxed">
+              <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
                 {isOutdatedToken
-                  ? 'This link contains an expired or previously rotated token. A participant has regenerated the public link for this transaction. If you are a participating member of this transaction, sign in below to view it.'
+                  ? 'This link uses an older token that was replaced. If you are a member of this transaction, sign in below to view it.'
                   : wasGlobalLinkAttempt
-                  ? `${disabledByInfo} Only participating members of this transaction (Lender, Borrower, or Split Bill members) can open it.`
-                  : 'This transaction link is private and can only be opened by participating members of the agreement (including Split Bill participants).'}
+                  ? `${disabledByInfo} Only participating members (Lender, Borrower, or Split Bill members) can open it.`
+                  : 'This link is private and can only be opened by participating members of the agreement.'}
               </p>
             </div>
 
             {currentUser ? (
-              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-left space-y-1.5">
-                <div className="font-mono text-[11px] font-bold text-red-600 dark:text-red-400 flex items-center gap-1.5">
-                  <span className="material-symbols-outlined text-[15px]">gpp_maybe</span>
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-left space-y-1">
+                <div className="text-xs font-bold text-red-700 dark:text-red-400 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[16px]">gpp_maybe</span>
                   <span>Signed-in account is not a participant</span>
                 </div>
-                <p className="text-[11px] text-[var(--on-surface-variant)] leading-relaxed">
-                  You are signed in as <strong className="text-[var(--on-surface)]">{currentUser.email}</strong>, which is not listed as a party or split participant on this transaction.
+                <p className="text-xs text-[var(--on-surface-variant)] leading-relaxed">
+                  You are signed in as <strong className="text-[var(--on-surface)]">{currentUser.email}</strong>, which is not listed on this transaction.
                 </p>
               </div>
             ) : null}
@@ -925,13 +1002,13 @@ function ShareTransactionContent() {
               {!currentUser ? (
                 <Link
                   href={`/login?next=${encodeURIComponent(currentRelativeUrl)}`}
-                  className="w-full py-3 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 shadow-md transition-all flex items-center justify-center gap-2 min-h-[44px]"
+                  className="w-full py-3 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-95 shadow-md transition-all flex items-center justify-center gap-2 min-h-[44px]"
                 >
-                  <span className="material-symbols-outlined text-[16px]">login</span>
-                  <span>Sign In as Participant to View</span>
+                  <span className="material-symbols-outlined text-[18px]">login</span>
+                  <span>Sign In as Participant</span>
                 </Link>
               ) : (
-                <div className="flex flex-col sm:flex-row gap-2">
+                <div className="flex flex-col sm:flex-row gap-2.5">
                   <button
                     type="button"
                     onClick={async () => {
@@ -939,16 +1016,16 @@ function ShareTransactionContent() {
                       await supabase.auth.signOut();
                       router.push(`/login?next=${encodeURIComponent(currentRelativeUrl)}`);
                     }}
-                    className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 transition-all cursor-pointer min-h-[44px]"
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-95 transition-all cursor-pointer min-h-[44px]"
                   >
                     Switch Account
                   </button>
                   <Link
                     href="/dash"
                     rel="nofollow"
-                    className="flex-1 py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/40 font-mono text-xs font-semibold text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center min-h-[44px]"
+                    className="flex-1 py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/40 text-sm font-semibold text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center min-h-[44px]"
                   >
-                    Go to Dashboard
+                    Dashboard
                   </Link>
                 </div>
               )}
@@ -959,7 +1036,7 @@ function ShareTransactionContent() {
     );
   }
 
-  // Authorized View (Either Verified Participant OR Active Global Link)
+  // Authorized View (Participant/Admin OR Active Public Link)
   const calc = calculateDebtBalance(debt, payments);
   const effectiveStatus = getEffectiveDebtStatus(debt, payments);
   const debtCurrency = debt.currency || 'inr';
@@ -1029,6 +1106,7 @@ function ShareTransactionContent() {
     }
   };
 
+  // Preserve mobile share sheet invariant: ALWAYS append \n${url} inside text
   const handleNativeShare = async (url: string, type: 'participant' | 'global') => {
     if (!url) return;
     if (typeof navigator !== 'undefined' && navigator.share) {
@@ -1036,11 +1114,11 @@ function ShareTransactionContent() {
         const formattedAmt = formatCurrency(debt.principal, debtCurrency);
         const shareTitle = splitDetails
           ? `DebtSync Split Bill: ${splitDetails.title} (${formattedAmt})`
-          : `DebtSync Agreement (${formattedAmt} • ${isPurged ? 'Purged' : debt.status})`;
+          : `DebtSync Agreement (${formattedAmt} • ${isPurged ? 'Admin Purged' : debt.status})`;
         const shareText =
           type === 'participant'
             ? `View our transaction record on DebtSync (Restricted to participating members):\n${url}`
-            : `View this shared transaction record on DebtSync (${formattedAmt} • ${isPurged ? 'Purged by Admin' : debt.status}):\n${url}`;
+            : `View this shared transaction record on DebtSync (${formattedAmt} • ${isPurged ? 'Admin Purged' : debt.status}):\n${url}`;
 
         await navigator.share({
           title: shareTitle,
@@ -1048,7 +1126,7 @@ function ShareTransactionContent() {
           url,
         });
         return;
-      } catch (_) {}
+      } catch {}
     }
     copyLink(url, type);
   };
@@ -1056,38 +1134,36 @@ function ShareTransactionContent() {
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col">
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 backdrop-blur-xl bg-[var(--surface)]/85 border-b border-[var(--outline-variant)]/20 px-4 md:px-8 py-3.5 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <Link href="/">
-            <BrandLogo size="sm" showTagline={false} />
-          </Link>
-          <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 font-mono text-[10px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)]">
-            <span className="material-symbols-outlined text-[13px] text-[var(--primary)]">
+      <header className="sticky top-0 z-30 backdrop-blur-xl bg-[var(--surface)]/85 border-b border-[var(--outline-variant)]/20 px-4 md:px-8 py-3 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <BrandLogo size="sm" showTagline={false} href="/" />
+          <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 text-[11px] font-semibold text-[var(--on-surface-variant)]">
+            <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">
               receipt_long
             </span>
-            <span>Shared Transaction Record</span>
+            <span>Shared Receipt</span>
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {currentUser ? (
             <Link
               href={`/transactions?debt=${debt.id}`}
-              className="py-2 px-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 transition-all flex items-center gap-1.5 min-h-[38px]"
+              className="px-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 transition-all flex items-center gap-1.5 min-h-[44px]"
             >
-              <span className="material-symbols-outlined text-[15px]">open_in_new</span>
+              <span className="material-symbols-outlined text-[16px]">open_in_new</span>
               <span>Open in App</span>
             </Link>
           ) : (
             <Link
               href={`/login?next=${encodeURIComponent(currentRelativeUrl)}`}
-              className="py-2 px-3.5 rounded-xl border border-[var(--primary)]/40 text-[var(--primary)] hover:bg-[var(--primary)]/10 font-mono text-xs font-bold transition-all flex items-center gap-1.5 min-h-[38px]"
+              className="px-3.5 rounded-xl border border-[var(--primary)]/40 text-[var(--primary)] hover:bg-[var(--primary)]/10 text-xs font-bold transition-all flex items-center gap-1.5 min-h-[44px]"
             >
-              <span className="material-symbols-outlined text-[15px]">login</span>
-              <span>Participant Sign In</span>
+              <span className="material-symbols-outlined text-[16px]">login</span>
+              <span>Sign In</span>
             </Link>
           )}
-          <ThemeToggle />
+          <ThemeToggle compact />
         </div>
       </header>
 
@@ -1102,26 +1178,28 @@ function ShareTransactionContent() {
                   info
                 </span>
                 <div>
-                  <h3 className="font-heading font-bold text-xs md:text-sm text-amber-600 dark:text-amber-400">
-                    Notice: You opened this with a rotated link token
-                  </h3>
-                  <p className="text-[11px] text-[var(--on-surface-variant)] mt-0.5 leading-relaxed">
-                    You can view this transaction because you are a verified participant. However, the token in your link (<code className="font-mono bg-[var(--surface-container-high)] px-1 py-0.5 rounded text-[10px]">{token}</code>) was rotated and will not work for public visitors.
+                  <h2 className="font-heading font-bold text-sm text-amber-700 dark:text-amber-400">
+                    Older rotated link token
+                  </h2>
+                  <p className="text-xs text-[var(--on-surface-variant)] mt-0.5 leading-relaxed">
+                    You can view this record as a verified participant, but token{' '}
+                    <code className="font-mono bg-[var(--surface-container-high)] px-1 py-0.5 rounded text-[11px]">
+                      {token}
+                    </code>{' '}
+                    was replaced for public viewers.
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => copyLink(globalShareUrl, 'global')}
-                  className="py-2 px-3 rounded-xl bg-amber-500 text-black font-mono text-[11px] font-bold hover:bg-amber-400 flex items-center gap-1.5 cursor-pointer min-h-[38px] transition-colors"
-                >
-                  <span className="material-symbols-outlined text-[14px]">
-                    {copiedType === 'global' ? 'check' : 'content_copy'}
-                  </span>
-                  <span>{copiedType === 'global' ? 'Copied Active Link!' : 'Copy Active Public Link'}</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => copyLink(globalShareUrl, 'global')}
+                className="px-3.5 rounded-xl bg-amber-500 text-black text-xs font-bold hover:bg-amber-400 flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px] shrink-0 transition-colors"
+              >
+                <span className="material-symbols-outlined text-[15px]">
+                  {copiedType === 'global' ? 'check' : 'content_copy'}
+                </span>
+                <span>{copiedType === 'global' ? 'Copied!' : 'Copy Active Link'}</span>
+              </button>
             </div>
           </div>
         )}
@@ -1136,15 +1214,15 @@ function ShareTransactionContent() {
                 </span>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-heading font-bold text-xs md:text-sm text-[var(--on-surface)]">
-                      Verified Participant View
+                    <span className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                      {isAdminViewer && !isDirectParty ? 'Admin Audit View' : 'Verified Participant View'}
                     </span>
-                    <span className="px-2 py-0.5 rounded-md font-mono text-[9px] font-bold uppercase bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                      {isDirectParty ? 'Direct Counterparty' : 'Split Group Member'}
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
+                      {isDirectParty ? 'Direct Party' : isAdminViewer ? 'Admin' : 'Split Member'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">
-                    Signed in as <strong>{currentUser?.email}</strong>. You have full participant access to this ledger.
+                  <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                    Signed in as <strong>{currentUser?.email}</strong>. Full unmasked ledger details visible.
                   </p>
                 </div>
               </div>
@@ -1153,42 +1231,41 @@ function ShareTransactionContent() {
                 <button
                   type="button"
                   onClick={() => copyLink(participantShareUrl, 'participant')}
-                  className="py-2 px-3 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] font-mono text-[11px] font-bold text-[var(--on-surface)] flex items-center gap-1.5 cursor-pointer min-h-[38px]"
+                  className="px-3 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] text-xs font-bold text-[var(--on-surface)] flex items-center gap-1.5 cursor-pointer min-h-[44px]"
                 >
-                  <span className="material-symbols-outlined text-[14px]">
+                  <span className="material-symbols-outlined text-[16px]">
                     {copiedType === 'participant' ? 'check' : 'group'}
                   </span>
-                  <span>
-                    {copiedType === 'participant' ? 'Copied!' : 'Copy Participant Link'}
-                  </span>
+                  <span>{copiedType === 'participant' ? 'Copied!' : 'Copy Participant Link'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleNativeShare(participantShareUrl, 'participant')}
-                  className="p-2 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] text-[var(--on-surface)] transition-colors cursor-pointer min-h-[38px] flex items-center justify-center"
-                  title="Share participant link via device share sheet"
+                  aria-label="Share participant link"
+                  className="w-11 h-11 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container)] text-[var(--on-surface)] transition-colors cursor-pointer flex items-center justify-center"
+                  title="Share participant link"
                 >
-                  <span className="material-symbols-outlined text-[16px]">ios_share</span>
+                  <span className="material-symbols-outlined text-[18px]">ios_share</span>
                 </button>
               </div>
             </div>
 
-            {/* Global Link Status & Mutual Kill-Switch for Participants */}
+            {/* Public Link Controls */}
             {shareMeta?.globalEnabled ? (
               <div className="p-3 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-start gap-2">
-                  <span className="material-symbols-outlined text-[var(--on-surface-variant)] text-[16px] shrink-0 mt-0.5">
+                  <span className="material-symbols-outlined text-[var(--on-surface-variant)] text-[18px] shrink-0 mt-0.5">
                     public
                   </span>
                   <div>
                     <div className="font-heading font-bold text-xs text-[var(--on-surface)] flex items-center gap-1.5">
                       <span>Public Link Enabled</span>
-                      <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 text-[var(--on-surface-variant)]">
-                        Public
+                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 text-[var(--on-surface-variant)]">
+                        Read-Only
                       </span>
                     </div>
-                    <p className="text-[11px] text-[var(--on-surface-variant)]">
-                      Enabled by <strong>{shareMeta.enabledByName || 'a participant'}</strong>. Notes and emails are hidden from public viewers.
+                    <p className="text-xs text-[var(--on-surface-variant)]">
+                      Enabled by <strong>{formatSafeDisplayName(shareMeta.enabledByName)}</strong>. Emails are masked and notes hidden for public viewers.
                     </p>
                   </div>
                 </div>
@@ -1198,9 +1275,9 @@ function ShareTransactionContent() {
                       <button
                         type="button"
                         onClick={() => copyLink(globalShareUrl, 'global')}
-                        className="py-1.5 px-2.5 rounded-lg bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/40 text-[var(--on-surface)] font-mono text-[10px] font-bold hover:bg-[var(--surface-container-highest)] cursor-pointer min-h-[34px] flex items-center gap-1"
+                        className="px-3 rounded-xl bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/40 text-[var(--on-surface)] text-xs font-bold hover:bg-[var(--surface-container-highest)] cursor-pointer min-h-[44px] flex items-center gap-1.5"
                       >
-                        <span className="material-symbols-outlined text-[13px]">
+                        <span className="material-symbols-outlined text-[15px]">
                           {copiedType === 'global' ? 'check' : 'content_copy'}
                         </span>
                         <span>{copiedType === 'global' ? 'Copied!' : 'Copy Public Link'}</span>
@@ -1208,10 +1285,11 @@ function ShareTransactionContent() {
                       <button
                         type="button"
                         onClick={() => handleNativeShare(globalShareUrl, 'global')}
-                        className="p-1.5 rounded-lg border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container-highest)] text-[var(--on-surface)] transition-colors cursor-pointer min-h-[34px] flex items-center justify-center"
-                        title="Share public link via Signal, WhatsApp, or device share sheet"
+                        aria-label="Share public link"
+                        className="w-11 h-11 rounded-xl border border-[var(--outline-variant)]/40 hover:bg-[var(--surface-container-highest)] text-[var(--on-surface)] transition-colors cursor-pointer flex items-center justify-center"
+                        title="Share public link"
                       >
-                        <span className="material-symbols-outlined text-[15px]">ios_share</span>
+                        <span className="material-symbols-outlined text-[18px]">ios_share</span>
                       </button>
                     </>
                   )}
@@ -1220,7 +1298,7 @@ function ShareTransactionContent() {
                       type="button"
                       onClick={() => handleToggleGlobalShare('disable')}
                       disabled={shareLoading}
-                      className="py-1.5 px-3 rounded-lg bg-red-500/15 border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/25 font-mono text-[10px] font-bold cursor-pointer disabled:opacity-50 min-h-[34px]"
+                      className="px-3.5 rounded-xl bg-red-500/15 border border-red-500/30 text-red-700 dark:text-red-400 hover:bg-red-500/25 text-xs font-bold cursor-pointer disabled:opacity-50 min-h-[44px]"
                     >
                       {shareLoading ? 'Disabling...' : 'Turn Off'}
                     </button>
@@ -1231,17 +1309,17 @@ function ShareTransactionContent() {
               isDirectParty &&
               debt.status !== 'declined' && (
                 <div className="pt-2 border-t border-[var(--outline-variant)]/15 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] text-[var(--on-surface-variant)] flex items-center gap-1.5">
-                    <span className="material-symbols-outlined text-[14px]">lock</span>
-                    <span>Public sharing is OFF (Restricted to participants only)</span>
+                  <span className="text-xs text-[var(--on-surface-variant)] flex items-center gap-1.5">
+                    <span className="material-symbols-outlined text-[16px]">lock</span>
+                    <span>Public sharing is OFF (participants only)</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => handleToggleGlobalShare('enable')}
                     disabled={shareLoading}
-                    className="py-1.5 px-3 rounded-lg border border-[var(--outline-variant)]/40 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] font-mono text-[10px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 self-start sm:self-auto min-h-[34px]"
+                    className="px-3.5 rounded-xl border border-[var(--outline-variant)]/40 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 self-start sm:self-auto min-h-[44px]"
                   >
-                    <span className="material-symbols-outlined text-[13px]">public</span>
+                    <span className="material-symbols-outlined text-[15px]">public</span>
                     <span>{shareLoading ? 'Enabling...' : 'Enable Public Link'}</span>
                   </button>
                 </div>
@@ -1250,11 +1328,11 @@ function ShareTransactionContent() {
 
             {feedbackMessage && (
               <div
-                className={`p-2.5 rounded-lg font-mono text-[11px] ${
+                className={`p-3 rounded-xl text-xs font-medium ${
                   feedbackMessage.type === 'success'
-                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20'
                     : feedbackMessage.type === 'error'
-                    ? 'bg-red-500/10 text-red-500 border border-red-500/20'
+                    ? 'bg-red-500/10 text-[var(--error)] border border-red-500/20'
                     : 'bg-[var(--surface-container)] text-[var(--on-surface-variant)] border border-[var(--outline-variant)]/30'
                 }`}
               >
@@ -1263,23 +1341,22 @@ function ShareTransactionContent() {
             )}
           </div>
         ) : (
-          /* Public Global Viewer Banner */
-          <div className="p-3.5 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="p-4 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <span className="material-symbols-outlined text-[var(--on-surface-variant)] text-[18px] shrink-0 mt-0.5">
                 public
               </span>
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="font-heading font-bold text-xs md:text-sm text-[var(--on-surface)]">
+                  <span className="font-heading font-bold text-sm text-[var(--on-surface)]">
                     Shared Transaction Summary
                   </span>
-                  <span className="px-1.5 py-0.5 rounded font-mono text-[9px] bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 text-[var(--on-surface-variant)]">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 text-[var(--on-surface-variant)]">
                     Public • Read-Only
                   </span>
                 </div>
-                <p className="text-[11px] text-[var(--on-surface-variant)] mt-0.5">
-                  Shared by <strong>{shareMeta?.enabledByName?.includes('@') ? maskEmailAddress(shareMeta.enabledByName) : (shareMeta?.enabledByName || 'a transaction participant')}</strong>. Emails and private notes are hidden for non-participants.
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  Shared by <strong>{formatSafeDisplayName(shareMeta?.enabledByName)}</strong>. Emails are masked and private notes hidden.
                 </p>
               </div>
             </div>
@@ -1288,21 +1365,21 @@ function ShareTransactionContent() {
                 <button
                   type="button"
                   onClick={() => handleNativeShare(globalShareUrl, 'global')}
-                  className="py-2 px-3 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 font-mono text-[11px] font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container)] min-h-[38px] flex items-center gap-1.5 cursor-pointer"
-                  title="Share link via Signal, WhatsApp, or Discord"
+                  className="px-3.5 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 text-xs font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container)] min-h-[44px] flex items-center gap-1.5 cursor-pointer"
+                  title="Share receipt link"
                 >
-                  <span className="material-symbols-outlined text-[14px]">share</span>
+                  <span className="material-symbols-outlined text-[16px]">share</span>
                   <span>Share</span>
                 </button>
               )}
               <Link
                 href={`/login?next=${encodeURIComponent(currentRelativeUrl)}`}
-                className="py-2 px-3 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 font-mono text-[11px] font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container)] min-h-[38px] flex items-center gap-1.5"
+                className="px-3.5 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 text-xs font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container)] min-h-[44px] flex items-center gap-1.5"
               >
-                <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">
+                <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
                   manage_accounts
                 </span>
-                <span>Participant? Sign in</span>
+                <span>Participant Sign In</span>
               </Link>
             </div>
           </div>
@@ -1310,35 +1387,32 @@ function ShareTransactionContent() {
 
         {/* Administrative Purge Notification Banner */}
         {isPurged && (
-          <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in duration-200">
+          <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <span className="material-symbols-outlined text-red-500 text-[22px] mt-0.5 shrink-0">
                 admin_panel_settings
               </span>
               <div>
                 <div className="font-heading font-bold text-sm text-red-700 dark:text-red-400 flex items-center gap-2">
-                  <span>(Transaction purged by admin)</span>
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-500/20 text-red-700 dark:text-red-300 font-mono font-bold">
-                    Purged
-                  </span>
+                  <span>Admin Purged</span>
                 </div>
-                <p className="text-xs text-red-600/90 dark:text-red-300/90 mt-1 leading-relaxed">
-                  This transaction was purged by a DebtSync administrator due to counterparty account termination.
-                  If you have any problems or disputes regarding this record, please contact support at{' '}
+                <p className="text-xs text-red-700/90 dark:text-red-300/90 mt-1 leading-relaxed">
+                  This transaction was purged by an administrator following account termination. Contact{' '}
                   <a
                     href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${debt.id}`}
-                    className="font-bold underline text-red-800 dark:text-red-200 hover:opacity-80"
+                    className="font-bold underline hover:opacity-80"
                   >
                     support@satya-nayak.dev
-                  </a>.
+                  </a>{' '}
+                  for questions.
                 </p>
               </div>
             </div>
             <a
               href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${debt.id}`}
-              className="px-3 py-1.5 rounded-lg border border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300 font-mono text-xs font-bold hover:bg-red-500/25 transition-colors shrink-0 flex items-center gap-1.5 self-start sm:self-center"
+              className="px-3.5 rounded-xl border border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300 text-xs font-bold hover:bg-red-500/25 transition-colors shrink-0 flex items-center gap-1.5 self-start sm:self-center min-h-[44px]"
             >
-              <span className="material-symbols-outlined text-[14px]">mail</span>
+              <span className="material-symbols-outlined text-[15px]">mail</span>
               <span>Contact Support</span>
             </a>
           </div>
@@ -1346,49 +1420,44 @@ function ShareTransactionContent() {
 
         {/* Main Transaction Card */}
         <div className="bg-[var(--surface-container-lowest)] rounded-2xl border border-[var(--outline-variant)]/30 shadow-xl p-5 md:p-7 space-y-6">
-          {/* Header & Status */}
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[var(--outline-variant)]/20">
             <div>
-              <div className="font-mono text-[10px] uppercase tracking-widest text-[var(--on-surface-variant)] font-semibold">
-                Debt Agreement &amp; Audit Ledger
+              <div className="text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold">
+                Shared Agreement &amp; Receipt
               </div>
               <h1 className="font-heading text-lg md:text-xl font-bold text-[var(--on-surface)] mt-0.5">
-                {splitDetails
-                  ? `Split Bill: ${splitDetails.title}`
-                  : 'Peer-to-Peer Ledger Agreement'}
+                {splitDetails ? `Split Bill: ${splitDetails.title}` : 'Peer-to-Peer Agreement'}
               </h1>
             </div>
-            <div className="flex items-center gap-2">
-              <span
-                className={`px-2.5 py-1 rounded-md font-mono text-[10px] uppercase font-bold ${
-                  isPurged
-                    ? 'bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/25'
-                    : effectiveStatus === 'active'
-                    ? 'bg-[var(--primary)]/10 text-[var(--primary)]'
-                    : effectiveStatus === 'pending'
-                    ? 'bg-amber-500/10 text-amber-500'
-                    : effectiveStatus === 'settled'
-                    ? 'bg-emerald-500/10 text-emerald-500'
-                    : 'bg-red-500/10 text-red-500'
-                }`}
-              >
-                {isPurged ? '(Transaction purged by admin)' : effectiveStatus}
-              </span>
-            </div>
+            <span
+              className={`px-3 py-1 rounded-full text-xs font-bold capitalize ${
+                isPurged
+                  ? 'bg-red-500/15 text-red-700 dark:text-red-400 border border-red-500/30'
+                  : effectiveStatus === 'active'
+                  ? 'bg-[var(--primary)]/12 text-[var(--primary)]'
+                  : effectiveStatus === 'pending'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  : effectiveStatus === 'settled'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-500/15 text-red-700 dark:text-red-400'
+              }`}
+            >
+              {isPurged ? 'Admin Purged' : effectiveStatus}
+            </span>
           </div>
 
-          {/* Parties Involved */}
+          {/* Parties */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20">
             <div className="flex items-center gap-3">
               <Avatar src={debt.lender?.avatar_url} name={lenderName} size="md" />
               <div className="min-w-0">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--primary)] font-bold">
-                  Lender (Creditor)
+                <div className="text-[11px] uppercase tracking-wider text-[var(--primary)] font-bold">
+                  Lender
                 </div>
                 <div className="font-heading font-bold text-sm text-[var(--on-surface)] truncate">
                   {lenderName}
                 </div>
-                <div className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
                   {lenderEmailDisplay}
                 </div>
               </div>
@@ -1397,13 +1466,13 @@ function ShareTransactionContent() {
             <div className="flex items-center gap-3 sm:border-l border-[var(--outline-variant)]/20 sm:pl-4">
               <Avatar src={debt.borrower?.avatar_url} name={borrowerName} size="md" />
               <div className="min-w-0">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-amber-500 font-bold">
-                  Borrower (Debtor)
+                <div className="text-[11px] uppercase tracking-wider text-amber-600 dark:text-amber-400 font-bold">
+                  Borrower
                 </div>
                 <div className="font-heading font-bold text-sm text-[var(--on-surface)] truncate">
                   {borrowerName}
                 </div>
-                <div className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
                   {borrowerEmailDisplay}
                 </div>
               </div>
@@ -1413,7 +1482,7 @@ function ShareTransactionContent() {
           {/* Financial Figures */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-xl bg-[var(--surface-container)]">
-              <div className="font-mono text-[10px] uppercase text-[var(--on-surface-variant)]">
+              <div className="text-[11px] font-semibold uppercase text-[var(--on-surface-variant)]">
                 Principal
               </div>
               <div className="font-numeric-ticker text-base font-bold text-[var(--on-surface)] mt-1">
@@ -1422,8 +1491,8 @@ function ShareTransactionContent() {
             </div>
 
             <div className="p-3.5 rounded-xl bg-[var(--surface-container)]">
-              <div className="font-mono text-[10px] uppercase text-[var(--on-surface-variant)]">
-                Accrued Interest
+              <div className="text-[11px] font-semibold uppercase text-[var(--on-surface-variant)]">
+                Interest
               </div>
               <div className="font-numeric-ticker text-base font-bold text-[var(--secondary)] mt-1">
                 +{formatCurrency(calc.totalAccruedInterest, debtCurrency)}
@@ -1431,23 +1500,23 @@ function ShareTransactionContent() {
             </div>
 
             <div className="p-3.5 rounded-xl bg-[var(--surface-container)]">
-              <div className="font-mono text-[10px] uppercase text-[var(--on-surface-variant)]">
+              <div className="text-[11px] font-semibold uppercase text-[var(--on-surface-variant)]">
                 Verified Paid
               </div>
-              <div className="font-numeric-ticker text-base font-bold text-emerald-500 mt-1">
+              <div className="font-numeric-ticker text-base font-bold text-emerald-600 dark:text-emerald-400 mt-1">
                 -{formatCurrency(calc.totalPaid, debtCurrency)}
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[var(--primary)]/10 border border-[var(--primary)]/20">
-              <div className="font-mono text-[10px] uppercase text-[var(--primary)] font-semibold">
-                Remaining Balance
+            <div className="p-3.5 rounded-xl bg-[var(--primary)]/10 border border-[var(--primary)]/25">
+              <div className="text-[11px] uppercase text-[var(--primary)] font-bold">
+                Remaining
               </div>
               <div className="font-numeric-ticker text-base font-bold text-[var(--primary)] mt-1">
                 {isPurged ? (
-                  <span className="text-red-500 line-through text-sm font-mono">Purged by Admin</span>
+                  <span className="text-red-500 line-through text-sm font-sans">Purged</span>
                 ) : debt.status === 'declined' ? (
-                  <span className="text-red-500 line-through text-sm font-mono">Void</span>
+                  <span className="text-red-500 line-through text-sm font-sans">Void</span>
                 ) : (
                   formatCurrency(calc.currentBalance, debtCurrency)
                 )}
@@ -1456,56 +1525,56 @@ function ShareTransactionContent() {
           </div>
 
           {/* Terms Metadata */}
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--on-surface-variant)] px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--on-surface-variant)] px-1">
             <div>
-              Interest Terms:{' '}
-              <strong className="text-[var(--on-surface)] uppercase">
+              Terms:{' '}
+              <strong className="text-[var(--on-surface)]">
                 {debt.interest_type === 'none'
-                  ? '0% (Interest-Free)'
+                  ? '0% Interest-Free'
                   : `${debt.interest_rate}% ${debt.interest_type} (${debt.compound_freq || 'monthly'})`}
               </strong>
             </div>
             <div>
-              Origination:{' '}
-              <strong className="text-[var(--on-surface)]">
+              Created:{' '}
+              <strong className="font-mono tabular-nums text-[var(--on-surface)]">
                 {new Date(debt.created_at).toLocaleDateString()}
               </strong>
             </div>
             {debt.due_date && (
               <div>
-                Due Date:{' '}
-                <strong className="text-[var(--on-surface)]">
+                Due:{' '}
+                <strong className="font-mono tabular-nums text-[var(--on-surface)]">
                   {new Date(debt.due_date).toLocaleDateString()}
                 </strong>
               </div>
             )}
           </div>
 
-          {/* Split Bill Breakdown (if Split Transaction) */}
+          {/* Split Bill Breakdown */}
           {splitDetails && (
             <div className="p-4 rounded-xl bg-[var(--primary)]/5 border border-[var(--primary)]/20 space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-[var(--primary)]/15 flex items-center justify-center text-[var(--primary)]">
+                  <div className="w-9 h-9 rounded-lg bg-[var(--primary)]/15 flex items-center justify-center text-[var(--primary)]">
                     <span className="material-symbols-outlined text-[18px]">call_split</span>
                   </div>
                   <div>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-heading font-bold text-xs text-[var(--on-surface)]">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-heading font-bold text-sm text-[var(--on-surface)]">
                         {splitDetails.title}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-mono text-[9px] font-bold uppercase">
+                      <span className="px-2 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] text-[10px] font-bold uppercase">
                         {splitDetails.splitMode === 'equal' ? 'Equal Split' : 'Custom Split'}
                       </span>
                     </div>
-                    <div className="font-mono text-[10px] text-[var(--on-surface-variant)]">
+                    <div className="text-xs text-[var(--on-surface-variant)]">
                       Split across {splitDetails.participants.length} people
                     </div>
                   </div>
                 </div>
                 <div className="text-right">
-                  <div className="font-mono text-[9px] uppercase text-[var(--on-surface-variant)]">
-                    Total Group Bill
+                  <div className="text-[10px] uppercase font-semibold text-[var(--on-surface-variant)]">
+                    Total Bill
                   </div>
                   <div className="font-numeric-ticker text-sm font-bold text-[var(--primary)]">
                     {formatCurrency(splitDetails.totalAmount, splitDetails.currency || debtCurrency)}
@@ -1513,10 +1582,10 @@ function ShareTransactionContent() {
                 </div>
               </div>
 
-              {splitDetails.participants && splitDetails.participants.length > 0 && (
+              {splitDetails.participants.length > 0 && (
                 <div className="pt-2 border-t border-[var(--outline-variant)]/15 space-y-1.5">
-                  <div className="font-mono text-[9px] uppercase tracking-wider text-[var(--on-surface-variant)]">
-                    All Split Participants ({splitDetails.participants.length})
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--on-surface-variant)]">
+                    Participants ({splitDetails.participants.length})
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                     {splitDetails.participants.map((part, idx) => {
@@ -1527,10 +1596,10 @@ function ShareTransactionContent() {
                       return (
                         <div
                           key={`${part.userId}-${idx}`}
-                          className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 text-xs"
+                          className="flex items-center justify-between px-3 py-2 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 text-xs"
                         >
                           <div className="flex items-center gap-1.5 truncate pr-2">
-                            <span className="material-symbols-outlined text-[13px] text-[var(--primary)]">
+                            <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">
                               {part.isPayer ? 'stars' : 'person'}
                             </span>
                             <span className="font-medium text-[var(--on-surface)] truncate">
@@ -1549,35 +1618,31 @@ function ShareTransactionContent() {
             </div>
           )}
 
-          {/* Agreement Notes (Visible strictly to verified participants) */}
+          {/* Agreement Notes (Participants / Admin only) */}
           {isParticipant && (
             <div className="space-y-3">
-              <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
-                Agreement Notes &amp; Context
-              </h3>
+              <h2 className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                Agreement Notes
+              </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20">
-                  <div className="font-mono text-[10px] uppercase text-[var(--primary)] font-bold mb-1">
+                  <div className="text-[11px] uppercase text-[var(--primary)] font-bold mb-1">
                     Creator&apos;s Note
                   </div>
-                  <p className="text-xs text-[var(--on-surface)] whitespace-pre-wrap">
+                  <p className="text-xs text-[var(--on-surface)] whitespace-pre-wrap leading-relaxed">
                     {cleanCreatorNote || (
-                      <span className="italic text-[var(--on-surface-variant)]">
-                        No note added by creator.
-                      </span>
+                      <span className="italic text-[var(--on-surface-variant)]">No note added.</span>
                     )}
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20">
-                  <div className="font-mono text-[10px] uppercase text-[var(--secondary)] font-bold mb-1">
+                  <div className="text-[11px] uppercase text-[var(--secondary)] font-bold mb-1">
                     Counterparty&apos;s Note
                   </div>
-                  <p className="text-xs text-[var(--on-surface)] whitespace-pre-wrap">
+                  <p className="text-xs text-[var(--on-surface)] whitespace-pre-wrap leading-relaxed">
                     {debt.counterparty_notes || (
-                      <span className="italic text-[var(--on-surface-variant)]">
-                        No note added by counterparty.
-                      </span>
+                      <span className="italic text-[var(--on-surface-variant)]">No note added.</span>
                     )}
                   </p>
                 </div>
@@ -1588,23 +1653,23 @@ function ShareTransactionContent() {
           {/* Repayment History */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
-                Repayment History &amp; Receipts
-              </h3>
-              <span className="font-mono text-[10px] text-[var(--on-surface-variant)]">
+              <h2 className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                Repayment History
+              </h2>
+              <span className="text-xs text-[var(--on-surface-variant)]">
                 {payments.length} record(s)
               </span>
             </div>
 
             {payments.length === 0 ? (
-              <div className="p-4 rounded-xl border border-[var(--outline-variant)]/20 text-center font-mono text-xs text-[var(--on-surface-variant)]">
+              <div className="p-4 rounded-xl border border-[var(--outline-variant)]/20 text-center text-xs text-[var(--on-surface-variant)]">
                 No repayments recorded yet.
               </div>
             ) : (
               <div className="space-y-2">
                 {payments.map((p) => {
                   const isVerified = p.is_verified !== false;
-                  const cleanPaymentNote = getCleanDebtNotes(p.note || p.notes);
+                  const cleanPaymentNote = getCleanDebtNotes(p.note);
                   return (
                     <div
                       key={p.id}
@@ -1616,17 +1681,20 @@ function ShareTransactionContent() {
                             {formatCurrency(p.amount, debtCurrency)}
                           </span>
                           <span
-                            className={`px-2 py-0.5 rounded font-mono text-[9px] uppercase font-bold ${
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                               isVerified
-                                ? 'bg-emerald-500/10 text-emerald-500'
-                                : 'bg-amber-500/10 text-amber-500'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                             }`}
                           >
-                            {isVerified ? 'Verified' : 'Pending Verification'}
+                            {isVerified ? 'Verified' : 'Pending'}
                           </span>
                         </div>
-                        <div className="font-mono text-[10px] text-[var(--on-surface-variant)]">
-                          Paid on {new Date(p.created_at || p.paid_at).toLocaleString()}
+                        <div className="text-xs text-[var(--on-surface-variant)]">
+                          Paid on{' '}
+                          <span className="font-mono tabular-nums">
+                            {new Date(p.created_at).toLocaleString()}
+                          </span>
                         </div>
                         {isParticipant && cleanPaymentNote && (
                           <p className="text-xs text-[var(--on-surface)] italic">
@@ -1643,13 +1711,13 @@ function ShareTransactionContent() {
 
           {/* Chronological Audit Trail */}
           <div className="space-y-3">
-            <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
-              Chronological Audit Trail
-            </h3>
+            <h2 className="font-heading font-bold text-sm text-[var(--on-surface)]">
+              Activity Timeline
+            </h2>
 
             {activityLogs.length === 0 ? (
-              <div className="p-4 rounded-xl border border-[var(--outline-variant)]/20 text-center font-mono text-xs text-[var(--on-surface-variant)]">
-                No audit events logged yet.
+              <div className="p-4 rounded-xl border border-[var(--outline-variant)]/20 text-center text-xs text-[var(--on-surface-variant)]">
+                No activity events logged yet.
               </div>
             ) : (
               <div className="relative pl-6 space-y-4 before:content-[''] before:absolute before:left-2 before:top-2 before:bottom-2 before:w-0.5 before:bg-[var(--outline-variant)]/30">
@@ -1657,13 +1725,13 @@ function ShareTransactionContent() {
                   let dotColor = 'bg-[var(--outline)]';
                   let title = log.action;
                   const rawActor =
-                    (log.details as any)?.actorName ||
-                    (log.details as any)?.by_name ||
-                    'Participant';
-                  const actor =
-                    !isParticipant && rawActor.includes('@')
-                      ? maskEmailAddress(rawActor)
-                      : rawActor;
+                    typeof log.details?.actorName === 'string'
+                      ? log.details.actorName
+                      : typeof log.details?.by_name === 'string'
+                        ? log.details.by_name
+                        : 'Participant';
+                  const actor = !isParticipant ? formatSafeDisplayName(rawActor) : rawActor;
+                  const logNote = typeof log.details?.note === 'string' ? log.details.note : '';
 
                   if (log.action === 'payment_made') {
                     dotColor = 'bg-[var(--secondary)]';
@@ -1676,7 +1744,7 @@ function ShareTransactionContent() {
                     title = 'Repayment Verified by Lender';
                   } else if (log.action === 'payment_disputed') {
                     dotColor = 'bg-red-500';
-                    title = 'Repayment Disputed by Lender';
+                    title = 'Repayment Disputed';
                   } else if (log.action === 'creator_note_updated') {
                     dotColor = 'bg-[var(--primary)]';
                     title = 'Creator Note Updated';
@@ -1685,19 +1753,19 @@ function ShareTransactionContent() {
                     title = 'Counterparty Note Updated';
                   } else if (log.action === 'debt_created') {
                     dotColor = 'bg-[var(--primary)]';
-                    title = 'Debt Agreement Created';
+                    title = 'Agreement Created';
                   } else if (log.action === 'debt_pending_edited') {
                     dotColor = 'bg-amber-500';
                     title = 'Pending Agreement Edited';
                   } else if (log.action === 'debt_accepted') {
                     dotColor = 'bg-emerald-500';
-                    title = 'Agreement Accepted by Counterparty';
+                    title = 'Agreement Accepted';
                   } else if (log.action === 'debt_declined') {
                     dotColor = 'bg-red-500';
-                    title = 'Agreement Declined by Counterparty';
+                    title = 'Agreement Declined';
                   } else if (log.action === 'debt_settled') {
                     dotColor = 'bg-emerald-500';
-                    title = 'Debt Agreement Fully Settled';
+                    title = 'Agreement Settled';
                   } else if (log.action === 'global_share_enabled') {
                     dotColor = 'bg-[var(--outline)]';
                     title = `Public Link Enabled by ${actor}`;
@@ -1718,13 +1786,13 @@ function ShareTransactionContent() {
                         <div className="font-heading font-semibold text-xs text-[var(--on-surface)]">
                           {title}
                         </div>
-                        <div className="font-mono text-[10px] text-[var(--on-surface-variant)]">
+                        <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)]">
                           {new Date(log.created_at).toLocaleString()}
                         </div>
                       </div>
-                      {isParticipant && log.details && (log.details as any).note && (
-                        <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
-                          {(log.details as any).note}
+                      {isParticipant && logNote && (
+                        <p className="text-xs text-[var(--on-surface-variant)] mt-0.5 leading-relaxed">
+                          {logNote}
                         </p>
                       )}
                     </div>
@@ -1744,8 +1812,8 @@ export default function ShareTransactionPage() {
     <Suspense
       fallback={
         <div className="min-h-screen bg-[var(--surface)] flex items-center justify-center">
-          <div className="font-mono text-xs text-[var(--on-surface-variant)]">
-            Loading shared transaction...
+          <div className="text-sm text-[var(--on-surface-variant)]">
+            Loading shared receipt...
           </div>
         </div>
       }

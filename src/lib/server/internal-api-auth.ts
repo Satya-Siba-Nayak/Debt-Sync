@@ -1,5 +1,14 @@
 import { NextRequest } from 'next/server';
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /** Server-only secret for cron / internal routes (never NEXT_PUBLIC_). */
 export function getInternalApiSecret(): string | null {
   const secret =
@@ -13,10 +22,10 @@ export function isInternalApiAuthorized(request: NextRequest): boolean {
   if (!secret) return false;
 
   const authHeader = request.headers.get('authorization');
-  if (authHeader === `Bearer ${secret}`) return true;
+  if (authHeader && timingSafeEqualStr(authHeader, `Bearer ${secret}`)) return true;
 
   const headerSecret = request.headers.get('x-debtsync-internal-secret');
-  if (headerSecret === secret) return true;
+  if (headerSecret && timingSafeEqualStr(headerSecret, secret)) return true;
 
   return false;
 }

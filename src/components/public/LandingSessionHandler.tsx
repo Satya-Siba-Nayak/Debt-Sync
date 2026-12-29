@@ -1,10 +1,74 @@
 'use client';
 
-import React, { Suspense, useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { getCachedUserProfile } from '@/lib/utils/auth-session';
 import { createClient } from '@/lib/supabase/client';
+import type { CachedProfile } from '@/lib/utils/auth-session';
+
+export interface SharedSessionUser {
+  id: string;
+  email?: string;
+  user_metadata?: { full_name?: string };
+}
+
+// Module-level deduplicated promise so LandingSessionHandler, PublicNav, and LandingAuthCtas
+// share a single supabase.auth.getSession() request on landing/public page mount.
+let sharedSessionPromise: Promise<SharedSessionUser | null> | null = null;
+
+export function getSharedAuthSession(): Promise<SharedSessionUser | null> {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  if (!sharedSessionPromise) {
+    const supabase = createClient();
+    const promise: Promise<SharedSessionUser | null> = supabase.auth
+      .getSession()
+      .then((res: { data?: { session?: { user?: SharedSessionUser | null } | null } }) => {
+        const user = res?.data?.session?.user;
+        if (!user) return null;
+        return {
+          id: user.id,
+          email: user.email,
+          user_metadata: user.user_metadata,
+        };
+      })
+      .catch(() => null);
+
+    sharedSessionPromise = promise;
+
+    // Allow re-checking after 5 seconds if the user navigates back after signing in/out
+    setTimeout(() => {
+      sharedSessionPromise = null;
+    }, 5000);
+    return promise;
+  }
+  return sharedSessionPromise;
+}
+
+const emptySubscribe = () => () => {};
+
+function subscribeStorage(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('storage', callback);
+  return () => window.removeEventListener('storage', callback);
+}
+
+function getCachedProfileRawSnapshot(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return localStorage.getItem('debtsync_cached_profile');
+  } catch {
+    return null;
+  }
+}
+
+function getStoredPublicSiteSnapshot(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return sessionStorage.getItem('debtsync_viewing_public_site') === 'true';
+  } catch {
+    return false;
+  }
+}
 
 function LandingSessionBannerInner() {
   const router = useRouter();
@@ -14,8 +78,31 @@ function LandingSessionBannerInner() {
     searchParams.get('stay') === 'true' ||
     searchParams.get('preview') === 'true';
 
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [userProfile, setUserProfile] = useState<{ full_name?: string; email?: string } | null>(null);
+  const cachedProfileRaw = useSyncExternalStore(
+    subscribeStorage,
+    getCachedProfileRawSnapshot,
+    () => null
+  );
+  const cachedProfile = useMemo<CachedProfile | null>(() => {
+    if (!cachedProfileRaw) return null;
+    try {
+      return JSON.parse(cachedProfileRaw) as CachedProfile;
+    } catch {
+      return null;
+    }
+  }, [cachedProfileRaw]);
+
+  const storedPublicSite = useSyncExternalStore(
+    emptySubscribe,
+    getStoredPublicSiteSnapshot,
+    () => false
+  );
+  const isPublicSession = hasHomeParam || storedPublicSite;
+
+  const [sessionUser, setSessionUser] = useState<{ full_name?: string; email?: string } | null>(null);
+
+  const isLoggedIn = isPublicSession && Boolean(sessionUser || cachedProfile);
+  const userProfile = sessionUser || (cachedProfile ? { full_name: cachedProfile.full_name, email: cachedProfile.email } : null);
 
   useEffect(() => {
     if (hasHomeParam) {
@@ -27,45 +114,21 @@ function LandingSessionBannerInner() {
 
   useEffect(() => {
     let active = true;
-    const isPublicSession =
-      hasHomeParam ||
-      (typeof window !== 'undefined' && sessionStorage.getItem('debtsync_viewing_public_site') === 'true');
 
-    const cached = getCachedUserProfile();
-    if (cached) {
-      if (!isPublicSession) {
-        router.replace('/dash');
-        return;
-      }
-      Promise.resolve().then(() => {
-        if (active) {
-          setIsLoggedIn(true);
-          setUserProfile({ full_name: cached.full_name, email: cached.email });
-        }
-      });
+    if (cachedProfile && !isPublicSession) {
+      router.replace('/dash');
+      return;
     }
 
-    const supabase = createClient();
-    supabase.auth.getSession().then((res: {
-      data?: {
-        session?: {
-          user?: {
-            email?: string;
-            user_metadata?: { full_name?: string };
-          };
-        } | null;
-      };
-    }) => {
-      const session = res?.data?.session;
-      if (active && session?.user) {
+    getSharedAuthSession().then((user) => {
+      if (active && user) {
         if (!isPublicSession) {
           router.replace('/dash');
           return;
         }
-        setIsLoggedIn(true);
-        setUserProfile({
-          full_name: session.user.user_metadata?.full_name,
-          email: session.user.email,
+        setSessionUser({
+          full_name: user.user_metadata?.full_name,
+          email: user.email,
         });
       }
     });
@@ -73,7 +136,7 @@ function LandingSessionBannerInner() {
     return () => {
       active = false;
     };
-  }, [router, hasHomeParam]);
+  }, [router, isPublicSession, cachedProfile]);
 
   if (!isLoggedIn) return null;
 
@@ -84,21 +147,24 @@ function LandingSessionBannerInner() {
   };
 
   return (
-    <div className="bg-gradient-to-r from-[var(--primary)]/15 via-teal-500/10 to-transparent border-b border-[var(--primary)]/20 px-4 py-2 font-mono text-xs flex items-center justify-between gap-3 text-[var(--on-surface)]">
+    <div className="bg-gradient-to-r from-[var(--primary)]/15 via-teal-500/10 to-transparent border-b border-[var(--primary)]/20 px-4 py-2 text-xs flex items-center justify-between gap-3 text-[var(--on-surface)]">
       <div className="flex items-center gap-2 truncate">
         <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 animate-pulse" />
         <span className="truncate">
-          Signed in as <strong className="text-[var(--primary)]">{userProfile?.full_name || userProfile?.email || 'User'}</strong>
+          Signed in as{' '}
+          <strong className="text-[var(--primary)]">
+            {userProfile?.full_name || userProfile?.email || 'User'}
+          </strong>
         </span>
       </div>
       <Link
         href="/dash"
         rel="nofollow"
         onClick={clearPublicSession}
-        className="px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] font-bold shrink-0 hover:opacity-90 active:scale-95 transition-all flex items-center gap-1 text-[11px] shadow-xs cursor-pointer min-h-[32px]"
+        className="px-3.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] font-bold shrink-0 hover:opacity-90 active:scale-95 transition-all flex items-center gap-1 text-xs shadow-xs cursor-pointer min-h-[36px]"
       >
         <span>Open Dashboard</span>
-        <span className="material-symbols-outlined text-[14px]">arrow_forward</span>
+        <span className="material-symbols-outlined text-[15px]">arrow_forward</span>
       </Link>
     </div>
   );

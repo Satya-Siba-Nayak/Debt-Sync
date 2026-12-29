@@ -1,5 +1,4 @@
 import { SupabaseClient } from '@supabase/supabase-js';
-import { ERROR_CODES, formatErrorWithCode } from '@/lib/constants/error-codes';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
 
 export interface CooldownCheckResult {
@@ -22,13 +21,22 @@ interface CooldownCacheEntry {
 }
 
 const cooldownCache = new Map<string, CooldownCacheEntry>();
-const COOLDOWN_CACHE_TTL = 30 * 1000; // 30 seconds
+const COOLDOWN_CACHE_TTL = 30 * 1000;
+
+export function clearCooldownCache(): void {
+  cooldownCache.clear();
+}
 
 export function invalidateCooldownCache(targetUserId?: string): void {
-  if (targetUserId) {
-    cooldownCache.delete(targetUserId);
-  } else {
+  if (!targetUserId) {
     cooldownCache.clear();
+    return;
+  }
+  const suffix = `:${targetUserId}`;
+  for (const key of Array.from(cooldownCache.keys())) {
+    if (key.endsWith(suffix) || key === targetUserId) {
+      cooldownCache.delete(key);
+    }
   }
 }
 
@@ -46,27 +54,27 @@ export async function sendConnectRequestToUser(
 
     const { error } = await supabase
       .from('contact_requests')
-      .upsert({
-        sender_id: user.id,
-        receiver_id: targetUserId,
-        status: 'pending',
-      }, { onConflict: 'sender_id,receiver_id' });
+      .upsert(
+        {
+          sender_id: user.id,
+          receiver_id: targetUserId,
+          status: 'pending',
+        },
+        { onConflict: 'sender_id,receiver_id' }
+      );
 
     if (error) throw error;
     invalidateCooldownCache(targetUserId);
     return { success: true };
-  } catch (err: any) {
-    return { success: false, error: err.message || 'Failed to send connection request' };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to send connection request';
+    return { success: false, error: message };
   }
 }
 
 /**
  * Checks whether the current user is permitted to send a new debt or lending request
- * to the specified counterparty:
- * 1. If already in contacts or has active/settled history -> Allowed directly.
- * 2. If target user previously declined a debt from caller and they are not contacts:
- *    -> BLOCKED until target user accepts a connection request.
- * 3. If no previous declines (first interaction) -> Allowed directly without needing prior connection.
+ * to the specified counterparty. Cache is strictly scoped by `${currentUserId}:${targetUserId}`.
  */
 export async function checkDebtRequestCooldown(
   supabase: SupabaseClient,
@@ -74,28 +82,28 @@ export async function checkDebtRequestCooldown(
 ): Promise<CooldownCheckResult> {
   if (!targetUserId) return { allowed: true, declinedCount: 0, requiresConnection: false };
 
-  const cached = cooldownCache.get(targetUserId);
-  if (cached && Date.now() - cached.timestamp < COOLDOWN_CACHE_TTL) {
-    return cached.result;
-  }
-
-  const setAndReturn = (result: CooldownCheckResult): CooldownCheckResult => {
-    cooldownCache.set(targetUserId, { result, timestamp: Date.now() });
-    return result;
-  };
-
   try {
     const user = await getCurrentUserFast(supabase);
     if (!user || user.id === targetUserId) {
       return { allowed: true, declinedCount: 0, requiresConnection: false };
     }
 
+    const cacheKey = `${user.id}:${targetUserId}`;
+    const cached = cooldownCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < COOLDOWN_CACHE_TTL) {
+      return cached.result;
+    }
+
+    const setAndReturn = (result: CooldownCheckResult): CooldownCheckResult => {
+      cooldownCache.set(cacheKey, { result, timestamp: Date.now() });
+      return result;
+    };
+
     // 1. Try secure RPC function check_can_request_debt
     try {
-      const { data: rpcRes, error: rpcErr } = await supabase.rpc(
-        'check_can_request_debt',
-        { p_target_id: targetUserId }
-      );
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('check_can_request_debt', {
+        p_target_id: targetUserId,
+      });
 
       if (!rpcErr && rpcRes) {
         return setAndReturn({
@@ -109,12 +117,9 @@ export async function checkDebtRequestCooldown(
           message: rpcRes.message,
         });
       }
-    } catch (_) {
-      // Fall through to client query fallback
-    }
+    } catch {}
 
     // 2. Client query fallback
-    // Step A: Check if target is already in caller's contacts
     const { data: contactRow } = await supabase
       .from('contacts')
       .select('id')
@@ -123,14 +128,9 @@ export async function checkDebtRequestCooldown(
       .maybeSingle();
 
     if (contactRow) {
-      return setAndReturn({
-        allowed: true,
-        declinedCount: 0,
-        requiresConnection: false,
-      });
+      return setAndReturn({ allowed: true, declinedCount: 0, requiresConnection: false });
     }
 
-    // Step B: Check if they have ANY active or settled debts together
     const { data: activeOrSettled } = await supabase
       .from('debts')
       .select('id')
@@ -141,14 +141,9 @@ export async function checkDebtRequestCooldown(
       .limit(1);
 
     if (activeOrSettled && activeOrSettled.length > 0) {
-      return setAndReturn({
-        allowed: true,
-        declinedCount: 0,
-        requiresConnection: false,
-      });
+      return setAndReturn({ allowed: true, declinedCount: 0, requiresConnection: false });
     }
 
-    // Step C: Check if target user has declined ANY debt created by caller
     const { data: declinedDebts } = await supabase
       .from('debts')
       .select('id, created_at')
@@ -160,15 +155,16 @@ export async function checkDebtRequestCooldown(
       .order('created_at', { ascending: false });
 
     if (declinedDebts && declinedDebts.length > 0) {
-      // Check contact_requests table
-      const { data: reqRow } = await supabase
+      // Check contact_requests bidirectionally
+      const { data: reqRows } = await supabase
         .from('contact_requests')
-        .select('id, status')
-        .eq('sender_id', user.id)
-        .eq('receiver_id', targetUserId)
-        .maybeSingle();
+        .select('id, sender_id, receiver_id, status')
+        .or(
+          `and(sender_id.eq.${user.id},receiver_id.eq.${targetUserId}),and(sender_id.eq.${targetUserId},receiver_id.eq.${user.id})`
+        );
 
-      if (reqRow?.status === 'accepted') {
+      const acceptedReq = reqRows?.find((r) => r.status === 'accepted');
+      if (acceptedReq) {
         return setAndReturn({
           allowed: true,
           declinedCount: declinedDebts.length,
@@ -177,33 +173,48 @@ export async function checkDebtRequestCooldown(
         });
       }
 
-      if (reqRow?.status === 'pending') {
+      const outgoingReq = reqRows?.find((r) => r.sender_id === user.id);
+      const pendingIncoming = reqRows?.find((r) => r.sender_id === targetUserId && r.status === 'pending');
+
+      if (pendingIncoming) {
         return setAndReturn({
           allowed: false,
           declinedCount: declinedDebts.length,
           requiresConnection: true,
           contactRequestStatus: 'pending',
-          contactRequestId: reqRow.id,
+          contactRequestId: pendingIncoming.id,
+          reason: 'connect_pending',
+          code: 'ERR_CONNECT_REQUEST_PENDING',
+          message: 'This person has already sent you a connection request. Accept it in Notifications to continue.',
+        });
+      }
+
+      if (outgoingReq?.status === 'pending') {
+        return setAndReturn({
+          allowed: false,
+          declinedCount: declinedDebts.length,
+          requiresConnection: true,
+          contactRequestStatus: 'pending',
+          contactRequestId: outgoingReq.id,
           reason: 'connect_pending',
           code: 'ERR_CONNECT_REQUEST_PENDING',
           message: 'This person declined your previous request. Your connection request is currently pending their approval in Notifications.',
         });
       }
 
-      if (reqRow?.status === 'declined') {
+      if (outgoingReq?.status === 'declined') {
         return setAndReturn({
           allowed: false,
           declinedCount: declinedDebts.length,
           requiresConnection: true,
           contactRequestStatus: 'declined',
-          contactRequestId: reqRow.id,
+          contactRequestId: outgoingReq.id,
           reason: 'connect_declined',
           code: 'ERR_CONNECT_REQUEST_DECLINED',
           message: 'This person declined your transaction and declined to connect. To protect user privacy, you cannot send requests to them.',
         });
       }
 
-      // No contact request sent yet:
       return setAndReturn({
         allowed: false,
         declinedCount: declinedDebts.length,
@@ -215,12 +226,7 @@ export async function checkDebtRequestCooldown(
       });
     }
 
-    // Step D: First interaction! (No previous declines and no existing debts)
-    return setAndReturn({
-      allowed: true,
-      declinedCount: 0,
-      requiresConnection: false,
-    });
+    return setAndReturn({ allowed: true, declinedCount: 0, requiresConnection: false });
   } catch (err) {
     console.warn('Debt request permission check notice:', err);
     return { allowed: true, declinedCount: 0, requiresConnection: false };

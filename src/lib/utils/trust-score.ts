@@ -1,5 +1,6 @@
 'use client';
 
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { Debt, Payment } from '@/lib/types/database';
 import { isDebtPurgedByAdmin, round2 } from '@/lib/utils/interest';
 
@@ -589,7 +590,7 @@ function loadSessionTrustCache(): void {
         memoryTrustCache.set(uid, entry);
       }
     }
-  } catch (_) {}
+  } catch {}
 }
 
 function persistSessionTrustCache(): void {
@@ -600,7 +601,7 @@ function persistSessionTrustCache(): void {
       obj[uid] = entry;
     }
     sessionStorage.setItem(TRUST_CACHE_STORAGE_KEY, JSON.stringify(obj));
-  } catch (_) {}
+  } catch {}
 }
 
 export function getCachedServerTrustScore(userId?: string | null): TrustScoreBreakdown | null {
@@ -615,7 +616,15 @@ export function invalidateServerTrustCache(): void {
   if (typeof window === 'undefined') return;
   try {
     sessionStorage.removeItem(TRUST_CACHE_STORAGE_KEY);
-  } catch (_) {}
+    sessionStorage.removeItem('debtsync_trust_cache_v1');
+    sessionStorage.removeItem('debtsync_server_trust_scores_v2');
+    localStorage.removeItem('debtsync_trust_cache_v1');
+    localStorage.removeItem('debtsync_server_trust_scores_v2');
+  } catch {}
+}
+
+export function clearTrustScoreCache(): void {
+  invalidateServerTrustCache();
 }
 
 /**
@@ -623,7 +632,7 @@ export function invalidateServerTrustCache(): void {
  * Falls back to local calculation only if the RPC is unreachable.
  */
 export async function fetchServerTrustScore(
-  supabase: any,
+  supabase: SupabaseClient,
   userId: string,
   fallbackDebts: Debt[] = [],
   fallbackPayments: Payment[] = [],
@@ -644,7 +653,7 @@ export async function fetchServerTrustScore(
       persistSessionTrustCache();
       return breakdown;
     }
-  } catch (_) {}
+  } catch {}
 
   const cached = memoryTrustCache.get(userId);
   if (cached) return cached.breakdown;
@@ -657,7 +666,7 @@ export async function fetchServerTrustScore(
  * Ensures Directory, RecordDebtModal, and Admin views display identical global scores across all devices.
  */
 export async function fetchBatchServerTrustScores(
-  supabase: any,
+  supabase: SupabaseClient,
   userIds: string[],
   fallbackDebts: Debt[] = [],
   fallbackPayments: Payment[] = []
@@ -688,7 +697,7 @@ export async function fetchBatchServerTrustScores(
         return result;
       }
     }
-  } catch (_) {}
+  } catch {}
 
   // Fallback to cached or local calculation if offline
   for (const uid of uniqueIds) {

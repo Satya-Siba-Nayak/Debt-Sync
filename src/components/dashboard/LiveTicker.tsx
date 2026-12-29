@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useState, useRef } from 'react';
-import { formatCurrency } from '@/lib/utils/currency';
+import React, { useEffect, useRef } from 'react';
+import { CURRENCY_SYMBOLS, formatCurrency } from '@/lib/utils/currency';
 
 interface LiveTickerProps {
   totalInterestAccrued: number;
@@ -18,13 +18,17 @@ export function LiveTicker({
   lendingInterestTotal,
   borrowingInterestTotal,
 }: LiveTickerProps) {
+  const code = (currency || 'inr').toLowerCase();
+  const currencySymbol = CURRENCY_SYMBOLS[code] || `${code.toUpperCase()} `;
+  const numberLocale = code === 'inr' ? 'en-IN' : code === 'jpy' ? 'ja-JP' : code === 'krw' ? 'ko-KR' : 'en-US';
+
   // Financial rule: Sub-cent fractional interest (< 0.01) is strictly 0 in base ledger calculation
   const sanitizedBase = totalInterestAccrued < 0.01 ? 0 : totalInterestAccrued;
   const wholeRef = useRef<HTMLSpanElement | null>(null);
   const fracRef = useRef<HTMLSpanElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const initialBaseRef = useRef<number>(sanitizedBase);
-  const startTimeRef = useRef<number>(Date.now());
+  const startTimeRef = useRef<number>(0);
 
   useEffect(() => {
     const base = totalInterestAccrued < 0.01 ? 0 : totalInterestAccrued;
@@ -35,57 +39,93 @@ export function LiveTicker({
     const frac = (base - whole).toFixed(4).substring(2);
 
     if (wholeRef.current) {
-      wholeRef.current.textContent = whole.toLocaleString(currency === 'inr' ? 'en-IN' : 'en-US');
+      wholeRef.current.textContent = whole.toLocaleString(numberLocale);
     }
     if (fracRef.current) {
       fracRef.current.textContent = frac;
     }
-  }, [totalInterestAccrued, currency]);
+  }, [totalInterestAccrued, numberLocale]);
 
-  // High-performance continuous micro-accrual ticker without triggering React re-renders
+  // Continuous micro-accrual ticker that pauses cleanly when the tab is hidden
   useEffect(() => {
     if (dailyRate <= 0) {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
       return;
     }
 
     const ratePerMs = dailyRate / 86400000;
     let lastRenderMs = 0;
+    let isActive = true;
+
+    const renderFrame = () => {
+      const now = Date.now();
+      const elapsedMs = now - startTimeRef.current;
+      const currentVal = initialBaseRef.current + ratePerMs * elapsedMs;
+      const whole = Math.floor(currentVal);
+      const frac = (currentVal - whole).toFixed(4).substring(2);
+
+      if (wholeRef.current) {
+        wholeRef.current.textContent = whole.toLocaleString(numberLocale);
+      }
+      if (fracRef.current) {
+        fracRef.current.textContent = frac;
+      }
+    };
 
     const tick = () => {
+      if (!isActive || (typeof document !== 'undefined' && document.hidden)) {
+        animFrameRef.current = null;
+        return;
+      }
       const now = Date.now();
-      // Throttle DOM text updates to ~15-20fps max for optimal CPU/battery efficiency
       if (now - lastRenderMs >= 50) {
         lastRenderMs = now;
-        const elapsedMs = now - startTimeRef.current;
-        const currentVal = initialBaseRef.current + ratePerMs * elapsedMs;
-        const whole = Math.floor(currentVal);
-        const frac = (currentVal - whole).toFixed(4).substring(2);
-
-        if (wholeRef.current) {
-          wholeRef.current.textContent = whole.toLocaleString(currency === 'inr' ? 'en-IN' : 'en-US');
-        }
-        if (fracRef.current) {
-          fracRef.current.textContent = frac;
-        }
+        renderFrame();
       }
       animFrameRef.current = requestAnimationFrame(tick);
     };
 
-    animFrameRef.current = requestAnimationFrame(tick);
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined') return;
+      if (document.hidden) {
+        if (animFrameRef.current) {
+          cancelAnimationFrame(animFrameRef.current);
+          animFrameRef.current = null;
+        }
+      } else if (isActive) {
+        renderFrame();
+        if (!animFrameRef.current) {
+          animFrameRef.current = requestAnimationFrame(tick);
+        }
+      }
+    };
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      animFrameRef.current = requestAnimationFrame(tick);
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
-      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+      isActive = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
     };
-  }, [dailyRate, currency]);
+  }, [dailyRate, numberLocale]);
 
-  const initialWhole = Math.floor(sanitizedBase).toLocaleString(currency === 'inr' ? 'en-IN' : 'en-US');
+  const initialWhole = Math.floor(sanitizedBase).toLocaleString(numberLocale);
   const initialFrac = (sanitizedBase - Math.floor(sanitizedBase)).toFixed(4).substring(2);
   const monthlyRate = dailyRate * 30.4375;
 
   return (
-    <div className="bg-gradient-to-br from-[var(--primary)] to-[var(--primary-container)] rounded-2xl p-6 md:p-8 text-[var(--on-primary)] flex flex-col justify-between items-center relative overflow-hidden shadow-xl border border-[var(--primary-container)]/50 min-h-[400px]">
-      {/* Background radial dot grid */}
+    <div className="hero-accent-card rounded-2xl p-6 md:p-7 flex flex-col justify-between items-center relative overflow-hidden shadow-lg h-full min-h-[300px] lg:min-h-[360px]">
+      {/* Subtle radial dot texture */}
       <div
         className="absolute inset-0 opacity-10 pointer-events-none"
         style={{
@@ -96,82 +136,90 @@ export function LiveTicker({
 
       {/* Header */}
       <div className="flex items-center justify-between w-full z-10 gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 text-[var(--on-primary-container)] min-w-0">
+        <div className="flex items-center gap-1.5 text-teal-100 min-w-0">
           <span className="material-symbols-outlined text-[18px] shrink-0">timelapse</span>
-          <span className="font-mono text-xs uppercase tracking-wider font-semibold truncate">
+          <span className="text-xs uppercase tracking-wider font-semibold truncate">
             Interest Engine
           </span>
         </div>
 
         {dailyRate > 0 ? (
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-400/20 text-emerald-300 font-bold uppercase tracking-wider flex items-center gap-1 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-            Compounding
+          <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-400/20 text-emerald-200 border border-emerald-300/30 font-bold uppercase tracking-wider flex items-center gap-1.5 shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-ping" />
+            Live
           </span>
         ) : (
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-[var(--on-primary-container)] font-semibold shrink-0">
+          <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-white/15 text-teal-50 font-semibold shrink-0">
             Static
           </span>
         )}
       </div>
 
       {/* Main Counter Graphic */}
-      <div className="my-auto z-10 flex flex-col items-center text-center">
-        <span className="text-xs font-mono text-[var(--on-primary-container)] mb-1 uppercase tracking-wider">
+      <div className="my-8 z-10 flex flex-col items-center text-center">
+        <span className="text-xs font-medium text-teal-100/85 mb-2">
           Total Interest Accrued (Earned)
         </span>
 
-        <div className="font-mono text-4xl sm:text-5xl font-bold flex items-baseline tracking-tight">
-          <span className="mr-1 text-[var(--on-primary-container)] text-3xl">
-            {currency === 'inr' ? '₹' : currency.toUpperCase() + ' '}
-          </span>
-          <span ref={wholeRef} className="tabular-nums">
-            {initialWhole}
-          </span>
-          <span className="text-2xl text-[var(--on-primary-container)]/80">.</span>
-          <span ref={fracRef} className="text-2xl text-[var(--on-primary-container)]/80 font-semibold tabular-nums w-[48px] text-left">
+        <div className="font-mono tabular-nums text-4xl sm:text-5xl font-bold flex items-baseline tracking-tight text-white">
+          <span className="mr-1 text-teal-100/90 text-3xl">{currencySymbol}</span>
+          <span ref={wholeRef}>{initialWhole}</span>
+          <span className="text-2xl text-teal-100/80">.</span>
+          <span ref={fracRef} className="text-2xl text-teal-100/85 font-semibold w-[56px] text-left">
             {initialFrac}
           </span>
         </div>
 
         {/* Breakdown if both lent & borrowed exist */}
         {(lendingInterestTotal !== undefined || borrowingInterestTotal !== undefined) && (
-          <div className="flex items-center gap-4 mt-3 text-[11px] font-mono text-[var(--on-primary-container)]/90">
+          <div className="flex items-center justify-center flex-wrap gap-x-4 gap-y-1 mt-3 text-xs text-teal-100/90">
             {lendingInterestTotal !== undefined && (
-              <span>Earned: +{formatCurrency(lendingInterestTotal, currency, { showDecimals: true })}</span>
+              <span>
+                Earned:{' '}
+                <strong className="font-mono tabular-nums text-emerald-200">
+                  +{formatCurrency(lendingInterestTotal, code, { showDecimals: true })}
+                </strong>
+              </span>
             )}
             {borrowingInterestTotal !== undefined && borrowingInterestTotal > 0 && (
-              <span>Incurred: -{formatCurrency(borrowingInterestTotal, currency, { showDecimals: true })}</span>
+              <span>
+                Incurred:{' '}
+                <strong className="font-mono tabular-nums text-rose-200">
+                  -{formatCurrency(borrowingInterestTotal, code, { showDecimals: true })}
+                </strong>
+              </span>
             )}
           </div>
         )}
       </div>
 
       {/* Footer / Speed Ticker */}
-      <div className="z-10 w-full flex flex-col items-center gap-2">
+      <div className="z-10 w-full flex flex-col items-center gap-2.5">
         {dailyRate > 0 ? (
-          <div className="w-full bg-[var(--primary-container)]/80 px-4 py-2.5 rounded-xl border border-[var(--on-primary-container)]/20 flex flex-col items-center shadow-inner">
-            <div className="flex items-center justify-between w-full text-xs font-mono">
-              <span className="text-[var(--on-primary-container)]">Accrual Velocity</span>
-              <span className="font-bold text-emerald-300">
-                +{formatCurrency(dailyRate, currency, { showDecimals: true })} / day
+          <div className="w-full bg-black/20 px-4 py-3 rounded-xl border border-white/15 flex flex-col gap-1">
+            <div className="flex items-center justify-between w-full text-xs">
+              <span className="text-teal-100/85">Accrual rate</span>
+              <span className="font-mono tabular-nums font-bold text-emerald-200">
+                +{formatCurrency(dailyRate, code, { showDecimals: true })} / day
               </span>
             </div>
-            <div className="flex items-center justify-between w-full text-[11px] font-mono text-[var(--on-primary-container)]/75 mt-0.5">
-              <span>Monthly Run-rate</span>
-              <span>(+{formatCurrency(monthlyRate, currency)})</span>
+            <div className="flex items-center justify-between w-full text-xs text-teal-100/80">
+              <span>Monthly run-rate</span>
+              <span className="font-mono tabular-nums font-medium">
+                +{formatCurrency(monthlyRate, code)}
+              </span>
             </div>
           </div>
         ) : (
-          <div className="bg-[var(--primary-container)]/50 px-4 py-2 rounded-xl border border-[var(--on-primary-container)]/15 text-center w-full">
-            <p className="font-mono text-xs text-[var(--on-primary-container)]">
+          <div className="bg-black/20 px-4 py-2.5 rounded-xl border border-white/15 text-center w-full">
+            <p className="text-xs text-teal-50/90">
               All active loans are currently interest-free or settled.
             </p>
           </div>
         )}
 
-        <div className="flex items-center gap-1 text-[10px] font-mono text-[var(--on-primary-container)]/70">
-          <span className="material-symbols-outlined text-[13px]">calculate</span>
+        <div className="flex items-center gap-1.5 text-[11px] text-teal-100/75">
+          <span className="material-symbols-outlined text-[14px]">calculate</span>
           <span>Verified against peer agreement terms</span>
         </div>
       </div>

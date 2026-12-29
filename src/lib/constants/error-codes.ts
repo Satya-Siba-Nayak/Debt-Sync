@@ -56,8 +56,15 @@ export function formatErrorWithCode(message: string, code: string): string {
 /**
  * Parses raw error from Supabase Auth or network response into a clean message and standardized code.
  */
-export function parseAuthError(err: any): { message: string; code: string } {
-  const raw = err?.message || err?.error_description || String(err || '');
+export function parseAuthError(err: unknown): { message: string; code: string } {
+  const errObj =
+    err && typeof err === 'object'
+      ? (err as { message?: unknown; error_description?: unknown })
+      : null;
+  const raw =
+    (typeof errObj?.message === 'string' && errObj.message) ||
+    (typeof errObj?.error_description === 'string' && errObj.error_description) ||
+    String(err || '');
   const lower = raw.toLowerCase();
 
   // Supabase email send rate limit or free-tier throttle

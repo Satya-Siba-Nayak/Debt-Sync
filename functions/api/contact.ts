@@ -7,12 +7,48 @@ interface Env {
   DISCORD_BUG_WEBHOOK_URI?: string;
   DISCORD_WEBHOOK_URL?: string;
   DISCORD_WEBHOOK_URI?: string;
+  RESEND_API_KEY?: string;
+  RESEND_KEY?: string;
+  EMAIL_FROM?: string;
 }
 
-// Rate limit memory for Cloudflare Worker instance: 2 per 24 hours across IP, Device ID, and Email
 const rateLimitMap = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW = 24 * 60 * 60 * 1000;
 const MAX_INQUIRIES_PER_WINDOW = 2;
+
+const ALLOWED_EXACT_ORIGINS = new Set([
+  'https://debt-sync.satya-nayak.dev',
+  'https://debtsync.satya-nayak.dev',
+  'https://satya-nayak.dev',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+function isAllowedOriginHeader(headerVal: string): boolean {
+  if (!headerVal) return true;
+  try {
+    const parsed = new URL(headerVal);
+    if (ALLOWED_EXACT_ORIGINS.has(parsed.origin)) return true;
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'debt-sync.pages.dev' || /^[a-z0-9-]+\.debt-sync\.pages\.dev$/.test(parsed.hostname))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function sanitizeDiscordText(input: string, maxLen = 1800): string {
   const cleaned = input
@@ -27,7 +63,6 @@ function isMultiKeyRateLimited(keys: string[]): boolean {
   const now = Date.now();
   const validKeys = Array.from(new Set(keys.filter(Boolean)));
 
-  // 1. Check if ANY of the keys (IP, Device ID, Email, Cookie) has reached the 2/24h limit
   for (const key of validKeys) {
     const timestamps = (rateLimitMap.get(key) || []).filter((t) => now - t < RATE_LIMIT_WINDOW);
     if (timestamps.length >= MAX_INQUIRIES_PER_WINDOW) {
@@ -36,7 +71,6 @@ function isMultiKeyRateLimited(keys: string[]): boolean {
     }
   }
 
-  // 2. Record the attempt against all keys
   for (const key of validKeys) {
     const timestamps = (rateLimitMap.get(key) || []).filter((t) => now - t < RATE_LIMIT_WINDOW);
     timestamps.push(now);
@@ -48,16 +82,15 @@ function isMultiKeyRateLimited(keys: string[]): boolean {
 
 export const onRequestPost = async (context: { request: Request; env: Env }) => {
   try {
-    // Same-origin / Referer verification against external cross-site spam bots
     const origin = context.request.headers.get('origin') || '';
     const referer = context.request.headers.get('referer') || '';
-    if (origin && !origin.includes('satya-nayak.dev') && !origin.includes('pages.dev') && !origin.includes('localhost')) {
+    if (origin && !isAllowedOriginHeader(origin)) {
       return new Response(
         JSON.stringify({ success: false, error: 'Forbidden origin.' }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
       );
     }
-    if (!origin && referer && !referer.includes('satya-nayak.dev') && !referer.includes('pages.dev') && !referer.includes('localhost')) {
+    if (!origin && referer && !isAllowedOriginHeader(referer)) {
       return new Response(
         JSON.stringify({ success: false, error: 'Forbidden referer.' }),
         { status: 403, headers: { 'Content-Type': 'application/json' } }
@@ -65,12 +98,12 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
     }
 
     const body: Record<string, unknown> = await context.request.json().catch(() => ({}));
-    const fullName = body.fullName as string | undefined;
-    const email = body.email as string | undefined;
-    const phone = body.phone as string | undefined;
-    const category = body.category as string | undefined;
-    const message = body.message as string | undefined;
-    const optInCommunications = body.optInCommunications as boolean | undefined;
+    const fullName = typeof body.fullName === 'string' ? body.fullName : undefined;
+    const email = typeof body.email === 'string' ? body.email : undefined;
+    const phone = typeof body.phone === 'string' ? body.phone : undefined;
+    const category = typeof body.category === 'string' ? body.category : undefined;
+    const message = typeof body.message === 'string' ? body.message : undefined;
+    const optInCommunications = body.optInCommunications === true;
 
     if (!email?.trim() || !email.includes('@') || email.length > 254 || !message?.trim()) {
       return new Response(
@@ -93,7 +126,6 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       'anon';
     const cleanEmail = email.toLowerCase().trim();
 
-    // Parse HttpOnly quota cookie if present
     const cookieHeader = context.request.headers.get('cookie') || '';
     const cookieMatch = cookieHeader.match(/(?:^|;\s*)ds_contact_q=(\d+):(\d+)/);
     const now = Date.now();
@@ -109,7 +141,7 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
     }
 
     const webhookUrl = resolveDiscordWebhookUrl(context.env as Record<string, string | undefined>, 'contact');
-    const resendKey = (context.env as any).RESEND_API_KEY || (context.env as any).RESEND_KEY;
+    const resendKey = context.env.RESEND_API_KEY || context.env.RESEND_KEY;
     if (!webhookUrl && !resendKey) {
       return new Response(
         JSON.stringify({
@@ -146,7 +178,8 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
 
     const safeName = sanitizeDiscordText(fullName?.trim() || 'Website Visitor', 120);
     const safeEmail = sanitizeDiscordText(cleanEmail, 160);
-    const safePhone = phone?.trim() ? `\`${sanitizeDiscordText(phone.trim(), 40)}\`` : '_Not Provided (Email Only)_';
+    const safePhoneRaw = phone?.trim() || '';
+    const safePhone = safePhoneRaw ? `\`${sanitizeDiscordText(safePhoneRaw, 40)}\`` : '_Not Provided (Email Only)_';
     const safeMessage = sanitizeDiscordText(message.trim(), 1800);
 
     const fields = [
@@ -219,18 +252,18 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
             Authorization: `Bearer ${resendKey}`,
           },
           body: JSON.stringify({
-            from: (context.env as any).EMAIL_FROM || 'DebtSync Support <support@satya-nayak.dev>',
+            from: context.env.EMAIL_FROM || 'DebtSync Support <support@satya-nayak.dev>',
             to: ['support@satya-nayak.dev', 'contact@satya-nayak.dev'],
             subject: `[DebtSync Inquiry] ${categoryLabel} from ${safeName}`,
             html: `
               <div style="font-family: sans-serif; max-width: 600px; padding: 20px; color: #1e293b;">
                 <h2 style="color: #00818d;">New Website Inquiry Received</h2>
-                <p><strong>Name:</strong> ${safeName}</p>
-                <p><strong>Email:</strong> ${safeEmail}</p>
-                <p><strong>Phone:</strong> ${phone?.trim() || 'Not Provided'}</p>
-                <p><strong>Category:</strong> ${categoryLabel}</p>
+                <p><strong>Name:</strong> ${escapeHtml(safeName)}</p>
+                <p><strong>Email:</strong> ${escapeHtml(safeEmail)}</p>
+                <p><strong>Phone:</strong> ${escapeHtml(safePhoneRaw || 'Not Provided')}</p>
+                <p><strong>Category:</strong> ${escapeHtml(categoryLabel)}</p>
                 <div style="background-color: #f8fafc; padding: 15px; border-radius: 8px; border: 1px solid #e2e8f0; margin-top: 15px;">
-                  <p style="margin: 0; white-space: pre-wrap;">${message.trim()}</p>
+                  <p style="margin: 0; white-space: pre-wrap;">${escapeHtml(message.trim())}</p>
                 </div>
               </div>
             `,
@@ -257,7 +290,7 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
 
     const nextCookieVal = `${cookieCount + 1}:${cookieWindowStart}`;
     return new Response(
-      JSON.stringify({ success: true, message: 'Inquiry successfully delivered to Discord.' }),
+      JSON.stringify({ success: true, message: 'Inquiry successfully delivered.' }),
       {
         status: 200,
         headers: {
@@ -266,12 +299,11 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
         },
       }
     );
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'An error occurred while submitting inquiry.';
+  } catch (err) {
     console.error('[Cloudflare Contact Route] Submission error:', err);
-    return new Response(JSON.stringify({ success: false, error: message }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return new Response(
+      JSON.stringify({ success: false, error: 'An error occurred while submitting inquiry.' }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    );
   }
 };

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
 interface ModalProps {
@@ -12,6 +12,38 @@ interface ModalProps {
   maxWidth?: string;
 }
 
+// Module-level ref-count so nested modals don't prematurely unlock scrolling
+let activeModalLockCount = 0;
+let savedBodyOverflow = '';
+let savedDashboardOverflow = '';
+
+function lockModalScroll() {
+  if (typeof document === 'undefined') return;
+  if (activeModalLockCount === 0) {
+    savedBodyOverflow = document.body.style.overflow;
+    const container = document.getElementById('dashboard-scroll-container');
+    savedDashboardOverflow = container ? container.style.overflow : '';
+    document.body.style.overflow = 'hidden';
+    if (container) container.style.overflow = 'hidden';
+  }
+  activeModalLockCount += 1;
+}
+
+function unlockModalScroll() {
+  if (typeof document === 'undefined') return;
+  activeModalLockCount = Math.max(0, activeModalLockCount - 1);
+  if (activeModalLockCount === 0) {
+    document.body.style.overflow = savedBodyOverflow;
+    const container = document.getElementById('dashboard-scroll-container');
+    if (container) container.style.overflow = savedDashboardOverflow;
+  }
+}
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const emptySubscribe = () => () => {};
+
 export function Modal({
   isOpen,
   onClose,
@@ -20,18 +52,17 @@ export function Modal({
   children,
   maxWidth = 'max-w-xl',
 }: ModalProps) {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const prevIsOpenRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   // ONLY reset scroll position on the initial opening transition
   useEffect(() => {
@@ -44,20 +75,56 @@ export function Modal({
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !mounted) return;
+
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    lockModalScroll();
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+        ).filter((el) => el.offsetParent !== null);
+
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (e.shiftKey) {
+          if (!active || !dialogRef.current.contains(active) || active === first) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || !dialogRef.current.contains(active) || active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
 
-    document.body.style.overflow = 'hidden';
     window.addEventListener('keydown', handleKeyDown);
 
     return () => {
-      document.body.style.overflow = 'unset';
       window.removeEventListener('keydown', handleKeyDown);
+      unlockModalScroll();
+      try {
+        if (previousFocusRef.current && document.body.contains(previousFocusRef.current)) {
+          previousFocusRef.current.focus();
+        }
+      } catch {}
     };
-  }, [isOpen]);
+  }, [isOpen, mounted]);
 
   if (!isOpen || !mounted) return null;
 
@@ -72,9 +139,11 @@ export function Modal({
 
       {/* Modal Dialog Sheet */}
       <div
+        ref={dialogRef}
         className={`relative z-10 w-full ${maxWidth} bg-[var(--surface-container-lowest)] rounded-t-3xl sm:rounded-2xl border-t sm:border border-[var(--outline-variant)]/40 shadow-2xl flex flex-col max-h-[92dvh] sm:max-h-[88vh] overflow-hidden modal-animate-in sm:my-auto transition-all`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         {/* Fixed Header: Pull Handle (mobile) + Title + Subtitle + Close Button */}
         <div className="shrink-0 p-4 sm:p-6 pb-3 border-b border-[var(--outline-variant)]/20 bg-[var(--surface-container-lowest)]">
@@ -83,7 +152,10 @@ export function Modal({
 
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 pr-2">
-              <h2 className="text-base sm:text-xl font-heading font-bold text-[var(--on-surface)] leading-snug truncate">
+              <h2
+                id={titleId}
+                className="text-base sm:text-xl font-heading font-bold text-[var(--on-surface)] leading-snug truncate"
+              >
                 {title}
               </h2>
               {subtitle && (
@@ -93,11 +165,12 @@ export function Modal({
               )}
             </div>
             <button
+              type="button"
               onClick={onClose}
-              className="w-9 h-9 shrink-0 rounded-xl bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-all cursor-pointer active:scale-90"
+              className="w-11 h-11 shrink-0 rounded-xl bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-all cursor-pointer active:scale-90"
               aria-label="Close dialog"
             >
-              <span className="material-symbols-outlined text-[18px]">close</span>
+              <span className="material-symbols-outlined text-[20px]">close</span>
             </button>
           </div>
         </div>

@@ -17,7 +17,7 @@ const SIZE_MAP = {
   xl: 'w-20 h-20 text-2xl rounded-3xl',
 };
 
-// Curated stylish avatar presets that look stunning on both dark and light modes
+// Curated stylish avatar presets that look sharp on both dark and light modes
 export const AVATAR_PRESETS = [
   // Robot / Tech presets (Bottts)
   { id: 'preset-1', label: 'Teal Bot', url: 'https://api.dicebear.com/7.x/bottts/svg?seed=DebtSyncTeal' },
@@ -62,16 +62,18 @@ export function Avatar({
   size = 'md',
   className = '',
 }: AvatarProps) {
-  const [hasError, setHasError] = useState(false);
+  const [erroredSrc, setErroredSrc] = useState<string | null>(null);
+  const hasError = Boolean(src && erroredSrc === src);
 
-  const initials = name
-    .trim()
-    .split(' ')
-    .filter(Boolean)
-    .map((n) => n[0])
-    .join('')
-    .substring(0, 2)
-    .toUpperCase() || 'U';
+  const initials =
+    name
+      .trim()
+      .split(' ')
+      .filter(Boolean)
+      .map((n) => n[0])
+      .join('')
+      .substring(0, 2)
+      .toUpperCase() || 'U';
 
   const sizeClass = SIZE_MAP[size] || SIZE_MAP.md;
 
@@ -80,10 +82,11 @@ export function Avatar({
       <div
         className={`relative overflow-hidden bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 shrink-0 shadow-sm flex items-center justify-center ${sizeClass} ${className}`}
       >
+        {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={src}
           alt={name}
-          onError={() => setHasError(true)}
+          onError={() => setErroredSrc(src)}
           className="w-full h-full object-cover select-none"
           loading="lazy"
         />
@@ -91,7 +94,6 @@ export function Avatar({
     );
   }
 
-  // Fallback initial badge with high-contrast Stitch styling
   return (
     <div
       className={`shrink-0 flex items-center justify-center font-heading font-bold text-[var(--primary)] dark:text-[var(--primary-fixed-dim)] bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/20 shadow-inner select-none ${sizeClass} ${className}`}

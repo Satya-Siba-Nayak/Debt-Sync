@@ -47,26 +47,60 @@ export function TopBar({
   const pathname = usePathname();
 
   const resolvedHeader = React.useMemo(() => {
-    if (title) return { heading: title, subtitle: 'Bilateral P2P Financial Ledger', icon: 'space_dashboard' };
+    if (title) {
+      return {
+        heading: title,
+        subtitle: 'Shared loans, expenses & verified repayments',
+        icon: 'space_dashboard',
+      };
+    }
     if (pathname?.startsWith('/admin')) {
-      return { heading: 'Admin Observatory', subtitle: 'Platform telemetry, user governance & live ledgers', icon: 'shield_person' };
+      return {
+        heading: 'Admin Observatory',
+        subtitle: 'Platform health, user management & live ledgers',
+        icon: 'shield_person',
+      };
     }
     if (pathname?.startsWith('/directory/detail')) {
-      return { heading: 'Person Ledger & Settlement', subtitle: 'Bilateral agreement history, repayments & direct settlement', icon: 'menu_book' };
+      return {
+        heading: 'Friend Ledger & Settle',
+        subtitle: 'Shared balance, loan history & 1-tap settlement',
+        icon: 'menu_book',
+      };
     }
     if (pathname?.startsWith('/directory')) {
-      return { heading: 'People Directory', subtitle: 'Contacts, trust scores & net balances', icon: 'group' };
+      return {
+        heading: 'People',
+        subtitle: 'Friends, balances & trust scores',
+        icon: 'group',
+      };
     }
     if (pathname?.startsWith('/transactions')) {
-      return { heading: 'All Transactions', subtitle: 'Complete history of lent, borrowed, pending & settled records', icon: 'receipt_long' };
+      return {
+        heading: 'Transactions',
+        subtitle: 'History of lent, borrowed, pending & settled records',
+        icon: 'receipt_long',
+      };
     }
     if (pathname?.startsWith('/analytics')) {
-      return { heading: 'Analytics & Insights', subtitle: 'Portfolio yield, repayment velocity & maturity breakdown', icon: 'monitoring' };
+      return {
+        heading: 'Analytics',
+        subtitle: 'Repayment speed, interest earned & cashflow trends',
+        icon: 'monitoring',
+      };
     }
     if (pathname?.startsWith('/settings')) {
-      return { heading: 'Settings & Preferences', subtitle: 'Profile identity, UPI settlement ID & notification controls', icon: 'tune' };
+      return {
+        heading: 'Settings',
+        subtitle: 'Profile, UPI payment ID & alert preferences',
+        icon: 'tune',
+      };
     }
-    return { heading: 'Home Overview', subtitle: 'Your net balances, active obligations & quick actions', icon: 'space_dashboard' };
+    return {
+      heading: 'Home',
+      subtitle: 'Your balances, pending approvals & activity',
+      icon: 'space_dashboard',
+    };
   }, [title, pathname]);
 
   // Close dropdown on outside click or escape
@@ -128,23 +162,23 @@ export function TopBar({
   return (
     <>
       {/* Mobile Header (True Edge-to-Edge with Safe Areas) */}
-      <header className="bg-[var(--surface)]/95 w-full sticky top-0 z-30 md:hidden border-b border-[var(--outline-variant)]/30 backdrop-blur-md pt-[env(safe-area-inset-top,0px)] pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] transition-colors">
+      <header className="bg-[var(--surface)]/95 w-full sticky top-0 z-30 md:hidden border-b border-[var(--outline-variant)]/30 backdrop-blur-md pt-[env(safe-area-inset-top,0px)] pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.5rem,env(safe-area-inset-right,0px))] transition-colors">
         <div className="flex justify-between items-center w-full h-14 min-w-0">
-          <div className="flex items-center gap-2 min-w-0 pr-2">
-            <BrandLogo size="sm" showTagline={false} href="/dash" />
+          <div className="flex items-center gap-2 min-w-0 pr-1">
+            <BrandLogo size="sm" showTagline={false} href={inAdminMode ? '/admin' : '/dash'} />
             {inAdminMode && (
-              <span className="px-1.5 py-0.5 rounded-md text-[9px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] shrink-0">
+              <span className="px-1.5 py-0.5 rounded-md text-[9px] font-bold tracking-wide bg-[var(--primary)]/15 text-[var(--primary)] shrink-0">
                 ADMIN
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          <div className="flex items-center shrink-0">
             <NotificationCenter />
             <ThemeToggle compact />
             <Link
               href="/settings"
-              className={`w-9 h-9 flex items-center justify-center rounded-xl transition-colors shrink-0 ${
+              className={`w-11 h-11 flex items-center justify-center rounded-xl transition-colors shrink-0 ${
                 pathname?.startsWith('/settings')
                   ? 'bg-[var(--primary)]/15 text-[var(--primary)]'
                   : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-high)]/60'
@@ -158,12 +192,18 @@ export function TopBar({
               ref={triggerMobileRef}
               type="button"
               onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-              className="w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center rounded-full cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-95 transition-transform"
+              className="w-11 h-11 flex items-center justify-center rounded-full cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-95 transition-transform"
               title="Profile menu"
               aria-label="Open profile menu"
+              aria-haspopup="menu"
               aria-expanded={isDropdownOpen}
             >
-              <Avatar src={avatarUrl} name={userName || userEmail} size="sm" className="rounded-full ring-2 ring-[var(--outline-variant)]/30" />
+              <Avatar
+                src={avatarUrl}
+                name={userName || userEmail}
+                size="sm"
+                className="rounded-full ring-2 ring-[var(--outline-variant)]/30"
+              />
             </button>
           </div>
         </div>
@@ -181,7 +221,7 @@ export function TopBar({
             <h1 className="font-heading text-xl font-bold text-[var(--on-surface)] truncate leading-tight">
               {resolvedHeader.heading}
             </h1>
-            <p className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+            <p className="text-xs text-[var(--on-surface-variant)] truncate">
               {resolvedHeader.subtitle}
             </p>
           </div>
@@ -194,7 +234,10 @@ export function TopBar({
             ref={triggerDesktopRef}
             type="button"
             onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-            className="flex items-center gap-2.5 pl-2 border-l border-[var(--outline-variant)]/20 group cursor-pointer focus:outline-none"
+            aria-haspopup="menu"
+            aria-expanded={isDropdownOpen}
+            aria-label="Open profile and settings menu"
+            className="flex items-center gap-2.5 pl-3 pr-1 py-1 rounded-xl border-l border-[var(--outline-variant)]/20 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40"
             title="Profile & Settings menu"
           >
             <Avatar
@@ -204,7 +247,7 @@ export function TopBar({
               className="rounded-full group-hover:ring-2 ring-[var(--primary)]/30 transition-all shadow-sm"
             />
             {userName && (
-              <span className="font-mono text-xs font-semibold text-[var(--on-surface)] group-hover:text-[var(--primary)] transition-colors max-w-[140px] truncate">
+              <span className="text-xs font-semibold text-[var(--on-surface)] group-hover:text-[var(--primary)] transition-colors max-w-[140px] truncate">
                 {userName}
               </span>
             )}
@@ -229,49 +272,52 @@ export function TopBar({
               <p className="font-heading text-sm font-bold text-[var(--on-surface)] truncate">
                 {userName || 'User'}
               </p>
-              <p className="font-mono text-[11px] text-[var(--on-surface-variant)] truncate">
+              <p className="text-xs text-[var(--on-surface-variant)] truncate">
                 {userEmail}
               </p>
             </div>
           </div>
 
-          {/* Account Settings (single entry point) */}
+          {/* Account Settings */}
           <div className="pb-2.5 border-b border-[var(--outline-variant)]/20">
             <Link
               href="/settings"
               onClick={() => setIsDropdownOpen(false)}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/25 font-mono text-xs font-bold text-[var(--on-surface)] transition-colors"
+              className="w-full flex items-center justify-between px-3 min-h-[44px] rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/25 text-xs font-bold text-[var(--on-surface)] transition-colors"
               role="menuitem"
             >
               <span className="flex items-center gap-2">
-                <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">manage_accounts</span>
+                <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
+                  manage_accounts
+                </span>
                 <span>Settings, UPI &amp; Profile</span>
               </span>
-              <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">chevron_right</span>
+              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
+                chevron_right
+              </span>
             </Link>
           </div>
 
           {/* Quick Avatar Switcher */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="font-mono text-[10px] text-[var(--outline)] uppercase tracking-wider font-semibold">
-                Quick Avatar Switcher
+              <span className="text-[11px] text-[var(--outline)] uppercase tracking-wider font-semibold">
+                Quick Avatar
               </span>
               <Link
                 href="/settings"
                 onClick={() => setIsDropdownOpen(false)}
-                className="text-[10px] font-mono text-[var(--primary)] hover:underline flex items-center gap-0.5"
+                className="text-[11px] font-semibold text-[var(--primary)] hover:underline flex items-center gap-0.5"
               >
                 <span>Custom Photo</span>
-                <span className="material-symbols-outlined text-[12px]">chevron_right</span>
+                <span className="material-symbols-outlined text-[13px]">chevron_right</span>
               </Link>
             </div>
 
-            {/* Recent Custom Photos (Max 2) */}
             {recentCustomAvatars && recentCustomAvatars.length > 0 && (
               <div>
-                <span className="font-mono text-[10px] text-[var(--on-surface-variant)] block mb-1">
-                  Your recent custom photos:
+                <span className="text-[11px] text-[var(--on-surface-variant)] block mb-1">
+                  Recent photos
                 </span>
                 <div className="flex items-center gap-2">
                   {recentCustomAvatars.map((url, idx) => (
@@ -279,7 +325,8 @@ export function TopBar({
                       key={url}
                       type="button"
                       onClick={() => handleSelectAvatar(url)}
-                      className={`relative w-8 h-8 rounded-xl overflow-hidden border-2 transition-transform hover:scale-105 shrink-0 cursor-pointer shadow-2xs ${
+                      aria-label={`Use custom photo ${idx + 1}`}
+                      className={`relative w-9 h-9 rounded-xl overflow-hidden border-2 transition-transform hover:scale-105 shrink-0 cursor-pointer shadow-2xs ${
                         avatarUrl === url
                           ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/30 scale-105'
                           : 'border-transparent opacity-80 hover:opacity-100'
@@ -290,7 +337,9 @@ export function TopBar({
                       <img src={url} alt={`Custom ${idx + 1}`} className="w-full h-full object-cover pointer-events-none" />
                       {avatarUrl === url && (
                         <div className="absolute inset-0 bg-[var(--primary)]/25 flex items-center justify-center">
-                          <span className="material-symbols-outlined text-[13px] text-white font-bold drop-shadow">check</span>
+                          <span className="material-symbols-outlined text-[13px] text-white font-bold drop-shadow">
+                            check
+                          </span>
                         </div>
                       )}
                     </button>
@@ -299,10 +348,9 @@ export function TopBar({
               </div>
             )}
 
-            {/* Featured Presets */}
             <div>
-              <span className="font-mono text-[10px] text-[var(--on-surface-variant)] block mb-1">
-                Presets:
+              <span className="text-[11px] text-[var(--on-surface-variant)] block mb-1">
+                Presets
               </span>
               <div className="flex items-center gap-2">
                 {AVATAR_PRESETS.slice(0, 5).map((preset) => (
@@ -310,7 +358,8 @@ export function TopBar({
                     key={preset.id}
                     type="button"
                     onClick={() => handleSelectAvatar(preset.url)}
-                    className={`relative w-8 h-8 rounded-xl overflow-hidden border-2 transition-transform hover:scale-105 shrink-0 cursor-pointer shadow-2xs ${
+                    aria-label={`Select ${preset.label} avatar`}
+                    className={`relative w-9 h-9 rounded-xl overflow-hidden border-2 transition-transform hover:scale-105 shrink-0 cursor-pointer shadow-2xs ${
                       avatarUrl === preset.url
                         ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/30 scale-105'
                         : 'border-transparent opacity-80 hover:opacity-100'
@@ -321,7 +370,9 @@ export function TopBar({
                     <img src={preset.url} alt={preset.label} className="w-full h-full object-cover pointer-events-none" />
                     {avatarUrl === preset.url && (
                       <div className="absolute inset-0 bg-[var(--primary)]/25 flex items-center justify-center">
-                        <span className="material-symbols-outlined text-[13px] text-white font-bold drop-shadow">check</span>
+                        <span className="material-symbols-outlined text-[13px] text-white font-bold drop-shadow">
+                          check
+                        </span>
                       </div>
                     )}
                   </button>
@@ -331,23 +382,27 @@ export function TopBar({
           </div>
 
           {/* Menu Actions */}
-          <div className="pt-2 border-t border-[var(--outline-variant)]/20 space-y-1">
+          <div className="pt-2 border-t border-[var(--outline-variant)]/20 space-y-1.5">
             {effectiveIsAdmin && (
               <div className="md:hidden p-2 mb-1 rounded-xl bg-[var(--surface-container)]/60 border border-[var(--outline-variant)]/20 space-y-2">
                 <div className="flex items-center justify-between px-0.5">
-                  <span className="font-mono text-[10px] text-[var(--outline)] uppercase tracking-wider font-semibold">
+                  <span className="text-[11px] text-[var(--outline)] uppercase tracking-wider font-semibold">
                     View Mode
                   </span>
                   <Link
                     href="/admin"
                     onClick={() => setIsDropdownOpen(false)}
-                    className="text-[10px] font-mono font-bold text-[var(--primary)] hover:underline flex items-center gap-0.5"
+                    className="text-[11px] font-bold text-[var(--primary)] hover:underline flex items-center gap-0.5"
                   >
-                    <span className="material-symbols-outlined text-[13px]">shield_person</span>
+                    <span className="material-symbols-outlined text-[14px]">shield_person</span>
                     <span>Observatory</span>
                   </Link>
                 </div>
-                <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[var(--surface-container-high)]/60" role="radiogroup" aria-label="View mode">
+                <div
+                  className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[var(--surface-container-high)]/60"
+                  role="radiogroup"
+                  aria-label="View mode"
+                >
                   {(['user', 'admin'] as const).map((mode) => (
                     <button
                       key={mode}
@@ -358,13 +413,13 @@ export function TopBar({
                         if (viewMode !== mode) handleToggleMode();
                         setIsDropdownOpen(false);
                       }}
-                      className={`min-h-[36px] rounded-md font-mono text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                      className={`min-h-[40px] rounded-md text-xs font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
                         viewMode === mode
                           ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-sm'
                           : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
                       }`}
                     >
-                      <span className="material-symbols-outlined text-[14px]">
+                      <span className="material-symbols-outlined text-[15px]">
                         {mode === 'admin' ? 'admin_panel_settings' : 'person'}
                       </span>
                       <span>{mode === 'admin' ? 'Admin' : 'User'}</span>
@@ -374,16 +429,16 @@ export function TopBar({
               </div>
             )}
 
-            {/* About & Report — mobile only (desktop sidebar already provides these) */}
+            {/* About & Report — mobile only */}
             <div className="md:hidden grid grid-cols-2 gap-1.5 my-0.5">
               <Link
                 href="/?home=true"
                 onClick={() => setIsDropdownOpen(false)}
-                className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg font-mono text-[11px] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/20 transition-all text-center min-h-[34px]"
+                className="flex items-center justify-center gap-1.5 px-2 min-h-[44px] rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 transition-all text-center"
                 role="menuitem"
                 title="About DebtSync"
               >
-                <span className="material-symbols-outlined text-[14px]">public</span>
+                <span className="material-symbols-outlined text-[15px]">public</span>
                 <span>About</span>
               </Link>
               <button
@@ -392,18 +447,19 @@ export function TopBar({
                   setIsDropdownOpen(false);
                   window.dispatchEvent(new CustomEvent('debtsync:open_bug_report'));
                 }}
-                className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg font-mono text-[11px] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/20 transition-all cursor-pointer text-center min-h-[34px]"
+                className="flex items-center justify-center gap-1.5 px-2 min-h-[44px] rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 transition-all cursor-pointer text-center"
                 role="menuitem"
                 title="Report Issue / Feedback"
               >
-                <span className="material-symbols-outlined text-[14px]">warning</span>
+                <span className="material-symbols-outlined text-[15px]">feedback</span>
                 <span>Report</span>
               </button>
             </div>
+
             <button
               type="button"
               onClick={handleSignOut}
-              className="w-full flex items-center gap-2.5 px-2.5 min-h-[44px] md:min-h-[36px] rounded-xl font-mono text-xs text-[var(--error)] hover:bg-red-500/10 transition-colors cursor-pointer text-left"
+              className="w-full flex items-center gap-2.5 px-3 min-h-[44px] md:min-h-[40px] rounded-xl text-xs font-semibold text-[var(--error)] hover:bg-red-500/10 transition-colors cursor-pointer text-left"
               role="menuitem"
             >
               <span className="material-symbols-outlined text-[18px]">logout</span>
@@ -415,4 +471,3 @@ export function TopBar({
     </>
   );
 }
-

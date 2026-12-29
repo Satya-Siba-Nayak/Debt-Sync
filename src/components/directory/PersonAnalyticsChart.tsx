@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Chart, registerables } from 'chart.js';
 import { Debt, Payment } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
@@ -34,7 +34,16 @@ export function PersonAnalyticsChart({
     return () => window.removeEventListener('debtsync:theme_change', handleThemeChange);
   }, []);
 
-  const chartData = generatePersonGrowthData(debts, payments, currentUserId, projDays);
+  const chartData = useMemo(
+    () => generatePersonGrowthData(debts, payments, currentUserId, projDays),
+    [debts, payments, currentUserId, projDays]
+  );
+
+  const chartAriaLabel = useMemo(
+    () =>
+      `Ledger balance history, cumulative repayments, and ${projDays}-day compounding projection with ${personName} in ${currency.toUpperCase()}`,
+    [projDays, personName, currency]
+  );
 
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -47,15 +56,15 @@ export function PersonAnalyticsChart({
     }
 
     const isDark = document.documentElement.classList.contains('dark');
-    const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
-    const textColor = isDark ? '#9198a1' : '#6f797a';
-    const tooltipBg = isDark ? '#1c2128' : '#ffffff';
-    const tooltipText = isDark ? '#e6edf3' : '#131c28';
-    const tooltipBorder = isDark ? '#30363d' : '#bfc8c9';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.06)';
+    const textColor = isDark ? '#94a3b8' : '#475569';
+    const tooltipBg = isDark ? '#171f29' : '#ffffff';
+    const tooltipText = isDark ? '#f1f5f9' : '#0f172a';
+    const tooltipBorder = isDark ? '#2c384a' : '#cbd5e1';
 
     const gradBalance = ctx.createLinearGradient(0, 0, 0, 240);
-    gradBalance.addColorStop(0, isDark ? 'rgba(56, 217, 217, 0.35)' : 'rgba(0, 67, 73, 0.25)');
-    gradBalance.addColorStop(1, 'rgba(56, 217, 217, 0.0)');
+    gradBalance.addColorStop(0, isDark ? 'rgba(45, 212, 191, 0.30)' : 'rgba(15, 118, 110, 0.22)');
+    gradBalance.addColorStop(1, 'rgba(45, 212, 191, 0.0)');
 
     chartInstanceRef.current = new Chart(ctx, {
       type: 'line',
@@ -65,20 +74,20 @@ export function PersonAnalyticsChart({
           {
             label: 'Net Balance (Historical)',
             data: chartData.historicalBalance,
-            borderColor: isDark ? '#38d9d9' : '#004349',
+            borderColor: isDark ? '#2dd4bf' : '#0f766e',
             backgroundColor: gradBalance,
             fill: true,
             borderWidth: 2.5,
             tension: 0.3,
             pointRadius: 0,
             pointHoverRadius: 5,
-            pointHoverBackgroundColor: isDark ? '#38d9d9' : '#004349',
+            pointHoverBackgroundColor: isDark ? '#2dd4bf' : '#0f766e',
             spanGaps: false,
           },
           {
             label: 'Net Balance (Projected)',
             data: chartData.projectedBalance,
-            borderColor: isDark ? '#38d9d9' : '#004349',
+            borderColor: isDark ? '#2dd4bf' : '#0f766e',
             borderDash: [5, 4],
             borderWidth: 2,
             fill: false,
@@ -90,7 +99,7 @@ export function PersonAnalyticsChart({
           {
             label: 'Total Repaid',
             data: chartData.cumulativeRepayments,
-            borderColor: isDark ? '#34d399' : '#006a69',
+            borderColor: isDark ? '#34d399' : '#059669',
             borderWidth: 2,
             fill: false,
             tension: 0.2,
@@ -117,8 +126,8 @@ export function PersonAnalyticsChart({
             borderWidth: 1,
             padding: 10,
             boxPadding: 4,
-            bodyFont: { family: 'JetBrains Mono', size: 12 },
-            titleFont: { family: 'Hanken Grotesk', weight: 'bold', size: 13 },
+            bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+            titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
             callbacks: {
               label: (context) => {
                 const val = context.parsed.y;
@@ -134,7 +143,7 @@ export function PersonAnalyticsChart({
             grid: { color: gridColor },
             ticks: {
               color: textColor,
-              font: { family: 'JetBrains Mono', size: 10 },
+              font: { family: 'JetBrains Mono, monospace', size: 10 },
               maxRotation: 0,
               autoSkip: true,
               maxTicksLimit: 6,
@@ -145,7 +154,7 @@ export function PersonAnalyticsChart({
             grid: { color: gridColor },
             ticks: {
               color: textColor,
-              font: { family: 'JetBrains Mono', size: 11 },
+              font: { family: 'JetBrains Mono, monospace', size: 11 },
               callback: (v) => formatCurrency(Number(v), currency),
             },
           },
@@ -159,26 +168,27 @@ export function PersonAnalyticsChart({
         chartInstanceRef.current = null;
       }
     };
-  }, [chartData, currency, projDays, themeKey]);
+  }, [chartData, currency, themeKey]);
 
   return (
-    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-8 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col h-[380px]">
+    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col min-h-[320px] sm:min-h-[360px]">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-        <div>
+        <div className="min-w-0">
           <h3 className="font-heading text-lg font-bold text-[var(--on-surface)]">
             Ledger Growth &amp; Trajectory
           </h3>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5">
-            Historical loan balance and projected compounding trajectory with {personName}
+          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+            Historical balance and projected compounding trajectory with {personName}
           </p>
         </div>
 
-        <div className="flex bg-[var(--surface-container)] p-0.5 rounded-xl border border-[var(--outline-variant)]/20 self-start sm:self-auto">
+        <div className="flex bg-[var(--surface-container)] p-0.5 rounded-xl border border-[var(--outline-variant)]/20 self-start sm:self-auto shrink-0">
           {([30, 90, 365] as const).map((days) => (
             <button
               key={days}
+              type="button"
               onClick={() => setProjDays(days)}
-              className={`px-3 py-1 text-xs font-mono font-bold rounded-lg transition-all ${
+              className={`px-3 py-1.5 text-xs font-mono tabular-nums font-bold rounded-lg transition-all cursor-pointer min-h-[34px] sm:min-h-[30px] ${
                 projDays === days
                   ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                   : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -190,11 +200,11 @@ export function PersonAnalyticsChart({
         </div>
       </div>
 
-      <div className="flex-1 relative w-full h-full min-h-[200px]">
-        <canvas ref={canvasRef} />
+      <div className="flex-1 relative w-full min-h-[210px] sm:min-h-[240px]">
+        <canvas ref={canvasRef} role="img" aria-label={chartAriaLabel} />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between text-xs font-mono text-[var(--on-surface-variant)] mt-3 pt-2 border-t border-[var(--outline-variant)]/15 gap-2">
+      <div className="flex flex-wrap items-center justify-between text-xs text-[var(--on-surface-variant)] mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 gap-2">
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-1 bg-[var(--primary)] rounded-full" />
@@ -208,7 +218,7 @@ export function PersonAnalyticsChart({
 
         <div className="flex items-center gap-1.5 text-[11px]">
           <span className="inline-block w-4 border-b-2 border-dashed border-[var(--outline)]" />
-          <span>Dashed = Compound Interest Projection</span>
+          <span>Dashed = projected compounding</span>
         </div>
       </div>
     </div>

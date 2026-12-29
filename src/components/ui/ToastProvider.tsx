@@ -1,0 +1,207 @@
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { ConfirmModal, ConfirmOptions } from './ConfirmModal';
+
+type ToastKind = 'success' | 'error' | 'info' | 'warning';
+
+interface ToastItem {
+  id: string;
+  kind: ToastKind;
+  message: string;
+}
+
+interface ToastApi {
+  success: (msg: string) => void;
+  error: (msg: string) => void;
+  info: (msg: string) => void;
+  warning: (msg: string) => void;
+}
+
+interface ToastContextValue {
+  toast: ToastApi;
+  confirm: (opts: ConfirmOptions) => Promise<boolean>;
+}
+
+const noop = () => {};
+
+const ToastContext = createContext<ToastContextValue>({
+  toast: {
+    success: noop,
+    error: noop,
+    info: noop,
+    warning: noop,
+  },
+  confirm: async () => false,
+});
+
+const TOAST_STYLES: Record<
+  ToastKind,
+  { icon: string; container: string; iconColor: string }
+> = {
+  success: {
+    icon: 'check_circle',
+    container:
+      'bg-[var(--surface-container-lowest)] border-emerald-500/40 text-[var(--on-surface)]',
+    iconColor: 'text-emerald-600 dark:text-emerald-400',
+  },
+  error: {
+    icon: 'error',
+    container:
+      'bg-[var(--surface-container-lowest)] border-red-500/40 text-[var(--on-surface)]',
+    iconColor: 'text-red-600 dark:text-red-400',
+  },
+  warning: {
+    icon: 'warning',
+    container:
+      'bg-[var(--surface-container-lowest)] border-amber-500/40 text-[var(--on-surface)]',
+    iconColor: 'text-amber-600 dark:text-amber-400',
+  },
+  info: {
+    icon: 'info',
+    container:
+      'bg-[var(--surface-container-lowest)] border-[var(--primary)]/40 text-[var(--on-surface)]',
+    iconColor: 'text-[var(--primary)]',
+  },
+};
+
+export function ToastProvider({ children }: { children: React.ReactNode }) {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null);
+  const confirmResolverRef = useRef<((value: boolean) => void) | null>(null);
+  const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    const existingTimer = timersRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      timersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (kind: ToastKind, message: string) => {
+      const id = `ds_toast_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
+
+      const durationMs = kind === 'error' ? 6000 : 4200;
+      const timer = setTimeout(() => {
+        dismissToast(id);
+      }, durationMs);
+      timersRef.current.set(id, timer);
+    },
+    [dismissToast]
+  );
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+      if (confirmResolverRef.current) {
+        confirmResolverRef.current(false);
+        confirmResolverRef.current = null;
+      }
+    };
+  }, []);
+
+  const toast = useMemo<ToastApi>(
+    () => ({
+      success: (msg: string) => pushToast('success', msg),
+      error: (msg: string) => pushToast('error', msg),
+      info: (msg: string) => pushToast('info', msg),
+      warning: (msg: string) => pushToast('warning', msg),
+    }),
+    [pushToast]
+  );
+
+  const confirm = useCallback((opts: ConfirmOptions): Promise<boolean> => {
+    if (confirmResolverRef.current) {
+      confirmResolverRef.current(false);
+      confirmResolverRef.current = null;
+    }
+    return new Promise<boolean>((resolve) => {
+      confirmResolverRef.current = resolve;
+      setConfirmState(opts);
+    });
+  }, []);
+
+  const resolveConfirm = useCallback((result: boolean) => {
+    const resolver = confirmResolverRef.current;
+    confirmResolverRef.current = null;
+    setConfirmState(null);
+    if (resolver) resolver(result);
+  }, []);
+
+  const value = useMemo(() => ({ toast, confirm }), [toast, confirm]);
+
+  return (
+    <ToastContext.Provider value={value}>
+      {children}
+
+      {/* Toast Stack: top-center below safe-area on mobile, bottom-right on desktop */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="false"
+        className="fixed z-[130] pointer-events-none top-[calc(env(safe-area-inset-top,0px)+0.75rem)] left-3 right-3 md:top-auto md:left-auto md:bottom-6 md:right-6 md:w-[380px] flex flex-col gap-2.5"
+      >
+        {toasts.map((item) => {
+          const style = TOAST_STYLES[item.kind];
+          return (
+            <div
+              key={item.id}
+              className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl border shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-4 duration-200 ${style.container}`}
+            >
+              <span className={`material-symbols-outlined text-[20px] shrink-0 ${style.iconColor}`}>
+                {style.icon}
+              </span>
+              <p className="flex-1 min-w-0 text-sm font-medium leading-snug break-words">
+                {item.message}
+              </p>
+              <button
+                type="button"
+                onClick={() => dismissToast(item.id)}
+                aria-label="Dismiss notification"
+                className="w-9 h-9 -mr-1.5 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors shrink-0 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]">close</span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Global Accessible Confirm Modal */}
+      <ConfirmModal
+        isOpen={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel}
+        cancelLabel={confirmState?.cancelLabel}
+        variant={confirmState?.variant}
+        onConfirm={() => resolveConfirm(true)}
+        onCancel={() => resolveConfirm(false)}
+      />
+    </ToastContext.Provider>
+  );
+}
+
+export function useToast() {
+  const { toast } = useContext(ToastContext);
+  return { toast };
+}
+
+export function useConfirm() {
+  const { confirm } = useContext(ToastContext);
+  return confirm;
+}

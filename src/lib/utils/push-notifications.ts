@@ -29,36 +29,47 @@ function urlBase64ToUint8Array(base64String: string) {
 }
 
 async function getRegistration(): Promise<ServiceWorkerRegistration | null> {
-  // navigator.serviceWorker.ready never resolves if no SW is registered
-  // (e.g. localhost, where the app deliberately unregisters it), so race a timeout.
   const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000));
   return Promise.race([navigator.serviceWorker.ready, timeout]);
 }
 
 /**
- * Subscribes this browser to background push and registers it for the signed-in
- * user. Requires Notification permission to already be 'granted'.
+ * Subscribes this browser to background push and registers it for the signed-in user.
+ * Does NOT unsubscribe a valid browser subscription on transient RPC or network errors.
  */
 export async function subscribeToPush(): Promise<PushResult> {
   if (!isPushSupported()) return { ok: false, reason: 'unsupported' };
   if (Notification.permission !== 'granted') return { ok: false, reason: 'permission' };
 
-  try {
-    const reg = await getRegistration();
-    if (!reg) return { ok: false, reason: 'service-worker-unavailable' };
+  const reg = await getRegistration();
+  if (!reg) return { ok: false, reason: 'service-worker-unavailable' };
 
+  let sub: PushSubscription | null = null;
+  try {
     const applicationServerKey = urlBase64ToUint8Array(VAPID_PUBLIC_KEY);
-    let sub = await reg.pushManager.getSubscription();
+    sub = await reg.pushManager.getSubscription();
 
     if (!sub) {
       sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
     }
+  } catch (err: unknown) {
+    // Only unsubscribe on browser-side key mismatch / subscribe failure
+    const message = err instanceof Error ? err.message : 'subscribe-failed';
+    try {
+      const stale = await reg.pushManager.getSubscription();
+      if (stale && /applicationServerKey|VAPID|key/i.test(message)) {
+        await stale.unsubscribe();
+      }
+    } catch {}
+    return { ok: false, reason: message };
+  }
 
-    const json = sub.toJSON();
-    const p256dh = json.keys?.p256dh;
-    const auth = json.keys?.auth;
-    if (!json.endpoint || !p256dh || !auth) return { ok: false, reason: 'invalid-subscription' };
+  const json = sub.toJSON();
+  const p256dh = json.keys?.p256dh;
+  const auth = json.keys?.auth;
+  if (!json.endpoint || !p256dh || !auth) return { ok: false, reason: 'invalid-subscription' };
 
+  try {
     const supabase = createClient();
     const { data, error } = await supabase.rpc('register_push_subscription', {
       p_endpoint: json.endpoint,
@@ -71,15 +82,9 @@ export async function subscribeToPush(): Promise<PushResult> {
       return { ok: false, reason: error?.message || data?.error || 'register-failed' };
     }
     return { ok: true };
-  } catch (err: any) {
-    // A subscription created with an old/different VAPID key throws on re-subscribe:
-    // drop it so the next attempt creates a fresh one.
-    try {
-      const reg = await getRegistration();
-      const stale = await reg?.pushManager.getSubscription();
-      await stale?.unsubscribe();
-    } catch (_) {}
-    return { ok: false, reason: err?.message || 'subscribe-failed' };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'register-network-error';
+    return { ok: false, reason: message };
   }
 }
 
@@ -95,7 +100,7 @@ export async function unsubscribeFromPush(): Promise<void> {
     try {
       const supabase = createClient();
       await supabase.rpc('unregister_push_subscription', { p_endpoint: endpoint });
-    } catch (_) {}
+    } catch {}
     await sub.unsubscribe();
   } catch (err) {
     console.warn('Failed to unsubscribe from push:', err);
@@ -103,19 +108,25 @@ export async function unsubscribeFromPush(): Promise<void> {
 }
 
 /**
- * Silent re-sync for users who already granted permission: keeps the device
- * registered to the *current* account (covers account switches / expired subs).
- * Throttled to once per browser session per user.
+ * Silent re-sync for users who already granted permission.
+ * Marks session synced ONLY after subscribeToPush() succeeds.
  */
 export async function syncPushSubscription(userId: string): Promise<void> {
   if (!isPushSupported() || Notification.permission !== 'granted' || !userId) return;
   const key = `debtsync_push_synced_${userId}`;
   try {
-    if (sessionStorage.getItem(key)) return;
-    sessionStorage.setItem(key, '1');
-  } catch (_) {}
-  await subscribeToPush();
-}/** Checks if this browser currently has an active Web Push subscription. */
+    if (sessionStorage.getItem(key) === '1') return;
+  } catch {}
+
+  const result = await subscribeToPush();
+  if (result.ok) {
+    try {
+      sessionStorage.setItem(key, '1');
+    } catch {}
+  }
+}
+
+/** Checks if this browser currently has an active Web Push subscription. */
 export async function isPushSubscribed(): Promise<boolean> {
   if (!isPushSupported()) return false;
   try {
@@ -123,7 +134,7 @@ export async function isPushSubscribed(): Promise<boolean> {
     if (!reg) return false;
     const sub = await reg.pushManager.getSubscription();
     return Boolean(sub);
-  } catch (_) {
+  } catch {
     return false;
   }
 }

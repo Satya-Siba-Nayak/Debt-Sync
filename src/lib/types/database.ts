@@ -19,6 +19,9 @@ export type Profile = {
   needs_reverification?: boolean;
   is_purged?: boolean;
   purged_at?: string | null;
+  created_by?: string | null;
+  discoverability?: 'exact_match' | 'invite_only';
+  invite_token?: string | null;
   claimed_at: string | null;
   secondary_emails?: string[];
   recent_custom_avatars?: string[];
@@ -81,7 +84,7 @@ export type SplitBillDetails = {
 
 export type Debt = {
   id: string;
-  created_by: string;
+  created_by: string | null;
   lender_id: string;
   borrower_id: string;
   principal: number;
@@ -90,13 +93,12 @@ export type Debt = {
   interest_rate: number | null;
   compound_freq: 'daily' | 'weekly' | 'monthly' | 'yearly' | null;
   status: 'pending' | 'active' | 'settled' | 'disputed' | 'declined' | 'purged';
-  purged_by_admin?: boolean;
-  purged_at?: string | null;
   notes: string | null;
   counterparty_notes?: string | null;
   hidden_by?: string[];
   accepted_at: string | null;
   created_at: string;
+  updated_at?: string | null;
   settled_at: string | null;
   due_date?: string | null;
   reminder_count?: number;
@@ -112,7 +114,7 @@ export type PaymentMethod = 'cash' | 'upi' | 'bank_transfer' | 'gpay' | 'phonepe
 export type Payment = {
   id: string;
   debt_id: string;
-  paid_by: string;
+  paid_by: string | null;
   amount: number;
   currency: string;
   note: string | null;
@@ -139,7 +141,7 @@ export type ContactRequest = {
 
 export type ActivityLogEntry = {
   id: string;
-  user_id: string;
+  user_id: string | null;
   debt_id: string | null;
   action: string;
   details: Record<string, unknown>;

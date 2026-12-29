@@ -1,43 +1,42 @@
-@import url('https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&display=swap');
 @import "tailwindcss";
 
 /* ═══════════════════════════════════════════════════════
-   DebtSync Design System — Secure Ledger Aesthetics
+   DebtSync Design System — Crisp Fintech Ledger Aesthetics
    ═══════════════════════════════════════════════════════ */
 
 :root {
-  /* Light Theme Palette */
-  --primary: #004349;
-  --primary-container: #0d5c63;
+  /* Light Theme Palette — Clean Neutral Slate-White */
+  --primary: #0f766e;
+  --primary-container: #115e59;
   --on-primary: #ffffff;
-  --on-primary-container: #90d2da;
-  --primary-fixed-dim: #8fd1d9;
+  --on-primary-container: #ccfbf1;
+  --primary-fixed-dim: #14b8a6;
 
-  --secondary: #006a69;
-  --secondary-container: #95efed;
+  --secondary: #059669;
+  --secondary-container: #d1fae5;
   --on-secondary: #ffffff;
-  --on-secondary-container: #006e6e;
+  --on-secondary-container: #065f46;
 
-  --surface: #f8f9ff;
-  --surface-dim: #d1daeb;
+  --surface: #f8fafc;
+  --surface-dim: #e2e8f0;
   --surface-container-lowest: #ffffff;
-  --surface-container-low: #eff4ff;
-  --surface-container: #e5eeff;
-  --surface-container-high: #e0e9f9;
-  --surface-container-highest: #dae3f4;
-  --on-surface: #131c28;
-  --on-surface-variant: #3f484a;
+  --surface-container-low: #f1f5f9;
+  --surface-container: #eef2f6;
+  --surface-container-high: #e2e8f0;
+  --surface-container-highest: #cbd5e1;
+  --on-surface: #0f172a;
+  --on-surface-variant: #475569;
 
-  --outline: #6f797a;
-  --outline-variant: #bfc8c9;
+  --outline: #64748b;
+  --outline-variant: #cbd5e1;
 
-  --error: #ba1a1a;
-  --error-container: #ffdad6;
-  --on-error-container: #93000a;
-  --success: #2e7d32;
+  --error: #dc2626;
+  --error-container: #fee2e2;
+  --on-error-container: #991b1b;
+  --success: #059669;
 
-  --background: #f8f9ff;
-  --on-background: #131c28;
+  --background: #f8fafc;
+  --on-background: #0f172a;
 }
 
 :root.dark,
@@ -45,38 +44,38 @@
 html.dark,
 html[data-theme="dark"],
 .dark {
-  /* Eye-Friendly Dark Theme Palette (Calming Slate-Teal) */
-  --primary: #38d9d9;
-  --primary-container: #0d5c63;
-  --on-primary: #042124;
-  --on-primary-container: #bbf7f7;
-  --primary-fixed-dim: #2ec4c4;
+  /* Dark Theme Palette — Refined Deep Slate */
+  --primary: #2dd4bf;
+  --primary-container: #0f4c52;
+  --on-primary: #042022;
+  --on-primary-container: #ccfbf1;
+  --primary-fixed-dim: #5eead4;
 
   --secondary: #34d399;
   --secondary-container: #064e3b;
   --on-secondary: #022c22;
   --on-secondary-container: #a7f3d0;
 
-  --surface: #0d1117;
-  --surface-dim: #090d12;
-  --surface-container-lowest: #161b22;
-  --surface-container-low: #1c2128;
-  --surface-container: #22272e;
-  --surface-container-high: #2d333b;
-  --surface-container-highest: #373e47;
-  --on-surface: #e6edf3;
-  --on-surface-variant: #9198a1;
+  --surface: #0b0f14;
+  --surface-dim: #070a0e;
+  --surface-container-lowest: #121820;
+  --surface-container-low: #171f29;
+  --surface-container: #1c2531;
+  --surface-container-high: #253040;
+  --surface-container-highest: #2e3b4e;
+  --on-surface: #f1f5f9;
+  --on-surface-variant: #94a3b8;
 
-  --outline: #636e7b;
-  --outline-variant: #30363d;
+  --outline: #64748b;
+  --outline-variant: #2c384a;
 
   --error: #f87171;
-  --error-container: #501313;
+  --error-container: #450a0a;
   --on-error-container: #fecaca;
-  --success: #4ade80;
+  --success: #34d399;
 
-  --background: #0d1117;
-  --on-background: #e6edf3;
+  --background: #0b0f14;
+  --on-background: #f1f5f9;
 }
 
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
@@ -114,21 +113,51 @@ html[data-theme="dark"],
   --color-background: var(--background);
   --color-on-background: var(--on-background);
 
-  --font-heading: 'Hanken Grotesk', sans-serif;
-  --font-body: 'Hanken Grotesk', sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
+  --font-heading: var(--font-sans), 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-body: var(--font-sans), 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-mono: var(--font-mono), 'JetBrains Mono', monospace;
 }
 
 body {
   background-color: var(--background);
   color: var(--on-background);
-  font-family: 'Hanken Grotesk', sans-serif;
+  font-family: var(--font-sans), 'Plus Jakarta Sans', system-ui, sans-serif;
   margin: 0;
   padding: 0;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   -webkit-tap-highlight-color: transparent;
+}
+
+/* ═══════════════════════════════════════════════════════
+   Typography & Fintech Utility Classes
+   ═══════════════════════════════════════════════════════ */
+.font-numeric-ticker {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono), 'JetBrains Mono', monospace;
+}
+
+.font-body-md {
+  font-family: var(--font-sans), 'Plus Jakarta Sans', system-ui, sans-serif;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+/* High-contrast deep teal hero accent card (identical >8:1 contrast in light & dark mode) */
+.hero-accent-card {
+  background: linear-gradient(135deg, #0a3b40 0%, #0d5257 60%, #0f686e 100%);
+  color: #ffffff;
+  border: 1px solid rgba(45, 212, 191, 0.25);
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -154,7 +183,7 @@ body {
 }
 
 /* ═══════════════════════════════════════════════════════
-   Snappy Micro-Interactions & Page Transitions
+   Snappy Micro-Interactions & Animations
    ═══════════════════════════════════════════════════════ */
 @keyframes pageFadeIn {
   from {
@@ -171,18 +200,94 @@ body {
   animation: pageFadeIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes dsFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes dsZoomIn95 {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes dsSlideInFromBottom4 {
+  from {
+    opacity: 0;
+    transform: translateY(1rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes dsFadeZoomIn {
+  from {
+    opacity: 0;
+    transform: translateY(var(--tw-enter-translate-y, 0)) scale(var(--tw-enter-scale, 1));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-in {
+  animation-duration: 180ms;
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  animation-fill-mode: both;
+}
+
+.fade-in {
+  animation-name: dsFadeIn;
+}
+
+.animate-fadeIn {
+  animation: dsFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.zoom-in-95 {
+  --tw-enter-scale: 0.95;
+  animation-name: dsZoomIn95;
+}
+
+.slide-in-from-bottom-4 {
+  --tw-enter-translate-y: 1rem;
+  animation-name: dsSlideInFromBottom4;
+}
+
+.animate-in.fade-in.zoom-in-95 {
+  --tw-enter-scale: 0.95;
+  animation-name: dsFadeZoomIn;
+}
+
+.animate-in.fade-in.slide-in-from-bottom-4 {
+  --tw-enter-translate-y: 1rem;
+  animation-name: dsFadeZoomIn;
+}
+
 /* Glass card styling */
 .glass-card {
-  background: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.8);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(0, 67, 73, 0.08);
+  border: 1px solid rgba(15, 118, 110, 0.1);
 }
 
 :root.dark .glass-card,
 [data-theme="dark"] .glass-card,
 .dark .glass-card {
-  background: rgba(22, 27, 34, 0.75);
+  background: rgba(18, 24, 32, 0.8);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -215,11 +320,11 @@ body {
   overscroll-behavior: contain;
 }
 
-@media screen and (max-width: 768px) {
-  /* Prevent iOS Safari forced auto-zoom jumps on inputs while allowing manual pinch-to-zoom */
-  input:not([type="checkbox"]):not([type="radio"]),
-  select,
-  textarea {
+@media screen and (max-width: 767px) {
+  /* Prevent iOS Safari forced auto-zoom on standard inputs while keeping hero currency inputs large */
+  input:not([type="checkbox"]):not([type="radio"]):not(.amount-hero-input),
+  select:not(.amount-hero-input),
+  textarea:not(.amount-hero-input) {
     font-size: 16px !important;
   }
 }

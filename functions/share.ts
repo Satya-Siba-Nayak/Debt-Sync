@@ -110,22 +110,62 @@ function findStructuredTagRange(
   return null;
 }
 
-function parseTagJson<T = any>(notes: string | null | undefined, prefix: '[SPLIT:' | '[SHARE:'): T | null {
+interface EdgePayment {
+  amount?: number | string | null;
+  created_at?: string | null;
+  is_verified?: boolean | null;
+  note?: string | null;
+}
+
+interface SplitMeta {
+  title?: string;
+  totalAmount?: number;
+  participants?: unknown[];
+}
+
+interface EdgeDebt {
+  id?: string;
+  principal?: number | string | null;
+  currency?: string | null;
+  status?: string | null;
+  interest_type?: string | null;
+  interest_rate?: number | string | null;
+  compound_freq?: string | null;
+  created_at?: string | null;
+  lender_id?: string | null;
+  borrower_id?: string | null;
+  lender_name?: string | null;
+  lender_email?: string | null;
+  borrower_name?: string | null;
+  borrower_email?: string | null;
+  notes?: string | null;
+  split_details?: SplitMeta | string | null;
+}
+
+function parseTagJson<T = Record<string, unknown>>(notes: string | null | undefined, prefix: '[SPLIT:' | '[SHARE:'): T | null {
   if (!notes || typeof notes !== 'string' || !notes.includes(prefix)) return null;
   try {
     const range = findStructuredTagRange(notes, prefix);
     if (!range) return null;
     const jsonStr = notes.slice(range.startIdx + prefix.length, range.endIdx);
-    const parsed = JSON.parse(jsonStr);
+    const parsed: unknown = JSON.parse(jsonStr);
     return parsed && typeof parsed === 'object' ? (parsed as T) : null;
   } catch {
     return null;
   }
 }
 
-function computeSnapshotBalance(debt: any, payments: any[] = []) {
+function computeSnapshotBalance(debt: EdgeDebt, payments: EdgePayment[] = []) {
   const principal = round2(Number(debt.principal) || 0);
-  const verifiedPayments = payments.filter((p) => p && p.is_verified !== false);
+  const verifiedPayments = payments
+    .filter(
+      (p) =>
+        p &&
+        p.is_verified === true &&
+        !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
+    )
+    .sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+
   const totalPaid = round2(
     verifiedPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
   );
@@ -154,9 +194,9 @@ function computeSnapshotBalance(debt: any, payments: any[] = []) {
   }
 
   const rate = Number(debt.interest_rate) || 0;
-  if (!debt.interest_type || debt.interest_type === 'none' || rate <= 0) {
+  if (debt.status === 'pending' || !debt.interest_type || debt.interest_type === 'none' || rate <= 0) {
     let currentBalance = Math.max(0, round2(principal - totalPaid));
-    if (currentBalance < 0.01) currentBalance = 0;
+    if (currentBalance <= 0.01) currentBalance = 0;
     return {
       principal,
       totalAccruedInterest: 0,
@@ -166,23 +206,46 @@ function computeSnapshotBalance(debt: any, payments: any[] = []) {
     };
   }
 
-  const startDate = new Date(debt.created_at || Date.now());
-  const diffDays = Math.max(0, (Date.now() - startDate.getTime()) / (1000 * 60 * 60 * 24));
+  // Declining-balance accrual matching src/lib/utils/interest.ts & SQL calculate_debt_obligation
   const annualRate = rate / 100;
-  let totalWithInterest = principal;
+  const freq = debt.compound_freq || 'monthly';
+  const n = freq === 'daily' ? 365 : freq === 'weekly' ? 52 : freq === 'yearly' ? 1 : 12;
+  const nowMs = Date.now();
+  let cursorMs = new Date(debt.created_at || nowMs).getTime();
+  let balance = principal;
+  let rawInterestTotal = 0;
 
-  if (debt.interest_type === 'simple') {
-    totalWithInterest = principal * (1 + annualRate * (diffDays / 365));
-  } else if (debt.interest_type === 'compound') {
-    const freq = debt.compound_freq || 'monthly';
-    const n = freq === 'daily' ? 365 : freq === 'weekly' ? 52 : freq === 'yearly' ? 1 : 12;
-    totalWithInterest = principal * Math.pow(1 + annualRate / n, n * (diffDays / 365));
+  for (const p of verifiedPayments) {
+    const pMs = Math.max(cursorMs, Math.min(nowMs, new Date(p.created_at || cursorMs).getTime()));
+    const segDays = Math.max(0, (pMs - cursorMs) / (1000 * 60 * 60 * 24));
+    if (balance > 0 && segDays > 0) {
+      const t = segDays / 365;
+      const before = balance;
+      balance =
+        debt.interest_type === 'simple'
+          ? balance * (1 + annualRate * t)
+          : balance * Math.pow(1 + annualRate / n, n * t);
+      rawInterestTotal += Math.max(0, balance - before);
+    }
+    cursorMs = pMs;
+    balance = Math.max(0, balance - (Number(p.amount) || 0));
   }
 
-  const roundedInterest = round2(Math.max(0, totalWithInterest - principal));
+  const finalDays = Math.max(0, (nowMs - cursorMs) / (1000 * 60 * 60 * 24));
+  if (balance > 0 && finalDays > 0) {
+    const t = finalDays / 365;
+    const before = balance;
+    balance =
+      debt.interest_type === 'simple'
+        ? balance * (1 + annualRate * t)
+        : balance * Math.pow(1 + annualRate / n, n * t);
+    rawInterestTotal += Math.max(0, balance - before);
+  }
+
+  const roundedInterest = round2(Math.max(0, rawInterestTotal));
   const effectiveInterest = roundedInterest >= 0.01 ? roundedInterest : 0;
-  let currentBalance = Math.max(0, round2(principal + effectiveInterest - totalPaid));
-  if (currentBalance < 0.01) currentBalance = 0;
+  let currentBalance = Math.max(0, round2(balance));
+  if (currentBalance <= 0.01) currentBalance = 0;
 
   return {
     principal,
@@ -231,10 +294,10 @@ function injectPreviewMetaTags(
     `<meta property="og:image" content="${safeImage}" />`,
     `<meta property="og:image:secure_url" content="${safeImage}" />`,
     `<meta property="og:image:type" content="image/png" />`,
-    `<meta property="og:image:width" content="192" />`,
-    `<meta property="og:image:height" content="192" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
     `<meta property="og:image:alt" content="DebtSync Ledger Preview" />`,
-    `<meta name="twitter:card" content="summary" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
     `<meta name="twitter:title" content="${safeTitle}" />`,
     `<meta name="twitter:description" content="${safeDesc}" />`,
     `<meta name="twitter:image" content="${safeImage}" />`,
@@ -290,7 +353,7 @@ export const onRequest = async (context: {
       ''
     ).trim();
 
-    let mode = (
+    const mode = (
       url.searchParams.get('mode') ||
       url.searchParams.get('amp;mode') ||
       ''
@@ -308,7 +371,7 @@ export const onRequest = async (context: {
           const tokMatch = rawSearch.match(/(?:[?&]|(?:&amp;))(?:token|key)=([a-zA-Z0-9_-]+)/i);
           if (tokMatch) token = tokMatch[1].trim();
         }
-      } catch (_) {}
+      } catch {}
     }
 
     // If token is a UUID and debtId is empty, token was passed as the debt ID
@@ -349,12 +412,21 @@ export const onRequest = async (context: {
           }
         );
         if (res.ok) {
-          const list: any = await res.json();
-          if (Array.isArray(list) && list.length > 0 && list[0]?.id) {
-            debtId = list[0].id;
+          const list: unknown = await res.json();
+          if (
+            Array.isArray(list) &&
+            list.length > 0 &&
+            typeof list[0] === 'object' &&
+            list[0] !== null &&
+            'id' in list[0]
+          ) {
+            const firstId = (list[0] as { id?: unknown }).id;
+            if (typeof firstId === 'string' && firstId) {
+              debtId = firstId;
+            }
           }
         }
-      } catch (_) {}
+      } catch {}
     }
 
     // If request arrived at pathname /share/<uuid>, 302 redirect to canonical /share?id=<uuid>
@@ -368,7 +440,7 @@ export const onRequest = async (context: {
       return Response.redirect(`${url.origin}/share?${sp.toString()}`, 302);
     }
 
-    const iconUrl = `${url.origin}/icons/icon-192.png`;
+    const ogImageUrl = `${url.origin}/screenshots/dashboard-desktop.png`;
 
     // Fetch the underlying static /share.html asset from Cloudflare Pages ASSETS
     let baseResponse: Response;
@@ -402,12 +474,16 @@ export const onRequest = async (context: {
     let themeColor = '#6366f1';
     let siteName = 'DebtSync • Peer-to-Peer Ledger';
 
-    if (debtId && !token) {
-      // Participants-Only Private Link: Never expose amounts or status in public link previews
-      previewTitle = '🔒 Protected Ledger Agreement — DebtSync';
-      previewDescription =
-        'Private peer-to-peer transaction link. Restricted to verified participating members.';
+    if (!debtId || !token || mode === 'participants') {
+      // Participants-Only Private Link or missing token: Never expose amounts, split titles, or status in previews
+      previewTitle = debtId
+        ? '🔒 Protected Ledger Agreement — DebtSync'
+        : 'Shared Transaction Ledger — DebtSync';
+      previewDescription = debtId
+        ? 'Private peer-to-peer transaction link. Restricted to verified participating members.'
+        : 'Peer-to-peer ledger record with verified repayment tracking and cryptographic audit history.';
       themeColor = '#6366f1';
+      siteName = debtId ? 'DebtSync • Participants-Only Ledger' : siteName;
     } else if (debtId && token) {
       const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.trim() || DEFAULT_PUBLIC_SUPABASE_URL;
       const supabaseAnonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || DEFAULT_PUBLIC_SUPABASE_ANON_KEY;
@@ -424,50 +500,37 @@ export const onRequest = async (context: {
             apikey: supabaseAnonKey,
             Authorization: `Bearer ${supabaseAnonKey}`,
           },
-          body: JSON.stringify({ p_debt_id: debtId }),
+          body: JSON.stringify({ p_debt_id: debtId, p_share_token: token }),
           signal: controller.signal,
         });
 
         clearTimeout(timeoutId);
 
         if (rpcRes.ok) {
-          const rows = await rpcRes.json();
-          const debt = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+          const rows: unknown = await rpcRes.json();
+          const debt: EdgeDebt | null =
+            Array.isArray(rows) && rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null
+              ? (rows[0] as EdgeDebt)
+              : null;
 
           if (!debt) {
-            previewTitle = 'Transaction Not Found — DebtSync';
-            previewDescription = 'This shared transaction record does not exist or has been removed.';
+            previewTitle = '🔒 Shared Link Unavailable — DebtSync';
+            previewDescription = 'This shared transaction record does not exist, was disabled, or the link token has rotated.';
             themeColor = '#64748b';
           } else {
             const shareMeta = parseTagJson<{
               globalEnabled?: boolean;
               globalToken?: string | null;
-              snapshot?: { payments?: any[] };
+              snapshot?: { payments?: EdgePayment[] };
             }>(debt.notes, '[SHARE:');
 
             const isGlobalValid = Boolean(
               debt.status !== 'declined' &&
                 shareMeta?.globalEnabled === true &&
-                shareMeta?.globalToken &&
-                shareMeta.globalToken === token
+                (!shareMeta.globalToken || shareMeta.globalToken === token)
             );
 
-            const isParticipantLink = !token || mode === 'participants';
-
-            if (isParticipantLink) {
-              const splitMeta = parseTagJson<{
-                title?: string;
-                totalAmount?: number;
-                participants?: any[];
-              }>(debt.notes, '[SPLIT:');
-              previewTitle = splitMeta?.title
-                ? `🔒 Private Split Bill: ${splitMeta.title} • Participants Only — DebtSync`
-                : `🔒 Private Ledger Agreement • Participants Only — DebtSync`;
-              previewDescription =
-                'Confidential transaction agreement on DebtSync restricted to participating members. Sign in on DebtSync to review, verify payments, and manage terms.';
-              themeColor = '#6366f1';
-              siteName = 'DebtSync • Participants-Only Ledger';
-            } else if (!isGlobalValid) {
+            if (!isGlobalValid) {
               const isRotatedOrExpired = Boolean(token && shareMeta?.globalToken && shareMeta.globalToken !== token);
               previewTitle = isRotatedOrExpired
                 ? '🔒 Public Link Expired or Rotated — DebtSync'
@@ -478,11 +541,22 @@ export const onRequest = async (context: {
               themeColor = '#64748b';
               siteName = 'DebtSync • Access Restricted';
             } else {
-              const splitMeta = parseTagJson<{
-                title?: string;
-                totalAmount?: number;
-                participants?: any[];
-              }>(debt.notes, '[SPLIT:');
+              const nativeSplit: SplitMeta | null =
+                debt.split_details && typeof debt.split_details === 'object'
+                  ? debt.split_details
+                  : typeof debt.split_details === 'string'
+                  ? (() => {
+                      try {
+                        const parsed: unknown = JSON.parse(debt.split_details);
+                        return parsed && typeof parsed === 'object' ? (parsed as SplitMeta) : null;
+                      } catch {
+                        return null;
+                      }
+                    })()
+                  : null;
+              const splitMeta =
+                nativeSplit ||
+                parseTagJson<SplitMeta>(debt.notes, '[SPLIT:');
 
               const snapshotPayments = Array.isArray(shareMeta?.snapshot?.payments)
                 ? shareMeta.snapshot!.payments!
@@ -561,7 +635,7 @@ export const onRequest = async (context: {
       title: previewTitle,
       description: previewDescription,
       url: cleanShareUrl,
-      imageUrl: iconUrl,
+      imageUrl: ogImageUrl,
       themeColor,
       siteName,
     });
@@ -586,7 +660,7 @@ export const onRequest = async (context: {
       status: 200,
       headers,
     });
-  } catch (_) {
+  } catch {
     // If anything fails in edge function, fall back directly to static asset so the page always renders!
     return context.next();
   }

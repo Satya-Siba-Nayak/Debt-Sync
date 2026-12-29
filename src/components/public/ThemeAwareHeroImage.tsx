@@ -1,35 +1,43 @@
 'use client';
 
-import React, { useSyncExternalStore } from 'react';
-
-function subscribeToTheme(callback: () => void) {
-  if (typeof document === 'undefined') return () => {};
-  const observer = new MutationObserver(callback);
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
-  return () => observer.disconnect();
-}
-
-function getThemeSnapshot() {
-  if (typeof document === 'undefined') return true;
-  return document.documentElement.classList.contains('dark');
-}
-
-function getThemeServerSnapshot() {
-  return true;
-}
+import React, { useEffect, useState } from 'react';
 
 export function ThemeAwareHeroImage() {
-  const isThemeDark = useSyncExternalStore(
-    subscribeToTheme,
-    getThemeSnapshot,
-    getThemeServerSnapshot
-  );
+  const [isDark, setIsDark] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    const syncTheme = () => {
+      setIsDark(document.documentElement.classList.contains('dark'));
+    };
+    syncTheme();
+
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-theme'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  // Defer image src until client theme is known so Light Mode never double-downloads the Dark image
+  if (isDark === null) {
+    return (
+      <div
+        className="w-full aspect-[1901/1063] bg-[var(--surface-container-low)] animate-pulse"
+        aria-label="Loading DebtSync dashboard preview"
+      />
+    );
+  }
 
   return (
+    /* eslint-disable-next-line @next/next/no-img-element */
     <img
-      src={isThemeDark ? '/screenshots/dashboard-desktop.png' : '/screenshots/dashboard-light.png'}
-      alt="DebtSync Portfolio Dashboard showing active peer loans, net position, and live interest ticker"
-      className="w-full h-auto object-cover"
+      src={isDark ? '/screenshots/dashboard-desktop.png' : '/screenshots/dashboard-light.png'}
+      alt="DebtSync dashboard showing active shared loans, net balance, and live interest tracker"
+      width={1901}
+      height={1063}
+      fetchPriority="high"
+      className="w-full h-auto aspect-[1901/1063] object-cover block"
       loading="eager"
     />
   );

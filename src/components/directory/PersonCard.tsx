@@ -2,7 +2,7 @@
 
 import React from 'react';
 import Link from 'next/link';
-import { formatCurrency } from '@/lib/utils/currency';
+import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { Chip } from '../ui/Chip';
 import { Avatar } from '../ui/Avatar';
 import { detectUPIApp } from '@/lib/utils/upi-link';
@@ -13,9 +13,11 @@ export interface PersonSummary {
   email: string;
   phone?: string | null;
   avatarUrl?: string | null;
-  netBalance: number; // positive = they owe you, negative = you owe them
+  netBalance: number; // primary currency: positive = they owe you, negative = you owe them
   lentAmount: number;
   owedAmount: number;
+  historicalVolume?: number;
+  balancesByCurrency?: Record<string, number>;
   status: 'active' | 'settled' | 'pending';
   isShadow?: boolean;
   trustScore?: number;
@@ -34,16 +36,33 @@ interface PersonCardProps {
 }
 
 export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCardProps) {
-  const isNetPositive = person.netBalance > 0;
-  const isNetNegative = person.netBalance < 0;
-  const isSettled = person.netBalance === 0;
+  const primaryCode = (currency || 'inr').toLowerCase();
+  const balanceSummary = person.balancesByCurrency
+    ? formatMultiCurrencySummary(person.balancesByCurrency, primaryCode, true)
+    : { primary: formatCurrency(Math.abs(person.netBalance), primaryCode, { showDecimals: true }), secondary: [] };
+
+  const primaryVal = person.balancesByCurrency
+    ? (person.balancesByCurrency[primaryCode] ?? 0)
+    : person.netBalance;
+
+  const isNetPositive = primaryVal > 0.01;
+  const isNetNegative = primaryVal < -0.01;
+  const isSettled = !isNetPositive && !isNetNegative && balanceSummary.secondary.length === 0;
+  const isNewScore = person.trustScore === undefined || person.trustScore === -1;
+
+  const displayVolume =
+    person.historicalVolume !== undefined
+      ? person.historicalVolume
+      : person.lentAmount + person.owedAmount;
+
+  const secondaryContactLine = person.phone || person.email;
 
   return (
     <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30 flex flex-col justify-between hover:shadow-md transition-shadow relative">
       <div>
-        {/* Header: Avatar, Name & Status */}
-        <div className="flex items-start justify-between mb-4">
-          <div className="flex items-center gap-3">
+        {/* Header: Avatar, Name & Badges */}
+        <div className="flex items-start justify-between gap-2 mb-3.5">
+          <div className="flex items-center gap-3 min-w-0">
             <Link
               href={`/directory/detail?id=${person.id}`}
               className="shrink-0 hover:opacity-85 transition-opacity"
@@ -51,119 +70,110 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
             >
               <Avatar src={person.avatarUrl} name={person.name} size="md" />
             </Link>
-            <div>
+            <div className="min-w-0">
               <Link
                 href={`/directory/detail?id=${person.id}`}
                 className="font-heading font-bold text-base text-[var(--on-surface)] hover:text-[var(--primary)] transition-colors line-clamp-1"
               >
                 {person.name}
               </Link>
-              <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                <Chip
-                  label={
-                    person.status === 'active'
-                      ? 'Active Debt'
-                      : person.status === 'pending'
-                      ? 'Pending'
-                      : 'Settled'
-                  }
-                  variant={
-                    person.status === 'active'
-                      ? 'active'
-                      : person.status === 'pending'
-                      ? 'pending'
-                      : 'settled'
-                  }
-                />
-                {person.trustScore !== undefined && (
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-mono text-[11px] font-bold ${
-                      person.trustScore === -1
-                        ? 'bg-[var(--surface-container)] border-[var(--outline-variant)]/30 text-[var(--outline)]'
-                        : 'bg-[var(--surface-container)] border-[var(--outline-variant)]/20 text-[var(--on-surface)]'
-                    }`}
-                    title={
-                      person.trustScore === -1
-                        ? 'Network Trust Score: -1 (No Score / No History)'
-                        : `Network Trust Score: ${person.trustScore} (${person.trustRating || 'Good'})`
-                    }
-                  >
-                    <span
-                      className={`material-symbols-outlined text-[13px] ${
-                        person.trustScore === -1 ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
-                      }`}
-                    >
-                      {person.trustScore === -1 ? 'history_toggle_off' : 'verified_user'}
-                    </span>
-                    <span>{person.trustScore === -1 ? '-1 (No Score)' : person.trustScore}</span>
-                  </span>
-                )}
-                {person.upiId && (() => {
-                  const detected = detectUPIApp(person.upiId);
-                  return (
-                    <span
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 font-mono text-[10px] font-bold text-[var(--primary)]"
-                      title={`UPI ID: ${person.upiId} (${detected.name})`}
-                    >
-                      <span className="material-symbols-outlined text-[12px]">{detected.icon}</span>
-                      <span>{detected.shortName}</span>
-                    </span>
-                  );
-                })()}
-              </div>
+              <p className="text-xs text-[var(--on-surface-variant)] truncate mt-0.5">
+                {secondaryContactLine}
+              </p>
             </div>
           </div>
+
+          <Chip
+            label={
+              person.status === 'active'
+                ? 'Active'
+                : person.status === 'pending'
+                ? 'Pending'
+                : 'Settled'
+            }
+            variant={
+              person.status === 'active'
+                ? 'active'
+                : person.status === 'pending'
+                ? 'pending'
+                : 'settled'
+            }
+          />
         </div>
 
-        {/* Contact Info (phone + email) */}
-        <div className="space-y-1 text-xs font-mono text-[var(--on-surface-variant)] mb-5">
-          {person.phone && (
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-[15px] text-[var(--outline)]">
-                call
-              </span>
-              <span>{person.phone}</span>
-            </div>
-          )}
-          <div className="flex items-center gap-2">
-            <span className="material-symbols-outlined text-[15px] text-[var(--outline)]">
-              mail
+        {/* Metadata Pills: Trust Score & UPI */}
+        <div className="flex items-center gap-1.5 flex-wrap mb-4">
+          <span
+            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${
+              isNewScore
+                ? 'bg-[var(--surface-container)] border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)]'
+                : 'bg-[var(--surface-container)] border-[var(--outline-variant)]/25 text-[var(--on-surface)]'
+            }`}
+            title={
+              isNewScore
+                ? 'New contact — trust score builds after confirmed agreements'
+                : `Trust Score: ${person.trustScore} (${person.trustRating || 'Good'})`
+            }
+          >
+            <span
+              className={`material-symbols-outlined text-[13px] ${
+                isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
+              }`}
+            >
+              {isNewScore ? 'sparkle' : 'verified_user'}
             </span>
-            <span className="truncate">{person.email}</span>
-          </div>
-          {person.secondaryEmails && person.secondaryEmails.length > 0 && (
-            <div className="flex items-center gap-2 text-[11px] text-[var(--outline)] pt-0.5">
-              <span className="material-symbols-outlined text-[14px]">school</span>
-              <span className="truncate">{person.secondaryEmails.join(', ')}</span>
-            </div>
+            {isNewScore ? (
+              <span>New</span>
+            ) : (
+              <span className="font-mono tabular-nums font-bold">{person.trustScore}</span>
+            )}
+          </span>
+
+          {person.upiId && (() => {
+            const detected = detectUPIApp(person.upiId);
+            return (
+              <span
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 text-[11px] font-semibold text-[var(--primary)]"
+                title={`UPI ID: ${person.upiId} (${detected.name})`}
+              >
+                <span className="material-symbols-outlined text-[13px]">{detected.icon}</span>
+                <span>{detected.isKnownApp ? detected.shortName : 'UPI'}</span>
+              </span>
+            );
+          })()}
+
+          {person.isShadow && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/25 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+              Invited
+            </span>
           )}
         </div>
 
         {person.matchingNote && (
-          <div className="mb-4 px-3 py-2 rounded-xl bg-[var(--surface-container)] text-xs text-[var(--on-surface-variant)] flex items-center gap-2 border border-[var(--outline-variant)]/30">
+          <div className="mb-4 px-3 py-2 rounded-xl bg-[var(--surface-container)] text-xs text-[var(--on-surface-variant)] flex items-center gap-2 border border-[var(--outline-variant)]/25">
             <span className="material-symbols-outlined text-[15px] text-[var(--primary)] shrink-0">
               sticky_note_2
             </span>
-            <span className="truncate italic">"{person.matchingNote}"</span>
+            <span className="truncate italic">&quot;{person.matchingNote}&quot;</span>
           </div>
         )}
       </div>
 
-      {/* Bottom Net Balance Box matching Stitch */}
+      {/* Bottom Net Balance Box */}
       <div className="bg-[var(--surface-container-low)] rounded-xl p-3.5 border border-[var(--outline-variant)]/20">
-        <div className="flex items-baseline justify-between mb-2 gap-2">
-          <span className="font-mono text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold">
+        <div className="flex items-baseline justify-between mb-1.5 gap-2">
+          <span className="text-[11px] uppercase tracking-wider text-[var(--on-surface-variant)] font-semibold">
             {person.status === 'pending'
               ? 'Proposed Balance'
               : isNetPositive
-              ? 'They Owe You'
+              ? 'They owe you'
               : isNetNegative
-              ? 'You Owe Them'
-              : 'Net Balance'}
+              ? 'You owe them'
+              : 'Net balance'}
           </span>
 
           <div
-            className={`font-mono text-base font-bold flex items-center ${
+            className={`font-mono tabular-nums text-base font-bold ${
               isNetPositive
                 ? 'text-[var(--secondary)]'
                 : isNetNegative
@@ -171,15 +181,28 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
                 : 'text-[var(--on-surface-variant)]'
             }`}
           >
-            {isNetPositive && <span className="mr-0.5">+</span>}
-            {isNetNegative && <span className="mr-0.5">-</span>}
-            {formatCurrency(Math.abs(person.netBalance), currency, { showDecimals: true })}
+            {person.balancesByCurrency
+              ? `${primaryVal > 0.01 ? '+' : ''}${balanceSummary.primary}`
+              : `${isNetPositive ? '+' : isNetNegative ? '-' : ''}${formatCurrency(Math.abs(person.netBalance), primaryCode, { showDecimals: true })}`}
           </div>
         </div>
 
+        {balanceSummary.secondary.length > 0 && (
+          <div className="flex items-center justify-end gap-1.5 flex-wrap mb-1.5">
+            {balanceSummary.secondary.map((sec, idx) => (
+              <span
+                key={idx}
+                className="font-mono tabular-nums text-[11px] font-semibold px-2 py-0.5 rounded bg-[var(--surface-container)] text-[var(--on-surface)]"
+              >
+                {sec}
+              </span>
+            ))}
+          </div>
+        )}
+
         {person.status === 'pending' ? (
-          <div className="flex justify-between items-center text-[11px] font-mono text-amber-600 dark:text-amber-400 pt-2 border-t border-[var(--outline-variant)]/10">
-            <span className="flex items-center gap-1">
+          <div className="flex justify-between items-center text-[11px] text-amber-700 dark:text-amber-400 pt-2 border-t border-[var(--outline-variant)]/15">
+            <span className="flex items-center gap-1 font-medium">
               <span className="material-symbols-outlined text-[13px]">schedule</span>
               <span>Awaiting acceptance</span>
             </span>
@@ -188,35 +211,45 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
             </span>
           </div>
         ) : isSettled ? (
-          <div className="flex justify-between items-center text-[11px] font-mono text-[var(--on-surface-variant)] pt-2 border-t border-[var(--outline-variant)]/10">
-            <span>Historical Volume:</span>
-            <span className="font-semibold text-[var(--on-surface)]">
-              {formatCurrency(person.lentAmount + person.owedAmount, currency)}
+          <div className="flex justify-between items-center text-[11px] text-[var(--on-surface-variant)] pt-2 border-t border-[var(--outline-variant)]/15">
+            <span>Lifetime volume</span>
+            <span className="font-mono tabular-nums font-semibold text-[var(--on-surface)]">
+              {formatCurrency(displayVolume, primaryCode)}
             </span>
           </div>
         ) : (
-          <div className="flex justify-between items-center text-[11px] font-mono text-[var(--on-surface-variant)] pt-2 border-t border-[var(--outline-variant)]/10">
-            <span>Lent: {formatCurrency(person.lentAmount, currency)}</span>
-            <span>Borrowed: {formatCurrency(person.owedAmount, currency)}</span>
+          <div className="flex justify-between items-center text-[11px] text-[var(--on-surface-variant)] pt-2 border-t border-[var(--outline-variant)]/15">
+            <span>
+              Lent:{' '}
+              <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                {formatCurrency(person.lentAmount, primaryCode)}
+              </strong>
+            </span>
+            <span>
+              Borrowed:{' '}
+              <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                {formatCurrency(person.owedAmount, primaryCode)}
+              </strong>
+            </span>
           </div>
         )}
 
-        <div className="mt-3 pt-2 border-t border-[var(--outline-variant)]/20 flex items-center gap-1.5">
+        <div className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/20 flex items-center gap-1.5">
           <Link
             href={`/directory/detail?id=${person.id}`}
-            className="flex-1 py-1.5 px-2.5 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] rounded-lg text-center font-mono text-xs font-semibold text-[var(--on-surface)] transition-colors border border-[var(--outline-variant)]/20 flex items-center justify-center gap-1"
+            className="flex-1 min-h-[40px] py-1.5 px-2.5 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] rounded-xl text-xs font-semibold text-[var(--on-surface)] transition-colors border border-[var(--outline-variant)]/25 flex items-center justify-center gap-1"
           >
-            <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">menu_book</span>
+            <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">menu_book</span>
             <span>Ledger</span>
           </Link>
 
           {person.owedAmount > 0 && person.status === 'active' && (
             <Link
               href={`/directory/detail?id=${person.id}&action=pay`}
-              className="py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-mono text-xs font-bold transition-colors flex items-center justify-center gap-1 shadow-2xs"
+              className="min-h-[40px] py-1.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1 shadow-2xs"
               title={`Pay or settle balance with ${person.name}`}
             >
-              <span className="material-symbols-outlined text-[14px]">payments</span>
+              <span className="material-symbols-outlined text-[15px]">payments</span>
               <span>Pay</span>
             </Link>
           )}
@@ -224,10 +257,10 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
           <button
             type="button"
             onClick={() => onRecordDebt?.(person.id)}
-            className="py-1.5 px-2.5 bg-[var(--primary)] text-[var(--on-primary)] rounded-lg font-mono text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-1 cursor-pointer"
+            className="min-h-[40px] py-1.5 px-3 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-1 cursor-pointer"
             title="Record a new transaction with this person"
           >
-            <span className="material-symbols-outlined text-[14px]">add</span>
+            <span className="material-symbols-outlined text-[15px]">add</span>
             <span>Record</span>
           </button>
         </div>

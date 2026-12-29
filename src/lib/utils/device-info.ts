@@ -26,6 +26,20 @@ export interface DeviceContext {
   recentErrors?: string[];
 }
 
+interface NetworkInformation {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+}
+
+interface NavigatorWithExtensions extends Navigator {
+  connection?: NetworkInformation;
+  mozConnection?: NetworkInformation;
+  webkitConnection?: NetworkInformation;
+  standalone?: boolean;
+  deviceMemory?: number;
+}
+
 export function getDeviceContext(): DeviceContext {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
     return {
@@ -96,7 +110,8 @@ export function getDeviceContext(): DeviceContext {
 
   // Network & Connection Info
   let network = navigator.onLine ? 'Online' : 'Offline';
-  const navConn = (navigator as any).connection || (navigator as any).mozConnection || (navigator as any).webkitConnection;
+  const navExt = navigator as NavigatorWithExtensions;
+  const navConn = navExt.connection || navExt.mozConnection || navExt.webkitConnection;
   if (navConn) {
     const type = navConn.effectiveType ? navConn.effectiveType.toUpperCase() : '';
     const downlink = navConn.downlink ? `~${navConn.downlink}Mbps` : '';
@@ -108,7 +123,7 @@ export function getDeviceContext(): DeviceContext {
   // PWA Standalone Detection
   const isPWA =
     window.matchMedia('(display-mode: standalone)').matches ||
-    (navigator as any).standalone === true;
+    navExt.standalone === true;
 
   // Active UI Theme
   const isDark = document.documentElement.classList.contains('dark') ||
@@ -116,8 +131,8 @@ export function getDeviceContext(): DeviceContext {
   const theme = isDark ? 'Dark Mode' : 'Light Mode';
 
   // System Hardware Specs
-  const memory = (navigator as any).deviceMemory
-    ? `~${(navigator as any).deviceMemory} GB RAM`
+  const memory = navExt.deviceMemory
+    ? `~${navExt.deviceMemory} GB RAM`
     : undefined;
   const cores = navigator.hardwareConcurrency
     ? `${navigator.hardwareConcurrency} Cores`
@@ -127,7 +142,7 @@ export function getDeviceContext(): DeviceContext {
   let timezone = 'UTC';
   try {
     timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch (_) {}
+  } catch {}
 
   const now = new Date();
   const localTime = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) +

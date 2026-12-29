@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useId, useMemo } from 'react';
 import { Modal } from '../ui/Modal';
 import { createClient } from '@/lib/supabase/client';
-import { Debt } from '@/lib/types/database';
+import type { Debt } from '@/lib/types/database';
 import { getCleanDebtNotes, buildDebtNotesWithMetadata } from '@/lib/utils/split-bills';
+import { invalidateLedgerCache } from '@/lib/stores/ledger-store';
+import { useToast } from '@/components/ui/ToastProvider';
 
 interface CounterpartyNoteModalProps {
   isOpen: boolean;
@@ -21,7 +23,9 @@ export function CounterpartyNoteModal({
   currentUserId,
   onNoteUpdated,
 }: CounterpartyNoteModalProps) {
-  const supabase = React.useMemo(() => createClient(), []);
+  const supabase = useMemo(() => createClient(), []);
+  const { toast } = useToast();
+  const idPrefix = useId();
   const isCreator = debt.created_by === currentUserId;
 
   const [creatorNote, setCreatorNote] = useState(() => getCleanDebtNotes(debt.notes));
@@ -73,7 +77,6 @@ export function CounterpartyNoteModal({
 
       if (updateError) throw updateError;
 
-      // Log note update in activity log for audit transparency
       await supabase.from('activity_log').insert({
         user_id: currentUserId,
         debt_id: debt.id,
@@ -84,12 +87,16 @@ export function CounterpartyNoteModal({
         },
       });
 
+      invalidateLedgerCache();
+      toast.success('Note saved.');
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       onNoteUpdated?.();
       onClose();
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Error updating note:', err);
-      setError(err.message || 'Failed to update note');
+      const msg = err instanceof Error ? err.message : 'Failed to update note';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -100,12 +107,12 @@ export function CounterpartyNoteModal({
       isOpen={isOpen}
       onClose={onClose}
       title="Transaction Notes"
-      subtitle="Transparent 2-sided notes for both lender & borrower"
+      subtitle="Shared two-sided notes visible to both friends"
       maxWidth="max-w-lg"
     >
-      <form onSubmit={handleSave} className="space-y-4">
+      <form onSubmit={handleSave} className="space-y-4 font-sans">
         {error && (
-          <div className="p-3 rounded-lg bg-red-50 dark:bg-red-900/20 text-[var(--error)] text-sm border border-[var(--error)]/20">
+          <div className="p-3 rounded-xl bg-red-500/10 text-[var(--error)] text-xs border border-[var(--error)]/25">
             {error}
           </div>
         )}
@@ -113,13 +120,16 @@ export function CounterpartyNoteModal({
         {/* Side 1: Creator Note */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] flex items-center gap-1.5">
-              <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">
+            <label
+              htmlFor={`${idPrefix}-creator-note`}
+              className="text-xs font-semibold text-[var(--on-surface-variant)] flex items-center gap-1.5"
+            >
+              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
                 edit_note
               </span>
-              <span>Creator's Note</span>
+              <span>Creator&apos;s Note</span>
               {isCreator && (
-                <span className="text-[10px] text-[var(--primary)] bg-[var(--primary)]/10 px-1.5 py-0.5 rounded font-mono">
+                <span className="text-[10px] font-semibold text-[var(--primary)] bg-[var(--primary)]/10 px-1.5 py-0.5 rounded">
                   You
                 </span>
               )}
@@ -128,15 +138,20 @@ export function CounterpartyNoteModal({
 
           {isCreator ? (
             <textarea
+              id={`${idPrefix}-creator-note`}
               value={creatorNote}
               onChange={(e) => setCreatorNote(e.target.value)}
               rows={3}
-              placeholder="e.g. Dinner split, loan for textbooks, Uber ride..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--primary)]"
+              placeholder="e.g. Dinner split, textbook loan, shared cab..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--primary)]"
             />
           ) : (
             <div className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 text-xs text-[var(--on-surface)] italic">
-              {getCleanDebtNotes(debt.notes) ? `"${getCleanDebtNotes(debt.notes)}"` : <span className="text-[var(--outline)] not-italic">No note added by creator.</span>}
+              {getCleanDebtNotes(debt.notes) ? (
+                <>&ldquo;{getCleanDebtNotes(debt.notes)}&rdquo;</>
+              ) : (
+                <span className="text-[var(--outline)] not-italic">No note added by creator.</span>
+              )}
             </div>
           )}
         </div>
@@ -144,13 +159,16 @@ export function CounterpartyNoteModal({
         {/* Side 2: Counterparty Note */}
         <div>
           <div className="flex items-center justify-between mb-1.5">
-            <label className="font-mono text-xs tracking-wider uppercase text-[var(--on-surface-variant)] flex items-center gap-1.5">
-              <span className="material-symbols-outlined text-[15px] text-[var(--secondary)]">
+            <label
+              htmlFor={`${idPrefix}-counterparty-note`}
+              className="text-xs font-semibold text-[var(--on-surface-variant)] flex items-center gap-1.5"
+            >
+              <span className="material-symbols-outlined text-[16px] text-[var(--secondary)]">
                 quick_reference_all
               </span>
-              <span>Counterparty's Note</span>
+              <span>Friend&apos;s Note</span>
               {!isCreator && (
-                <span className="text-[10px] text-[var(--secondary)] bg-[var(--secondary)]/10 px-1.5 py-0.5 rounded font-mono">
+                <span className="text-[10px] font-semibold text-[var(--secondary)] bg-[var(--secondary)]/10 px-1.5 py-0.5 rounded">
                   You
                 </span>
               )}
@@ -159,19 +177,20 @@ export function CounterpartyNoteModal({
 
           {!isCreator ? (
             <textarea
+              id={`${idPrefix}-counterparty-note`}
               value={counterpartyNote}
               onChange={(e) => setCounterpartyNote(e.target.value)}
               rows={3}
-              placeholder="e.g. Paid via GPay ref #849102, Trip share settled partly..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-sm outline-none focus:border-[var(--secondary)]"
+              placeholder="e.g. Paid via UPI ref #849102, half settled..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-[var(--on-surface)] text-base md:text-sm outline-none focus:border-[var(--secondary)]"
             />
           ) : (
             <div className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 text-xs text-[var(--on-surface)] italic">
               {debt.counterparty_notes ? (
-                `"${debt.counterparty_notes}"`
+                <>&ldquo;{debt.counterparty_notes}&rdquo;</>
               ) : (
                 <span className="text-[var(--outline)] not-italic">
-                  No note added by counterparty yet.
+                  No note added by your friend yet.
                 </span>
               )}
             </div>
@@ -182,14 +201,14 @@ export function CounterpartyNoteModal({
           <button
             type="button"
             onClick={onClose}
-            className="flex-1 py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/40 font-mono text-xs font-semibold text-[var(--on-surface)] hover:bg-[var(--surface-container)]"
+            className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl border border-[var(--outline-variant)]/40 text-xs font-semibold text-[var(--on-surface)] hover:bg-[var(--surface-container)] cursor-pointer"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={loading}
-            className="flex-1 py-2.5 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-mono text-xs font-bold hover:opacity-95 disabled:opacity-50 flex items-center justify-center gap-1.5"
+            className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 disabled:opacity-50 flex items-center justify-center gap-1.5 cursor-pointer"
           >
             <span className="material-symbols-outlined text-[16px]">save</span>
             <span>{loading ? 'Saving...' : 'Save Note'}</span>

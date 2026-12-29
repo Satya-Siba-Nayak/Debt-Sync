@@ -1,14 +1,26 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { calculateDebtBalance } from './interest';
-import { getDebtDisplayLabel, getCleanDebtNotes, parseSplitDetails } from './split-bills';
+import { getCleanDebtNotes, parseSplitDetails } from './split-bills';
 
-function escapeCSV(val: any): string {
+function escapeCSV(val: unknown): string {
   if (val === null || val === undefined) return '';
-  const str = String(val);
+  let str = String(val);
+  // Neutralize CSV formula injection in spreadsheet tools
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+function formatSafeISODate(val: string | null | undefined, includeTime = false): string {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  const iso = d.toISOString();
+  return includeTime ? iso : iso.split('T')[0];
 }
 
 /**
@@ -20,7 +32,6 @@ export async function exportUserDataToCSV(
   userId: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    // 1. Fetch user profile & settings
     const { data: profile } = await supabase
       .from('profiles')
       .select('*')
@@ -33,7 +44,6 @@ export async function exportUserDataToCSV(
       .eq('user_id', userId)
       .single();
 
-    // 2. Fetch debts where user is lender or borrower
     const { data: debts, error: debtsErr } = await supabase
       .from('debts')
       .select(`
@@ -46,9 +56,20 @@ export async function exportUserDataToCSV(
 
     if (debtsErr) throw debtsErr;
 
-    // 3. Fetch all payments related to these debts
-    const debtIds = (debts || []).map((d: any) => d.id);
-    let payments: any[] = [];
+    const debtIds = (debts || []).map((d) => d.id);
+    let payments: Array<{
+      id: string;
+      debt_id: string;
+      created_at: string;
+      paid_by: string | null;
+      amount: number;
+      currency: string;
+      payment_method?: string | null;
+      transaction_ref?: string | null;
+      is_verified?: boolean;
+      verified_at?: string | null;
+      note?: string | null;
+    }> = [];
     if (debtIds.length > 0) {
       const { data: paymentData } = await supabase
         .from('payments')
@@ -58,7 +79,6 @@ export async function exportUserDataToCSV(
       payments = paymentData || [];
     }
 
-    // 4. Fetch user contacts
     const { data: contacts } = await supabase
       .from('contacts')
       .select(`
@@ -67,14 +87,12 @@ export async function exportUserDataToCSV(
       `)
       .eq('owner_id', userId);
 
-    // Build CSV content
     const lines: string[] = [];
 
-    // Header & Meta
     lines.push('# DEBTSYNC FINANCIAL ARCHIVE');
     lines.push(`# Export Timestamp: ${new Date().toISOString()}`);
     lines.push(
-      `# Account Holder: ${profile?.full_name || 'User'} (${profile?.email || 'N/A'}, Phone: ${profile?.phone || 'N/A'})`
+      `# Account Holder: ${escapeCSV(profile?.full_name || 'User')} (${escapeCSV(profile?.email || 'N/A')}, Phone: ${escapeCSV(profile?.phone || 'N/A')})`
     );
     lines.push(`# Default Currency: ${(settings?.default_currency || 'inr').toUpperCase()}`);
     lines.push('');
@@ -109,13 +127,13 @@ export async function exportUserDataToCSV(
     for (const d of debts || []) {
       const isLender = d.lender_id === userId;
       const counterparty = isLender ? d.borrower : d.lender;
-      const debtPayments = payments.filter((p: any) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
+      const debtPayments = payments.filter((p) => p.debt_id === d.id);
+      const calc = calculateDebtBalance(d, debtPayments as never);
 
       lines.push(
         [
           d.id,
-          d.created_at ? new Date(d.created_at).toISOString().split('T')[0] : '',
+          formatSafeISODate(d.created_at),
           isLender ? 'Lender' : 'Borrower',
           isLender ? 'Lent' : 'Borrowed',
           counterparty?.full_name || 'Counterparty',
@@ -130,7 +148,7 @@ export async function exportUserDataToCSV(
           calc.totalPaid,
           calc.currentBalance,
           d.status,
-          d.due_date ? new Date(d.due_date).toISOString().split('T')[0] : '',
+          formatSafeISODate(d.due_date),
           (() => {
             const split = parseSplitDetails(d);
             const cleanNote = getCleanDebtNotes(d.notes);
@@ -157,6 +175,8 @@ export async function exportUserDataToCSV(
         'Paid By',
         'Amount',
         'Currency',
+        'Payment Method',
+        'Transaction Ref',
         'Verification Status',
         'Verified At',
         'Note',
@@ -166,16 +186,27 @@ export async function exportUserDataToCSV(
     );
 
     for (const p of payments) {
+      const isDisputed =
+        (typeof p.note === 'string' && p.note.includes('[DISPUTED]')) ||
+        (p.is_verified === false && p.verified_at != null);
+      const statusLabel = isDisputed
+        ? 'Disputed'
+        : p.is_verified === false
+        ? 'Pending Verification'
+        : 'Verified';
+
       lines.push(
         [
           p.id,
           p.debt_id,
-          p.created_at ? new Date(p.created_at).toISOString().split('T')[0] : '',
+          formatSafeISODate(p.created_at),
           p.paid_by === userId ? 'You' : 'Counterparty',
           p.amount,
           (p.currency || 'inr').toUpperCase(),
-          p.is_verified === false ? 'Pending Verification' : 'Verified',
-          p.verified_at ? new Date(p.verified_at).toISOString() : '',
+          p.payment_method || '',
+          p.transaction_ref || '',
+          statusLabel,
+          formatSafeISODate(p.verified_at, true),
           p.note || '',
         ]
           .map(escapeCSV)
@@ -194,14 +225,16 @@ export async function exportUserDataToCSV(
     );
 
     for (const c of contacts || []) {
+      const profRaw = (c as { profile?: { full_name?: string; email?: string; phone?: string } | Array<{ full_name?: string; email?: string; phone?: string }> }).profile;
+      const prof = Array.isArray(profRaw) ? profRaw[0] : profRaw;
       lines.push(
         [
           c.contact_id,
-          (c as any).profile?.full_name || '',
-          (c as any).profile?.email || '',
-          (c as any).profile?.phone || '',
+          prof?.full_name || '',
+          prof?.email || '',
+          prof?.phone || '',
           c.nickname || '',
-          c.created_at ? new Date(c.created_at).toISOString().split('T')[0] : '',
+          formatSafeISODate(c.created_at),
         ]
           .map(escapeCSV)
           .join(',')
@@ -221,8 +254,9 @@ export async function exportUserDataToCSV(
     URL.revokeObjectURL(url);
 
     return { success: true };
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to export CSV';
     console.error('CSV Export Error:', err);
-    return { success: false, error: err.message || 'Failed to export CSV' };
+    return { success: false, error: message };
   }
 }

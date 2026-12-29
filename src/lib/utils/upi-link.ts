@@ -33,14 +33,18 @@ export function generateUPILink(
   transactionNote?: string
 ): string {
   if (!upiId) return '';
+  if ((currency || 'INR').trim().toLowerCase() !== 'inr') return '';
 
   const cleanVpa = upiId.trim();
-  // Clean payee name (alphanumeric and spaces only, max 50 chars)
-  const cleanName = (payeeName || 'Counterparty')
-    .replace(/[^a-zA-Z0-9\s]/g, '')
+  // Clean payee name: preserve letters/numbers/spaces across scripts, remove URI-breaking delimiters, max 50 chars
+  const asciiName = (payeeName || 'Counterparty')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .substring(0, 50);
+  const cleanName = asciiName || 'Counterparty';
 
   const parts: string[] = [];
   parts.push(`pa=${encodeURIComponent(cleanVpa)}`);
@@ -52,12 +56,13 @@ export function generateUPILink(
     parts.push(`am=${amount.toFixed(2)}`);
   }
 
-  parts.push(`cu=${encodeURIComponent(currency.toUpperCase() || 'INR')}`);
+  parts.push('cu=INR');
 
   if (transactionNote) {
-    // Clean note: alphanumeric and spaces only, strictly no #, %, &, ?, /
     const cleanNote = transactionNote
-      .replace(/[^a-zA-Z0-9\s]/g, '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
       .substring(0, 50);
@@ -66,12 +71,6 @@ export function generateUPILink(
       parts.push(`tn=${encodeURIComponent(cleanNote)}`);
     }
   }
-
-  // CRITICAL NPCI P2P RULE:
-  // Strictly omit 'mc' (Merchant Category Code) and 'mode' (Collect/Mandate).
-  // Including mc='0000' or mode='02' causes bank switches (SBI, HDFC, ICICI, etc.)
-  // to reject the transaction with "Declined by bank" or "Invalid Merchant / Unsigned Mandate"
-  // because personal savings accounts cannot process merchant codes or unsigned mandates.
 
   return `upi://pay?${parts.join('&')}`;
 }
@@ -140,20 +139,19 @@ export function detectUPIApp(upiId?: string | null): DetectedUPIApp {
 
   const handle = parts[1];
 
-  // 1. Google Pay (GPay) handles: @okhdfcbank, @okaxis, @oksbi, @okicici
-  if (handle.startsWith('ok')) {
-    const rawBank = handle.slice(2);
-    let bankName = rawBank.toUpperCase();
-    if (rawBank === 'hdfcbank') bankName = 'HDFC Bank';
-    else if (rawBank === 'axis') bankName = 'Axis Bank';
-    else if (rawBank === 'sbi') bankName = 'State Bank of India';
-    else if (rawBank === 'icici') bankName = 'ICICI Bank';
-
+  // 1. Google Pay (GPay) exact known handles
+  const gpayBanks: Record<string, string> = {
+    okhdfcbank: 'HDFC Bank',
+    okaxis: 'Axis Bank',
+    oksbi: 'State Bank of India',
+    okicici: 'ICICI Bank',
+  };
+  if (gpayBanks[handle]) {
     return {
       appId: 'gpay',
       name: 'Google Pay',
       shortName: 'GPay',
-      bank: bankName,
+      bank: gpayBanks[handle],
       icon: 'smartphone',
       badgeClass: 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/25',
       isKnownApp: true,
@@ -174,19 +172,20 @@ export function detectUPIApp(upiId?: string | null): DetectedUPIApp {
     };
   }
 
-  // 3. Paytm handles: @paytm, @ptaxis, @pthdfc, @ptsbi, @ptyes
-  if (handle.includes('paytm') || handle.startsWith('pt')) {
-    let bankName = 'Paytm Payments Bank';
-    if (handle === 'ptaxis') bankName = 'Axis Bank';
-    else if (handle === 'pthdfc') bankName = 'HDFC Bank';
-    else if (handle === 'ptsbi') bankName = 'SBI';
-    else if (handle === 'ptyes') bankName = 'Yes Bank';
-
+  // 3. Paytm exact known handles
+  const paytmBanks: Record<string, string> = {
+    paytm: 'Paytm Payments Bank',
+    ptaxis: 'Axis Bank',
+    pthdfc: 'HDFC Bank',
+    ptsbi: 'SBI',
+    ptyes: 'Yes Bank',
+  };
+  if (paytmBanks[handle]) {
     return {
       appId: 'paytm',
       name: 'Paytm UPI',
       shortName: 'Paytm',
-      bank: bankName,
+      bank: paytmBanks[handle],
       icon: 'account_balance_wallet',
       badgeClass: 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border-cyan-500/25',
       isKnownApp: true,
@@ -334,7 +333,20 @@ export function detectUPIApp(upiId?: string | null): DetectedUPIApp {
 export function isUPIMethod(method?: string | null): boolean {
   if (!method) return false;
   const m = method.toLowerCase();
-  return ['upi', 'gpay', 'google_pay', 'phonepe', 'paytm', 'bhim', 'cred', 'slice', 'revolut'].includes(m);
+  return [
+    'upi',
+    'gpay',
+    'google_pay',
+    'phonepe',
+    'paytm',
+    'bhim',
+    'cred',
+    'slice',
+    'revolut',
+    'amazonpay',
+    'navi',
+    'jupiter',
+  ].includes(m);
 }
 
 /**
@@ -614,6 +626,36 @@ export const UPI_POPULAR_APPS: UPIAppLauncher[] = [
     badgeClass: 'bg-neutral-500/10 text-neutral-800 dark:text-neutral-200 border-neutral-500/25',
     androidPackage: 'com.dreamplug.androidapp',
     iosSchemePrefix: 'cred://pay',
+    fallbackScheme: 'upi://pay',
+  },
+  {
+    id: 'amazonpay',
+    name: 'Amazon Pay',
+    shortName: 'Amazon',
+    icon: 'shopping_bag',
+    badgeClass: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25',
+    androidPackage: 'in.amazon.mShop.android.shopping',
+    iosSchemePrefix: 'amazon://',
+    fallbackScheme: 'upi://pay',
+  },
+  {
+    id: 'navi',
+    name: 'Navi UPI',
+    shortName: 'Navi',
+    icon: 'savings',
+    badgeClass: 'bg-blue-600/10 text-blue-700 dark:text-blue-300 border-blue-600/25',
+    androidPackage: 'com.naviapp',
+    iosSchemePrefix: 'navi://upi/pay',
+    fallbackScheme: 'upi://pay',
+  },
+  {
+    id: 'jupiter',
+    name: 'Jupiter UPI',
+    shortName: 'Jupiter',
+    icon: 'savings',
+    badgeClass: 'bg-orange-500/10 text-orange-600 dark:text-orange-400 border-orange-500/25',
+    androidPackage: 'money.jupiter',
+    iosSchemePrefix: 'jupiter://upi/pay',
     fallbackScheme: 'upi://pay',
   },
   {

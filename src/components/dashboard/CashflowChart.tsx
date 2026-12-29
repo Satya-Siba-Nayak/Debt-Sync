@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Chart, registerables } from 'chart.js';
 import { Debt, Payment } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import { generateCashflowData, generatePortfolioGrowthData } from '@/lib/utils/chart-data';
+import { calculatePortfolioAccrualRates } from '@/lib/utils/interest';
 
 Chart.register(...registerables);
 
@@ -27,10 +28,6 @@ export function CashflowChart({
   const [viewMode, setViewMode] = useState<'growth' | 'cashflow'>('growth');
   const [projDays, setProjDays] = useState<30 | 90 | 365>(30);
   const [cashflowPeriod, setCashflowPeriod] = useState<'1M' | '3M' | '1Y'>('3M');
-
-  const activeDebts = debts.filter((d) => d.status !== 'declined');
-
-  // Compute real data
   const [themeKey, setThemeKey] = useState(0);
 
   useEffect(() => {
@@ -39,19 +36,35 @@ export function CashflowChart({
     return () => window.removeEventListener('debtsync:theme_change', handleThemeChange);
   }, []);
 
-  const growthData = generatePortfolioGrowthData(
-    activeDebts,
-    payments,
-    currentUserId || '',
-    projDays
+  const activeDebts = useMemo(
+    () => debts.filter((d) => d.status !== 'declined'),
+    [debts]
   );
 
-  const cashflowData = generateCashflowData(
-    activeDebts,
-    payments,
-    currentUserId || '',
-    cashflowPeriod
+  const accrualRates = useMemo(
+    () => calculatePortfolioAccrualRates(activeDebts, payments, currentUserId || undefined),
+    [activeDebts, payments, currentUserId]
   );
+
+  const hasLiveAccrual =
+    accrualRates.dailyInterestGrowth > 0 || accrualRates.borrowingDailyInterestGrowth > 0;
+
+  const growthData = useMemo(
+    () => generatePortfolioGrowthData(activeDebts, payments, currentUserId || '', projDays),
+    [activeDebts, payments, currentUserId, projDays]
+  );
+
+  const cashflowData = useMemo(
+    () => generateCashflowData(activeDebts, payments, currentUserId || '', cashflowPeriod),
+    [activeDebts, payments, currentUserId, cashflowPeriod]
+  );
+
+  const chartAriaLabel = useMemo(() => {
+    if (viewMode === 'growth') {
+      return `Portfolio growth and ${projDays}-day projection line chart comparing amounts owed to you and amounts you owe in ${currency.toUpperCase()}`;
+    }
+    return `Cashflow movement bar chart showing money in and money out over ${cashflowPeriod} in ${currency.toUpperCase()}`;
+  }, [viewMode, projDays, cashflowPeriod, currency]);
 
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -64,20 +77,19 @@ export function CashflowChart({
     }
 
     const isDark = document.documentElement.classList.contains('dark');
-    const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
-    const textColor = isDark ? '#9198a1' : '#6f797a';
-    const tooltipBg = isDark ? '#1c2128' : '#ffffff';
-    const tooltipText = isDark ? '#e6edf3' : '#131c28';
-    const tooltipBorder = isDark ? '#30363d' : '#bfc8c9';
+    const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.06)';
+    const textColor = isDark ? '#94a3b8' : '#475569';
+    const tooltipBg = isDark ? '#171f29' : '#ffffff';
+    const tooltipText = isDark ? '#f1f5f9' : '#0f172a';
+    const tooltipBorder = isDark ? '#2c384a' : '#cbd5e1';
 
     if (viewMode === 'growth') {
-      // Linear Gradients for Area Fill
       const gradLent = ctx.createLinearGradient(0, 0, 0, 300);
-      gradLent.addColorStop(0, isDark ? 'rgba(52, 211, 153, 0.35)' : 'rgba(0, 106, 105, 0.25)');
+      gradLent.addColorStop(0, isDark ? 'rgba(52, 211, 153, 0.30)' : 'rgba(5, 150, 105, 0.22)');
       gradLent.addColorStop(1, 'rgba(52, 211, 153, 0.0)');
 
       const gradOwed = ctx.createLinearGradient(0, 0, 0, 300);
-      gradOwed.addColorStop(0, isDark ? 'rgba(248, 113, 113, 0.30)' : 'rgba(186, 26, 26, 0.20)');
+      gradOwed.addColorStop(0, isDark ? 'rgba(248, 113, 113, 0.28)' : 'rgba(220, 38, 38, 0.18)');
       gradOwed.addColorStop(1, 'rgba(248, 113, 113, 0.0)');
 
       chartInstanceRef.current = new Chart(ctx, {
@@ -88,20 +100,20 @@ export function CashflowChart({
             {
               label: 'Owed to You (Historical)',
               data: growthData.historicalOwedToYou,
-              borderColor: isDark ? '#34d399' : '#006a69',
+              borderColor: isDark ? '#34d399' : '#059669',
               backgroundColor: gradLent,
               fill: true,
               borderWidth: 2.5,
               tension: 0.3,
               pointRadius: 0,
               pointHoverRadius: 5,
-              pointHoverBackgroundColor: isDark ? '#34d399' : '#006a69',
+              pointHoverBackgroundColor: isDark ? '#34d399' : '#059669',
               spanGaps: false,
             },
             {
               label: 'Owed to You (Projected)',
               data: growthData.projectedOwedToYou,
-              borderColor: isDark ? '#34d399' : '#006a69',
+              borderColor: isDark ? '#34d399' : '#059669',
               borderDash: [6, 4],
               borderWidth: 2,
               fill: false,
@@ -113,20 +125,20 @@ export function CashflowChart({
             {
               label: 'You Owe (Historical)',
               data: growthData.historicalYouOwe,
-              borderColor: isDark ? '#f87171' : '#ba1a1a',
+              borderColor: isDark ? '#f87171' : '#dc2626',
               backgroundColor: gradOwed,
               fill: true,
               borderWidth: 2.5,
               tension: 0.3,
               pointRadius: 0,
               pointHoverRadius: 5,
-              pointHoverBackgroundColor: isDark ? '#f87171' : '#ba1a1a',
+              pointHoverBackgroundColor: isDark ? '#f87171' : '#dc2626',
               spanGaps: false,
             },
             {
               label: 'You Owe (Projected)',
               data: growthData.projectedYouOwe,
-              borderColor: isDark ? '#f87171' : '#ba1a1a',
+              borderColor: isDark ? '#f87171' : '#dc2626',
               borderDash: [6, 4],
               borderWidth: 2,
               fill: false,
@@ -145,9 +157,7 @@ export function CashflowChart({
             intersect: false,
           },
           plugins: {
-            legend: {
-              display: false,
-            },
+            legend: { display: false },
             tooltip: {
               backgroundColor: tooltipBg,
               titleColor: tooltipText,
@@ -156,8 +166,8 @@ export function CashflowChart({
               borderWidth: 1,
               padding: 10,
               boxPadding: 4,
-              bodyFont: { family: 'JetBrains Mono', size: 12 },
-              titleFont: { family: 'Hanken Grotesk', weight: 'bold', size: 13 },
+              bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+              titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
               callbacks: {
                 label: (context) => {
                   const val = context.parsed.y;
@@ -175,7 +185,7 @@ export function CashflowChart({
               grid: { color: gridColor },
               ticks: {
                 color: textColor,
-                font: { family: 'JetBrains Mono', size: 10 },
+                font: { family: 'JetBrains Mono, monospace', size: 10 },
                 maxRotation: 0,
                 autoSkip: true,
                 maxTicksLimit: 7,
@@ -186,7 +196,7 @@ export function CashflowChart({
               grid: { color: gridColor },
               ticks: {
                 color: textColor,
-                font: { family: 'JetBrains Mono', size: 11 },
+                font: { family: 'JetBrains Mono, monospace', size: 11 },
                 callback: (v) => formatCurrency(Number(v), currency),
               },
             },
@@ -194,7 +204,6 @@ export function CashflowChart({
         },
       });
     } else {
-      // Cashflow Bar Chart
       chartInstanceRef.current = new Chart(ctx, {
         type: 'bar',
         data: {
@@ -203,14 +212,14 @@ export function CashflowChart({
             {
               label: 'Money In (Repayments)',
               data: cashflowData.map((d) => d.moneyIn),
-              backgroundColor: isDark ? 'rgba(52, 211, 153, 0.85)' : 'rgba(0, 106, 105, 0.85)',
+              backgroundColor: isDark ? 'rgba(52, 211, 153, 0.85)' : 'rgba(5, 150, 105, 0.85)',
               borderRadius: 6,
               borderSkipped: false,
             },
             {
               label: 'Money Out (Loans)',
               data: cashflowData.map((d) => d.moneyOut),
-              backgroundColor: isDark ? 'rgba(56, 217, 217, 0.75)' : 'rgba(0, 67, 73, 0.75)',
+              backgroundColor: isDark ? 'rgba(45, 212, 191, 0.75)' : 'rgba(15, 118, 110, 0.8)',
               borderRadius: 6,
               borderSkipped: false,
             },
@@ -220,9 +229,7 @@ export function CashflowChart({
           responsive: true,
           maintainAspectRatio: false,
           plugins: {
-            legend: {
-              display: false,
-            },
+            legend: { display: false },
             tooltip: {
               backgroundColor: tooltipBg,
               titleColor: tooltipText,
@@ -231,8 +238,8 @@ export function CashflowChart({
               borderWidth: 1,
               padding: 10,
               boxPadding: 4,
-              bodyFont: { family: 'JetBrains Mono', size: 12 },
-              titleFont: { family: 'Hanken Grotesk', weight: 'bold', size: 13 },
+              bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+              titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
               callbacks: {
                 label: (context) => {
                   const val = context.parsed.y;
@@ -246,7 +253,7 @@ export function CashflowChart({
               grid: { color: gridColor },
               ticks: {
                 color: textColor,
-                font: { family: 'JetBrains Mono', size: 10 },
+                font: { family: 'JetBrains Mono, monospace', size: 10 },
                 maxRotation: 0,
                 autoSkip: true,
                 maxTicksLimit: 7,
@@ -257,7 +264,7 @@ export function CashflowChart({
               grid: { color: gridColor },
               ticks: {
                 color: textColor,
-                font: { family: 'JetBrains Mono', size: 11 },
+                font: { family: 'JetBrains Mono, monospace', size: 11 },
                 callback: (v) => formatCurrency(Number(v), currency),
               },
             },
@@ -272,10 +279,10 @@ export function CashflowChart({
         chartInstanceRef.current = null;
       }
     };
-  }, [viewMode, projDays, cashflowPeriod, growthData, cashflowData, currency, themeKey]);
+  }, [viewMode, growthData, cashflowData, currency, themeKey]);
 
   return (
-    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-8 border border-[var(--outline-variant)]/30 flex flex-col h-[400px] shadow-sm overflow-hidden">
+    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 flex flex-col min-h-[340px] sm:min-h-[380px] shadow-sm">
       {/* Header with Title, Mode Switcher & Timeframe Buttons */}
       <div className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 min-w-0">
         <div className="min-w-0 flex-1">
@@ -283,28 +290,27 @@ export function CashflowChart({
             <h3 className="font-heading text-lg md:text-xl font-bold text-[var(--on-surface)]">
               {viewMode === 'growth' ? 'Portfolio Growth & Projection' : 'Cashflow Movement'}
             </h3>
-            {viewMode === 'growth' && growthData.hasActiveInterest && (
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-bold uppercase tracking-wider flex items-center gap-1 shrink-0">
+            {viewMode === 'growth' && (growthData.hasActiveInterest || hasLiveAccrual) && (
+              <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-bold uppercase tracking-wider flex items-center gap-1 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 Live Interest
               </span>
             )}
           </div>
-          <p className="font-mono text-xs text-[var(--on-surface-variant)] mt-0.5 truncate max-w-md">
+          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
             {viewMode === 'growth'
-              ? 'Historical balances with continuous compound interest projection'
-              : 'Money In (Repayments collected) vs Money Out (Loans disbursed)'}
+              ? 'Historical balances with continuous compounding projection'
+              : 'Money In (repayments collected) vs Money Out (loans disbursed)'}
           </p>
         </div>
 
-        {/* Action Pills: Pinned strictly to the top-right corner on desktop */}
-        <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto sm:ml-auto">
+        <div className="flex items-center gap-2 flex-wrap shrink-0 self-start sm:self-auto">
           {/* Mode Selector */}
           <div className="flex bg-[var(--surface-container)] p-0.5 rounded-xl border border-[var(--outline-variant)]/20 shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('growth')}
-              className={`px-2.5 sm:px-3 py-1 text-xs font-mono font-bold rounded-lg transition-all cursor-pointer ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer min-h-[34px] sm:min-h-[30px] ${
                 viewMode === 'growth'
                   ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                   : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -315,7 +321,7 @@ export function CashflowChart({
             <button
               type="button"
               onClick={() => setViewMode('cashflow')}
-              className={`px-2.5 sm:px-3 py-1 text-xs font-mono font-bold rounded-lg transition-all cursor-pointer ${
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer min-h-[34px] sm:min-h-[30px] ${
                 viewMode === 'cashflow'
                   ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                   : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -333,7 +339,7 @@ export function CashflowChart({
                   key={days}
                   type="button"
                   onClick={() => setProjDays(days)}
-                  className={`px-2 sm:px-2.5 py-1 text-xs font-mono font-bold rounded-lg transition-all cursor-pointer ${
+                  className={`px-2.5 py-1.5 text-xs font-mono tabular-nums font-bold rounded-lg transition-all cursor-pointer min-h-[34px] sm:min-h-[30px] ${
                     projDays === days
                       ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                       : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -350,7 +356,7 @@ export function CashflowChart({
                   key={p}
                   type="button"
                   onClick={() => setCashflowPeriod(p)}
-                  className={`px-2 sm:px-2.5 py-1 text-xs font-mono font-bold rounded-lg transition-all cursor-pointer ${
+                  className={`px-2.5 py-1.5 text-xs font-mono tabular-nums font-bold rounded-lg transition-all cursor-pointer min-h-[34px] sm:min-h-[30px] ${
                     cashflowPeriod === p
                       ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                       : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -365,12 +371,12 @@ export function CashflowChart({
       </div>
 
       {/* Chart Canvas Area */}
-      <div className="flex-1 relative w-full h-full min-h-[220px]">
-        <canvas ref={canvasRef} />
+      <div className="flex-1 relative w-full min-h-[220px] sm:min-h-[250px]">
+        <canvas ref={canvasRef} role="img" aria-label={chartAriaLabel} />
       </div>
 
       {/* Legend Footer */}
-      <div className="flex flex-wrap items-center justify-between text-xs font-mono text-[var(--on-surface-variant)] mt-3 pt-2 border-t border-[var(--outline-variant)]/15 gap-2">
+      <div className="flex flex-wrap items-center justify-between text-xs text-[var(--on-surface-variant)] mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 gap-2">
         {viewMode === 'growth' ? (
           <>
             <div className="flex items-center gap-4">
@@ -385,18 +391,18 @@ export function CashflowChart({
             </div>
             <div className="flex items-center gap-2 text-[11px] text-[var(--on-surface-variant)]">
               <span className="inline-block w-4 border-b-2 border-dashed border-[var(--outline)]" />
-              <span>Dashed line = Future Compounding Projection</span>
+              <span>Dashed = projected compounding</span>
             </div>
           </>
         ) : (
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-4 flex-wrap">
             <div className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 bg-[var(--secondary)] rounded-xs" />
-              <span>Money In (Repayments Received)</span>
+              <span>Money In (Repayments received)</span>
             </div>
             <div className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 bg-[var(--primary)] rounded-xs" />
-              <span>Money Out (Loans Given)</span>
+              <span>Money Out (Loans given)</span>
             </div>
           </div>
         )}

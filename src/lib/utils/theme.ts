@@ -10,7 +10,7 @@ function getCookie(name: string): string | null {
   try {
     const match = document.cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]+)'));
     return match ? decodeURIComponent(match[1]) : null;
-  } catch (_) {
+  } catch {
     return null;
   }
 }
@@ -20,7 +20,7 @@ function setCookie(name: string, value: string, days: number = 365): void {
   try {
     const expires = new Date(Date.now() + days * 864e5).toUTCString();
     document.cookie = `${name}=${encodeURIComponent(value)}; expires=${expires}; max-age=${days * 86400}; path=/; SameSite=Lax`;
-  } catch (_) {}
+  } catch {}
 }
 
 export function getStoredTheme(): Theme {
@@ -32,7 +32,7 @@ export function getStoredTheme(): Theme {
     if (theme === 'light' || theme === 'dark' || theme === 'system') {
       return theme;
     }
-  } catch (_) {}
+  } catch {}
 
   // 2. Fall back to persistent cookie v2
   try {
@@ -40,7 +40,7 @@ export function getStoredTheme(): Theme {
     if (cookieTheme === 'light' || cookieTheme === 'dark' || cookieTheme === 'system') {
       return cookieTheme;
     }
-  } catch (_) {}
+  } catch {}
 
   // 3. Migrate from legacy debtsync_theme if set
   try {
@@ -50,7 +50,7 @@ export function getStoredTheme(): Theme {
       setCookie(COOKIE_NAME, legacy);
       return legacy as Theme;
     }
-  } catch (_) {}
+  } catch {}
 
   // Default is 'system' (device default)
   return 'system';
@@ -60,11 +60,14 @@ export function applyTheme(theme: Theme) {
   if (typeof window === 'undefined') return;
 
   // Disconnect temporary hydration observer if active
-  if ((window as any).__debtsync_theme_observer) {
+  const themeWindow = window as Window & {
+    __debtsync_theme_observer?: { disconnect: () => void } | null;
+  };
+  if (themeWindow.__debtsync_theme_observer) {
     try {
-      (window as any).__debtsync_theme_observer.disconnect();
-      (window as any).__debtsync_theme_observer = null;
-    } catch (_) {}
+      themeWindow.__debtsync_theme_observer.disconnect();
+      themeWindow.__debtsync_theme_observer = null;
+    } catch {}
   }
 
   const root = document.documentElement;
@@ -74,13 +77,13 @@ export function applyTheme(theme: Theme) {
     localStorage.setItem(STORAGE_KEY, theme);
     localStorage.setItem(LEGACY_STORAGE, theme);
     localStorage.removeItem('theme');
-  } catch (_) {}
+  } catch {}
 
   // 2. Persist to cookie (for SSR / head script on reload)
   try {
     setCookie(COOKIE_NAME, theme, 365);
     setCookie(LEGACY_COOKIE, theme, 365);
-  } catch (_) {}
+  } catch {}
 
   // 3. Determine if dark mode should be applied
   let isDark = false;
@@ -89,7 +92,7 @@ export function applyTheme(theme: Theme) {
   } else if (theme === 'system') {
     try {
       isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    } catch (_) {
+    } catch {
       isDark = false;
     }
   } else {
@@ -119,7 +122,7 @@ export function applyTheme(theme: Theme) {
       themeMeta.setAttribute('content', themeColor);
       document.head.appendChild(themeMeta);
     }
-  } catch (_) {}
+  } catch {}
 
   // 5. Broadcast to all ThemeToggle instances and charts across the UI
   try {
@@ -128,6 +131,6 @@ export function applyTheme(theme: Theme) {
         detail: { theme, isDark },
       })
     );
-  } catch (_) {}
+  } catch {}
 }
 

@@ -59,8 +59,8 @@ async function runDueDateRemindersViaHttp(env: Env): Promise<{ ok: boolean; deta
   return { ok: true, detail: text.slice(0, 500) };
 }
 
-export default {
-  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+const worker = {
+  async scheduled(controller: ScheduledController, env: Env) {
     let result = await runDueDateRemindersViaSupabase(env);
     if (!result.ok) {
       console.warn('[DebtSync cron] Supabase RPC failed:', result.detail);
@@ -75,3 +75,5 @@ export default {
     console.log('[DebtSync cron] OK:', controller.cron, result.detail);
   },
 };
+
+export default worker;

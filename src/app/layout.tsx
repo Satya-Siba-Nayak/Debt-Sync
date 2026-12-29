@@ -1,11 +1,27 @@
 import type { Metadata, Viewport } from "next";
+import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeInitializer } from "@/components/ui/ThemeInitializer";
+import { ToastProvider } from "@/components/ui/ToastProvider";
+
+const plusJakartaSans = Plus_Jakarta_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700", "800"],
+  variable: "--font-sans",
+  display: "swap",
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  variable: "--font-mono",
+  display: "swap",
+});
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#161b22" },
+    { media: "(prefers-color-scheme: light)", color: "#f8fafc" },
+    { media: "(prefers-color-scheme: dark)", color: "#0b0f14" },
   ],
   width: "device-width",
   initialScale: 1,
@@ -113,30 +129,29 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="w-full max-w-full overflow-x-hidden" suppressHydrationWarning>
+    <html
+      lang="en"
+      className={`${plusJakartaSans.variable} ${jetbrainsMono.variable} w-full max-w-full overflow-x-hidden`}
+      suppressHydrationWarning
+    >
       <head>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
-        <link rel="manifest" href="/manifest.json" />
-        <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
         <meta name="mobile-web-app-capable" content="yes" />
-        <meta name="apple-mobile-web-app-capable" content="yes" />
-        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-        <meta name="apple-mobile-web-app-title" content="DebtSync" />
         <script
           dangerouslySetInnerHTML={{
             __html: `
               (function() {
                 try {
                   var theme = null;
-                  // 1. Try reading from localStorage safely
                   try {
                     theme = localStorage.getItem('debtsync_theme_v2') || localStorage.getItem('debtsync_theme');
                   } catch (e) {}
 
-                  // 2. Fallback to reading from document.cookie safely
                   if (!theme) {
                     try {
                       var cookies = document.cookie.split(';');
@@ -152,14 +167,12 @@ export default function RootLayout({
                     } catch (e) {}
                   }
 
-                  // 3. Resolve whether dark mode should be applied
                   var isDark = false;
                   if (theme === 'dark') {
                     isDark = true;
                   } else if (theme === 'light') {
                     isDark = false;
                   } else {
-                    // 'system' or default / no preference: ALWAYS scan system OS theme
                     try {
                       isDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
                     } catch (e) {
@@ -178,16 +191,14 @@ export default function RootLayout({
                     root.style.colorScheme = 'light';
                   }
 
-                  // Immediately synchronize Android gesture navigation bar color
                   try {
-                    var themeColor = isDark ? '#161b22' : '#ffffff';
+                    var themeColor = isDark ? '#0b0f14' : '#f8fafc';
                     var metaTags = document.querySelectorAll('meta[name="theme-color"]');
                     for (var m = 0; m < metaTags.length; m++) {
                       metaTags[m].setAttribute('content', themeColor);
                     }
                   } catch (e) {}
 
-                  // Protect against React 19 hydration attribute stripping
                   if (window.MutationObserver) {
                     var observer = new MutationObserver(function() {
                       if (isDark) {
@@ -217,8 +228,8 @@ export default function RootLayout({
                   } else {
                     window.addEventListener('load', function() {
                       navigator.serviceWorker.register('/sw.js').then(
-                        function(reg) { /* PWA SW registered */ },
-                        function(err) { /* SW registration failed */ }
+                        function() {},
+                        function() {}
                       );
                     });
                   }
@@ -232,9 +243,11 @@ export default function RootLayout({
           href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap"
         />
       </head>
-      <body className="min-h-[100dvh] bg-[var(--surface)] text-[var(--on-surface)] antialiased w-full max-w-full overflow-x-hidden">
+      <body className="min-h-[100dvh] bg-[var(--surface)] text-[var(--on-surface)] antialiased w-full max-w-full overflow-x-hidden font-sans">
         <ThemeInitializer />
-        {children}
+        <ToastProvider>
+          {children}
+        </ToastProvider>
       </body>
     </html>
   );

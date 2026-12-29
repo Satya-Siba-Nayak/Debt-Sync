@@ -19,149 +19,141 @@ export default function ContactPage() {
       <PublicNav currentPath="/contact" />
 
       <main className="flex-1 max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-16">
-        {/* Header */}
         <div className="border-b border-[var(--outline-variant)]/30 pb-8 mb-10">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-mono font-bold bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30 mb-4">
-            <span className="material-symbols-outlined text-[13px]">contact_support</span>
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/30 mb-4">
+            <span className="material-symbols-outlined text-[15px]">contact_support</span>
             <span>Help &amp; Inquiries</span>
           </div>
           <h1 className="font-heading text-3xl sm:text-4xl md:text-5xl font-extrabold text-[var(--on-surface)] tracking-tight">
             Contact &amp; Support
           </h1>
-          <p className="mt-3 font-mono text-xs sm:text-sm text-[var(--on-surface-variant)] leading-relaxed">
-            Have a question, feedback, or need help with a transaction? We&apos;re here to assist.
+          <p className="mt-3 text-sm sm:text-base text-[var(--on-surface-variant)] leading-relaxed">
+            Have a question, feedback, or need help with a shared record? We&apos;re here to help.
           </p>
         </div>
 
-        {/* Channels Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-12">
-          {/* Card 1: Technical & Account Support */}
           <div className="p-6 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-500 flex items-center justify-center">
-              <span className="material-symbols-outlined text-2xl">support_agent</span>
+            <div className="w-10 h-10 rounded-xl bg-blue-500/12 border border-blue-500/25 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+              <span className="material-symbols-outlined text-[22px]">support_agent</span>
             </div>
             <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               Technical &amp; Account Support
             </h2>
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
-              For questions regarding account login, agreement verification, bug reports, or account and data deletion requests.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Questions about login, confirmations, bugs, or account and data deletion requests.
             </p>
-            <div className="pt-2">
+            <div className="pt-1">
               <a
                 href="mailto:support@satya-nayak.dev"
-                className="inline-flex items-center gap-2 font-mono text-xs font-bold text-[var(--primary)] hover:underline"
+                className="inline-flex items-center gap-2 min-h-[44px] text-sm font-semibold text-[var(--primary)] hover:underline"
               >
-                <span className="material-symbols-outlined text-[16px]">mail</span>
+                <span className="material-symbols-outlined text-[18px]">mail</span>
                 <span>support@satya-nayak.dev</span>
               </a>
             </div>
           </div>
 
-          {/* Card 2: General Inquiries & Partnerships */}
           <div className="p-6 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 flex items-center justify-center">
-              <span className="material-symbols-outlined text-2xl">chat</span>
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/12 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+              <span className="material-symbols-outlined text-[22px]">chat</span>
             </div>
             <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-              General Inquiries &amp; Feedback
+              General Inquiries &amp; Ideas
             </h2>
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
-              For general questions, open-source collaboration, feature ideas, or API and gateway integration discussions.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Open-source collaboration, feature suggestions, or integration questions.
             </p>
-            <div className="pt-2">
+            <div className="pt-1">
               <a
                 href="mailto:contact@satya-nayak.dev"
-                className="inline-flex items-center gap-2 font-mono text-xs font-bold text-[var(--primary)] hover:underline"
+                className="inline-flex items-center gap-2 min-h-[44px] text-sm font-semibold text-[var(--primary)] hover:underline"
               >
-                <span className="material-symbols-outlined text-[16px]">alternate_email</span>
+                <span className="material-symbols-outlined text-[18px]">alternate_email</span>
                 <span>contact@satya-nayak.dev</span>
               </a>
             </div>
           </div>
 
-          {/* Card 3: GitHub Issues */}
           <div className="p-6 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-500 flex items-center justify-center">
-              <span className="material-symbols-outlined text-2xl">bug_report</span>
+            <div className="w-10 h-10 rounded-xl bg-purple-500/12 border border-purple-500/25 text-purple-600 dark:text-purple-400 flex items-center justify-center">
+              <span className="material-symbols-outlined text-[22px]">bug_report</span>
             </div>
             <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
               Open-Source Issue Tracker
             </h2>
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
-              Track bugs, submit pull requests, or browse public development discussions on our open GitHub repository.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Report bugs, submit pull requests, or browse open discussions on GitHub.
             </p>
-            <div className="pt-2">
+            <div className="pt-1">
               <a
                 href="https://github.com/Satya-Siba-Nayak/Debt-Sync/issues"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-2 font-mono text-xs font-bold text-[var(--primary)] hover:underline"
+                className="inline-flex items-center gap-1.5 min-h-[44px] text-sm font-semibold text-[var(--primary)] hover:underline"
               >
-                <span>github.com/Satya-Siba-Nayak/Debt-Sync/issues</span>
-                <span className="material-symbols-outlined text-[14px]">open_in_new</span>
+                <span>GitHub Issues</span>
+                <span className="material-symbols-outlined text-[16px]">open_in_new</span>
               </a>
             </div>
           </div>
 
-          {/* Card 4: Built-in In-App Reporter */}
           <div className="p-6 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-teal-500/10 border border-teal-500/20 text-teal-500 flex items-center justify-center">
-              <span className="material-symbols-outlined text-2xl">send</span>
+            <div className="w-10 h-10 rounded-xl bg-teal-500/12 border border-teal-500/25 text-teal-600 dark:text-teal-400 flex items-center justify-center">
+              <span className="material-symbols-outlined text-[22px]">feedback</span>
             </div>
             <h2 className="font-heading text-lg font-bold text-[var(--on-surface)]">
-              In-App Bug &amp; Feedback Reporter
+              In-App Feedback Reporter
             </h2>
-            <p className="font-mono text-xs text-[var(--on-surface-variant)] leading-relaxed">
-              Already logged in? You can report issues directly from any page via the &quot;Report Issue&quot; option in your account menu, which auto-attaches diagnostic logs.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Already signed in? Use the &quot;Report&quot; button in the sidebar or menu to attach screenshots directly.
             </p>
-            <div className="pt-2">
+            <div className="pt-1">
               <Link
                 href="/dash"
                 rel="nofollow"
-                className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[var(--primary)] hover:underline"
+                className="inline-flex items-center gap-1.5 min-h-[44px] text-sm font-semibold text-[var(--primary)] hover:underline"
               >
                 <span>Open Dashboard</span>
-                <span className="material-symbols-outlined text-[15px]">arrow_forward</span>
+                <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
               </Link>
             </div>
           </div>
         </div>
 
-        {/* Interactive Contact & Regulatory Inquiries Form */}
         <div className="mb-14">
           <ContactForm />
         </div>
 
-        {/* Quick Help & FAQ Reference */}
-        <div className="space-y-4 font-mono text-xs border-t border-[var(--outline-variant)]/30 pt-10">
+        <div className="space-y-4 border-t border-[var(--outline-variant)]/30 pt-10">
           <h2 className="font-heading text-xl font-bold text-[var(--on-surface)] mb-4">
-            Common Inquiries
+            Common Questions
           </h2>
 
-          <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
+          <div className="p-5 rounded-2xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/25 space-y-1.5">
+            <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
               How do I delete my account or personal records?
             </h3>
-            <p className="text-[var(--on-surface-variant)] leading-relaxed">
-              Send an email from your registered address to <a href="mailto:support@satya-nayak.dev" className="text-[var(--primary)] underline font-bold">support@satya-nayak.dev</a> with the subject &quot;Account Deletion&quot;. All profile information and records will be permanently erased within 48 hours.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Email <a href="mailto:support@satya-nayak.dev" className="text-[var(--primary)] underline font-semibold">support@satya-nayak.dev</a> from your registered address with &quot;Account Deletion&quot; and your records will be erased within 48 hours.
             </p>
           </div>
 
-          <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
+          <div className="p-5 rounded-2xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/25 space-y-1.5">
+            <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
               How do I cancel a pending transaction proposal?
             </h3>
-            <p className="text-[var(--on-surface-variant)] leading-relaxed">
-              Open the transaction detail in your dashboard and tap &quot;Take Back&quot;. This immediately cancels and removes the pending agreement before the counterparty accepts.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Open the agreement inside your dashboard and tap &quot;Take Back&quot; to cancel it before the other person accepts.
             </p>
           </div>
 
-          <div className="p-4 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20 space-y-1.5">
-            <h3 className="font-heading font-bold text-xs text-[var(--on-surface)]">
-              How does the live public share link work?
+          <div className="p-5 rounded-2xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/25 space-y-1.5">
+            <h3 className="font-heading font-bold text-sm text-[var(--on-surface)]">
+              How does the public share link protect my privacy?
             </h3>
-            <p className="text-[var(--on-surface-variant)] leading-relaxed">
-              Public links allow anyone to view a read-only receipt of the debt without creating an account. Email addresses are strictly masked (e.g. <span className="text-[var(--primary)]">s***k@domain.com</span>) and private notes are hidden. Either participant can revoke the public link at any time from the agreement details modal.
+            <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+              Public links are read-only, mask email addresses (e.g. <span className="font-mono text-[var(--primary)]">s***k@domain.com</span>), hide private notes, and can be disabled anytime by either participant.
             </p>
           </div>
         </div>

@@ -41,7 +41,7 @@
       "name": "New Transaction",
       "short_name": "Record",
       "description": "Quickly record a new loan or borrowing",
-      "url": "/dash",
+      "url": "/dash?action=new",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
