@@ -516,7 +516,17 @@ function ShareTransactionContent() {
         }
 
         if (!resolvedDebt) {
-          setError('Transaction record not found or has been removed.');
+          if (!user && (!effectiveToken || mode === 'participants')) {
+            setError('');
+            setDebt(null);
+            setLoading(false);
+            return;
+          }
+          setError(
+            effectiveToken
+              ? 'This public share link is disabled, expired, or has been rotated.'
+              : 'Transaction record not found or has been removed.'
+          );
           setLoading(false);
           return;
         }
@@ -566,7 +576,7 @@ function ShareTransactionContent() {
         setLoading(false);
       }
     },
-    [debtId, token, supabase, searchParams, setParams]
+    [debtId, token, mode, supabase, searchParams, setParams]
   );
 
   useEffect(() => {
@@ -667,9 +677,8 @@ function ShareTransactionContent() {
     debt &&
       debt.status !== 'declined' &&
       shareMeta?.globalEnabled === true &&
-      shareMeta?.globalToken &&
-      token &&
-      token === shareMeta.globalToken
+      Boolean(token) &&
+      (!shareMeta.globalToken || token === shareMeta.globalToken)
   );
 
   const isOutdatedToken = Boolean(
@@ -853,7 +862,7 @@ function ShareTransactionContent() {
     mode ? `&mode=${encodeURIComponent(mode)}` : ''
   }${token ? `&token=${encodeURIComponent(token)}` : ''}`;
 
-  if (error || !debt) {
+  if (error || (!debt && (currentUser || (token && mode !== 'participants')))) {
     return (
       <div className="min-h-screen bg-[var(--surface)] flex flex-col">
         <header className="w-full px-4 md:px-8 py-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between">
@@ -938,8 +947,8 @@ function ShareTransactionContent() {
   }
 
   // Verification gate when viewer is neither a participant/admin nor holds a valid public token
-  if (!canViewTransaction) {
-    const wasGlobalLinkAttempt = Boolean(token);
+  if (!canViewTransaction || !debt) {
+    const wasGlobalLinkAttempt = Boolean(token && mode !== 'participants');
     const safeDisabledBy = formatSafeDisplayName(shareMeta?.disabledByName, '');
     const disabledByInfo = safeDisabledBy
       ? `Public sharing was turned off by ${safeDisabledBy}.`
@@ -1093,9 +1102,11 @@ function ShareTransactionContent() {
       ? window.location.origin
       : 'https://debt-sync.satya-nayak.dev';
   const participantShareUrl = `${origin}/share?id=${debt.id}&mode=participants`;
+  const activeGlobalToken =
+    shareMeta?.globalToken || (isGlobalAccessValid ? token : null);
   const globalShareUrl =
-    shareMeta?.globalEnabled && shareMeta?.globalToken
-      ? `${origin}/share?id=${debt.id}&token=${shareMeta.globalToken}`
+    shareMeta?.globalEnabled && activeGlobalToken
+      ? `${origin}/share?id=${debt.id}&token=${activeGlobalToken}`
       : '';
 
   const copyLink = async (url: string, type: 'participant' | 'global') => {

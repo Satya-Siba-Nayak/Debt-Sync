@@ -662,8 +662,8 @@ export default function GlobalDashboardPage() {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
+          <div className="flex overflow-x-auto snap-x snap-mandatory no-scrollbar gap-3 -mx-5 px-5 pb-1 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-2 lg:grid-cols-4">
+            <div className="w-[78vw] max-w-[260px] shrink-0 snap-start sm:w-auto sm:max-w-none p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400">
                   Step 1 • Propose
@@ -678,7 +678,7 @@ export default function GlobalDashboardPage() {
               </p>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
+            <div className="w-[78vw] max-w-[260px] shrink-0 snap-start sm:w-auto sm:max-w-none p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-500/15 text-blue-700 dark:text-blue-400">
                   Step 2 • Lock
@@ -693,7 +693,7 @@ export default function GlobalDashboardPage() {
               </p>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
+            <div className="w-[78vw] max-w-[260px] shrink-0 snap-start sm:w-auto sm:max-w-none p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-500/15 text-purple-700 dark:text-purple-400">
                   Step 3 • Repay
@@ -708,7 +708,7 @@ export default function GlobalDashboardPage() {
               </p>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
+            <div className="w-[78vw] max-w-[260px] shrink-0 snap-start sm:w-auto sm:max-w-none p-3.5 rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/20 flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-400">
                   Step 4 • Verify
@@ -726,9 +726,9 @@ export default function GlobalDashboardPage() {
         </section>
       )}
 
-      {/* 5. Active Transactions */}
-      <section className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm">
-        <div className="flex justify-between items-center mb-5 flex-wrap gap-2">
+      {/* 5. Active Transactions (unboxed on mobile to avoid double-nested cards) */}
+      <section className="md:bg-[var(--surface-container-lowest)] md:rounded-2xl md:p-6 lg:p-7 md:border md:border-[var(--outline-variant)]/30 md:shadow-sm">
+        <div className="flex justify-between items-center mb-3.5 md:mb-5 flex-wrap gap-2 px-0.5 md:px-0">
           <div>
             <h3 className="font-heading text-lg md:text-xl font-bold text-[var(--on-surface)]">
               Active Transactions
@@ -830,12 +830,12 @@ export default function GlobalDashboardPage() {
                     tabIndex={0}
                     onClick={() => setSelectedDebtForDetail(d)}
                     onKeyDown={(e) => handleRowKeyDown(e, () => setSelectedDebtForDetail(d))}
-                    className={`block p-4 rounded-xl border transition-all shadow-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)] ${
+                    className={`block p-4 rounded-2xl border transition-all shadow-xs cursor-pointer active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--primary)] native-tap ${
                       isPurged
                         ? 'bg-red-500/5 border-red-500/30 hover:bg-red-500/10'
                         : effectiveStatus === 'declined'
-                        ? 'bg-[var(--surface-container-low)]/40 border-red-500/20 opacity-85'
-                        : 'bg-[var(--surface-container-low)]/70 hover:bg-[var(--surface-container-high)]/70 border-[var(--outline-variant)]/20'
+                        ? 'bg-[var(--surface-container-lowest)]/70 border-red-500/20 opacity-85'
+                        : 'bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-low)] border-[var(--outline-variant)]/25'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -975,34 +975,16 @@ export default function GlobalDashboardPage() {
                       </div>
                     </div>
 
-                    {/* Mobile Action Footer */}
+                    {/* Mobile Action Footer: 1 contextual CTA + subtle trailing chevron */}
                     <div
-                      className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2 flex-wrap"
+                      className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedDebtForDetail(d)}
-                          className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 text-[var(--primary)] text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
-                        >
-                          <span className="material-symbols-outlined text-[15px]">receipt_long</span>
-                          <span>Details</span>
-                        </button>
-                        <Link
-                          href={`/directory/detail?id=${otherPerson?.id || d.id}`}
-                          className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] text-xs font-semibold flex items-center gap-1 transition-colors"
-                        >
-                          <span className="material-symbols-outlined text-[15px]">person</span>
-                          <span>Ledger</span>
-                        </Link>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         {isPurged && (
                           <a
                             href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
-                            className="min-h-[40px] px-3 py-1.5 rounded-xl border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 text-xs font-bold flex items-center gap-1 transition-colors"
+                            className="min-h-[40px] px-3 py-1.5 rounded-xl border border-red-500/40 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400 text-xs font-bold flex items-center gap-1 transition-colors active:scale-[0.98]"
                           >
                             <span className="material-symbols-outlined text-[14px]">mail</span>
                             <span>Support</span>
@@ -1014,14 +996,14 @@ export default function GlobalDashboardPage() {
                             <button
                               type="button"
                               onClick={() => handleAcceptDebt(d.id, 'declined')}
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[var(--error)]/30 text-[var(--error)] text-xs font-bold hover:bg-[var(--error)]/10 cursor-pointer"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl border border-[var(--error)]/30 text-[var(--error)] text-xs font-bold hover:bg-[var(--error)]/10 cursor-pointer active:scale-[0.98]"
                             >
                               Decline
                             </button>
                             <button
                               type="button"
                               onClick={() => handleAcceptDebt(d.id, 'active')}
-                              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 shadow-xs cursor-pointer"
+                              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 shadow-xs cursor-pointer active:scale-[0.98]"
                             >
                               Accept
                             </button>
@@ -1033,7 +1015,7 @@ export default function GlobalDashboardPage() {
                             <button
                               type="button"
                               onClick={() => handleTakeBackPendingDebt(d.id)}
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/25 text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/25 text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer active:scale-[0.98]"
                             >
                               <span className="material-symbols-outlined text-[14px]">undo</span>
                               <span>Take Back</span>
@@ -1041,7 +1023,7 @@ export default function GlobalDashboardPage() {
                             <button
                               type="button"
                               onClick={() => setSelectedDebtForEdit(d)}
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-400 border border-amber-500/30 text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-400 border border-amber-500/30 text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer active:scale-[0.98]"
                             >
                               <span className="material-symbols-outlined text-[14px]">edit</span>
                               <span>Edit</span>
@@ -1049,12 +1031,12 @@ export default function GlobalDashboardPage() {
                           </>
                         )}
 
-                        {!isPurged && effectiveStatus === 'active' && calc.currentBalance > 0 && (
+                        {!isPurged && !isIncoming && !isOutgoing && effectiveStatus === 'active' && calc.currentBalance > 0 && (
                           isLender && unverifiedCount > 0 ? (
                             <button
                               type="button"
                               onClick={() => setSelectedDebtForDetail(d)}
-                              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                              className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer active:scale-[0.98]"
                             >
                               <span className="material-symbols-outlined text-[15px]">fact_check</span>
                               <span>Verify</span>
@@ -1063,7 +1045,7 @@ export default function GlobalDashboardPage() {
                             <button
                               type="button"
                               onClick={() => setActiveDebtForPayment({ debt: d, balance: calc.currentBalance })}
-                              className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs transition-opacity hover:opacity-90 cursor-pointer ${
+                              className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 shadow-xs transition-opacity hover:opacity-90 cursor-pointer active:scale-[0.98] ${
                                 !isLender
                                   ? 'bg-[var(--primary)] text-[var(--on-primary)]'
                                   : 'bg-[var(--secondary)] text-[var(--on-secondary)]'
@@ -1074,7 +1056,22 @@ export default function GlobalDashboardPage() {
                             </button>
                           )
                         )}
+
+                        {!isPurged && !isIncoming && !isOutgoing && !(effectiveStatus === 'active' && calc.currentBalance > 0) && (
+                          <span className="text-xs font-medium text-[var(--on-surface-variant)]">
+                            Tap for details
+                          </span>
+                        )}
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDebtForDetail(d)}
+                        aria-label="Open transaction details"
+                        className="w-9 h-9 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--primary)] shrink-0 cursor-pointer active:scale-90 native-tap"
+                      >
+                        <span className="material-symbols-outlined text-[20px]">chevron_right</span>
+                      </button>
                     </div>
                   </div>
                 );

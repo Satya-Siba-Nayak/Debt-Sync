@@ -20,6 +20,7 @@ import {
 import { getCleanDebtNotes, parseSplitDetails } from '@/lib/utils/split-bills';
 import { connectViaInviteToken } from '@/lib/utils/profile-lookup';
 import { useToast } from '@/components/ui/ToastProvider';
+import { triggerHaptic } from '@/lib/utils/haptics';
 
 type SortOption = 'recent' | 'alpha_asc' | 'alpha_desc' | 'balance_desc' | 'trust_score';
 
@@ -526,18 +527,10 @@ function PeopleDirectoryContent() {
           <button
             type="button"
             onClick={openAddPersonModal}
-            className="min-h-[44px] sm:min-h-[40px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 active:scale-[0.98] transition-all shadow-sm flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[44px] sm:min-h-[40px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 active:scale-[0.98] transition-all shadow-sm flex items-center gap-1.5 cursor-pointer native-tap"
           >
             <span className="material-symbols-outlined text-[18px]">person_add</span>
             <span>Add or Invite</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
-            className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">call_split</span>
-            <span>Split Bill</span>
           </button>
         </div>
       </div>
@@ -644,8 +637,11 @@ function PeopleDirectoryContent() {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setFilterTab(tab.id)}
-                className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
+                onClick={() => {
+                  triggerHaptic('light');
+                  setFilterTab(tab.id);
+                }}
+                className={`min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1.5 active:scale-[0.98] native-tap ${
                   filterTab === tab.id
                     ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-sm'
                     : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'

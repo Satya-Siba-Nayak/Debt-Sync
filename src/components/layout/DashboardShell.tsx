@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { BottomNav } from './BottomNav';
@@ -13,6 +13,7 @@ import { createClient } from '@/lib/supabase/client';
 import { useRouter } from 'next/navigation';
 import { getLocalRecentAvatars } from '@/lib/utils/avatar-storage';
 import { initErrorTracker } from '@/lib/utils/error-tracker';
+import { triggerHaptic } from '@/lib/utils/haptics';
 import {
   getCurrentUserFast,
   getCachedUserProfile,
@@ -24,6 +25,28 @@ import {
 interface RecordModalParams {
   contactId?: string;
   person?: PersonOption | null;
+}
+
+const PTR_THRESHOLD = 68;
+const PTR_MAX_PULL = 96;
+
+function isInsideBlockedPullTarget(target: EventTarget | null, scrollContainer: HTMLElement): boolean {
+  let node = target instanceof HTMLElement ? target : null;
+  while (node && node !== scrollContainer) {
+    const role = node.getAttribute('role');
+    if (role === 'dialog' || role === 'alertdialog' || node.dataset.noPtr === 'true') {
+      return true;
+    }
+    const style = window.getComputedStyle(node);
+    if (
+      (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+      node.scrollWidth > node.clientWidth + 4
+    ) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
 }
 
 export function DashboardShell({ children }: { children: React.ReactNode }) {
@@ -40,6 +63,102 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [userProfile, setUserProfile] = useState<CachedProfile | null>(() => getCachedUserProfile());
   const supabase = createClient();
   const router = useRouter();
+
+  // Lightweight Native Pull-to-Refresh state (mobile)
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const ptrStartYRef = useRef<number | null>(null);
+  const ptrStartXRef = useRef<number>(0);
+  const ptrStateRef = useRef<'idle' | 'pending' | 'pulling' | 'ignore'>('idle');
+  const ptrThresholdFiredRef = useRef<boolean>(false);
+  const ptrTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [ptrDistance, setPtrDistance] = useState(0);
+  const [ptrRefreshing, setPtrRefreshing] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (ptrTimeoutRef.current) {
+        clearTimeout(ptrTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  const handlePtrTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (ptrRefreshing) return;
+    if (typeof window !== 'undefined' && window.innerWidth >= 768) return;
+    if (e.touches.length !== 1) return;
+
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl || scrollEl.scrollTop > 0) return;
+    if (isInsideBlockedPullTarget(e.target, scrollEl)) return;
+
+    ptrStartYRef.current = e.touches[0].clientY;
+    ptrStartXRef.current = e.touches[0].clientX;
+    ptrStateRef.current = 'pending';
+    ptrThresholdFiredRef.current = false;
+  };
+
+  const handlePtrTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (ptrRefreshing || ptrStartYRef.current === null || ptrStateRef.current === 'ignore' || ptrStateRef.current === 'idle') {
+      return;
+    }
+    if (e.touches.length !== 1) return;
+
+    const scrollEl = scrollContainerRef.current;
+    if (!scrollEl || scrollEl.scrollTop > 0) {
+      ptrStateRef.current = 'ignore';
+      if (ptrDistance !== 0) setPtrDistance(0);
+      return;
+    }
+
+    const dy = e.touches[0].clientY - ptrStartYRef.current;
+    const dx = e.touches[0].clientX - ptrStartXRef.current;
+
+    if (ptrStateRef.current === 'pending') {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (Math.abs(dx) > Math.abs(dy) || dy <= 0) {
+        ptrStateRef.current = 'ignore';
+        return;
+      }
+      ptrStateRef.current = 'pulling';
+    }
+
+    if (dy <= 0) {
+      setPtrDistance(0);
+      return;
+    }
+
+    const pulled = Math.min(PTR_MAX_PULL, dy * 0.48);
+    setPtrDistance(pulled);
+
+    if (pulled >= PTR_THRESHOLD && !ptrThresholdFiredRef.current) {
+      ptrThresholdFiredRef.current = true;
+      triggerHaptic('light');
+    } else if (pulled < PTR_THRESHOLD && ptrThresholdFiredRef.current) {
+      ptrThresholdFiredRef.current = false;
+    }
+  };
+
+  const handlePtrTouchEnd = () => {
+    const wasPulling = ptrStateRef.current === 'pulling';
+    const currentPull = ptrDistance;
+    ptrStartYRef.current = null;
+    ptrStateRef.current = 'idle';
+    ptrThresholdFiredRef.current = false;
+
+    if (wasPulling && currentPull >= PTR_THRESHOLD && !ptrRefreshing) {
+      setPtrRefreshing(true);
+      setPtrDistance(52);
+      window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+      if (ptrTimeoutRef.current) clearTimeout(ptrTimeoutRef.current);
+      ptrTimeoutRef.current = setTimeout(() => {
+        setPtrRefreshing(false);
+        setPtrDistance(0);
+        ptrTimeoutRef.current = null;
+      }, 800);
+    } else {
+      setPtrDistance(0);
+    }
+  };
 
   useEffect(() => {
     initErrorTracker();
@@ -178,6 +297,9 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('debtsync:user_updated', handleUserUpdated);
   }, [router, supabase]);
 
+  const ptrProgress = Math.min(1, ptrDistance / PTR_THRESHOLD);
+  const showPtrIndicator = ptrDistance > 6 || ptrRefreshing;
+
   return (
     <div className="flex h-[100dvh] max-h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] text-[var(--on-background)] font-sans">
       {/* Desktop Sidebar */}
@@ -191,8 +313,13 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
 
       {/* Main Content Area */}
       <div
+        ref={scrollContainerRef}
         id="dashboard-scroll-container"
-        className="flex-1 flex flex-col md:ml-60 h-[100dvh] max-h-[100dvh] overflow-y-auto overflow-x-hidden min-w-0 max-w-full pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-8"
+        onTouchStart={handlePtrTouchStart}
+        onTouchMove={handlePtrTouchMove}
+        onTouchEnd={handlePtrTouchEnd}
+        onTouchCancel={handlePtrTouchEnd}
+        className="flex-1 flex flex-col md:ml-60 h-[100dvh] max-h-[100dvh] overflow-y-auto overflow-x-hidden overscroll-y-contain min-w-0 max-w-full relative"
       >
         <TopBar
           userId={userProfile?.id}
@@ -207,7 +334,43 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           }}
         />
 
-        <main className="flex-1 p-3.5 sm:p-4 md:p-8 max-w-7xl mx-auto w-full min-w-0">
+        {/* Mobile Pull-to-Refresh Floating Pill */}
+        {showPtrIndicator && (
+          <div
+            aria-live="polite"
+            className="md:hidden fixed left-1/2 z-[25] pointer-events-none"
+            style={{
+              top: 'calc(3.75rem + env(safe-area-inset-top, 0px))',
+              transform: `translate(-50%, ${Math.round(Math.min(44, ptrDistance * 0.55))}px) scale(${0.8 + ptrProgress * 0.2})`,
+              opacity: Math.min(1, ptrProgress * 1.25),
+              transition: ptrDistance === 0 || ptrRefreshing ? 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease' : 'none',
+            }}
+          >
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container-lowest)]/95 border border-[var(--outline-variant)]/40 shadow-lg backdrop-blur-md">
+              <span
+                className={`material-symbols-outlined text-[18px] text-[var(--primary)] ${
+                  ptrRefreshing ? 'animate-spin' : ''
+                }`}
+                style={
+                  ptrRefreshing
+                    ? undefined
+                    : { transform: `rotate(${Math.round(ptrProgress * 220)}deg)` }
+                }
+              >
+                {ptrRefreshing ? 'progress_activity' : 'refresh'}
+              </span>
+              <span className="text-[11px] font-bold text-[var(--on-surface)] whitespace-nowrap">
+                {ptrRefreshing
+                  ? 'Refreshing...'
+                  : ptrProgress >= 1
+                  ? 'Release to refresh'
+                  : 'Pull to refresh'}
+              </span>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 p-3.5 sm:p-4 md:p-8 pb-[calc(6.25rem+env(safe-area-inset-bottom,0px))] md:pb-10 max-w-7xl mx-auto w-full min-w-0">
           {children}
         </main>
       </div>

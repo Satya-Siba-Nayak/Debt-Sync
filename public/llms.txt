@@ -1,27 +1,30 @@
 # DebtSync
 
-> Free, open-source shared debt and personal loan tracker with mutual two-sided confirmation, optional simple or compound APR calculation, and group bill splitting.
+> Free, open-source shared expense splitter and personal loan tracker with mutual two-sided confirmation, optional simple or compound APR calculation, and privacy-first contacts.
 
-DebtSync (https://debt-sync.satya-nayak.dev) is a non-custodial peer-to-peer ledger and record-keeping platform licensed under MIT. It does not hold funds or process real-money transfers; participants settle directly via UPI, cash, or bank transfer and record verified repayments inside DebtSync.
+DebtSync (https://debt-sync.satya-nayak.dev) is a non-custodial peer-to-peer ledger and record-keeping platform licensed under MIT. It requires zero bank login, does not hold funds, and does not process real-money transfers; participants settle directly via UPI QR, cash, or bank transfer and record verified repayments inside DebtSync.
 
 ## Core Capabilities
 
 - **Two-Sided Agreement Consensus**: Loans start as pending proposals; both lender and borrower review terms, optional interest, and due dates before an agreement becomes active.
 - **Optional Simple & Compound APR**: Supports 0% friendly IOUs as well as Simple or Compound interest (daily, weekly, monthly, yearly) calculated continuously.
-- **Verified Repayment Audit Trail**: Borrowers submit repayments with payment-method tags (UPI, Cash, Bank Transfer), and lenders confirm receipt with 1 tap.
-- **Group Expense Splitting & Bilateral Net Settlement**: Split group bills across multiple participants and consolidate mutual obligations with the same person into one net balance.
+- **UPI QR Settlement & Verified Receipts**: Pay directly via UPI QR, cash, or bank transfer with payment-method tags and reference IDs; lenders confirm receipt with 1 tap.
+- **Group Expense Splitting & Automatic Net Balances**: Split group bills equally or by custom shares across multiple participants and consolidate mutual IOUs with the same friend into one net balance.
+- **Privacy-First Invite-Only Contacts**: Supports `exact_match` and `invite_only` contact lookup, private per-owner contact placeholders, and revocable invite tokens with zero public directory enumeration.
+- **Balance Privacy Blur**: One-tap toggle to mask balances and transaction amounts across dashboards and lists when viewing in public.
 - **Dual Share Links (Public & Private)**: Read-only public receipt links mask emails and hide private notes; private links restrict access to verified participants.
-- **Progressive Web App (PWA)**: Installable on iOS and Android with offline shell support and quota-limited reminders (Email & Web Push).
+- **Data Ownership & Self-Service Deletion**: Export ledger history to CSV anytime and permanently delete your account instantly inside Settings → Account once open balances are zero (with email support fallback).
+- **Progressive Web App (PWA)**: Installable on iOS and Android with offline shell support and quota-limited reminders (Email 2/wk & Web Push 3/wk).
 
 ## Pricing
 
-- Completely free and open source (MIT License): $0, zero ads, no paid tiers.
+- Completely free and open source (MIT License): $0, zero ads, no bank login, no paid tiers.
 
 ## Public Pages
 
 - [Home](https://debt-sync.satya-nayak.dev/): Product overview, interactive feature previews, workflow, and FAQ.
-- [Create Account](https://debt-sync.satya-nayak.dev/signup): Free account registration (email, password, and phone number for anti-spam & peer ledger matching).
-- [Contact & Support](https://debt-sync.satya-nayak.dev/contact): Support channels, issue tracker, and data deletion inquiries.
-- [Privacy Policy](https://debt-sync.satya-nayak.dev/privacy): Data handling and India DPDP Act compliance.
+- [Create Account](https://debt-sync.satya-nayak.dev/signup): Free account registration (email, password, and optional phone number).
+- [Contact & Support](https://debt-sync.satya-nayak.dev/contact): Support channels, issue tracker, and account deletion assistance.
+- [Privacy Policy](https://debt-sync.satya-nayak.dev/privacy): Data handling, privacy-first contact rules, self-service deletion, and India DPDP Act compliance.
 - [Terms of Service](https://debt-sync.satya-nayak.dev/terms): Informational record-keeping disclaimers and MIT license terms.
 - [GitHub Repository](https://github.com/Satya-Siba-Nayak/Debt-Sync): Source code and issue tracker.

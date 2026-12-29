@@ -6,45 +6,45 @@
   <!-- 1. Primary Public Landing Page & Product Showcase -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/</loc>
-    <lastmod>2026-11-19</lastmod>
+    <lastmod>2026-12-29</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/dashboard-desktop.png</image:loc>
-      <image:title>DebtSync — Free Shared Debt &amp; Personal Loan Tracker Dashboard</image:title>
-      <image:caption>Real-time peer-to-peer debt ledger, live APR interest ticker, and net position command center.</image:caption>
+      <image:title>DebtSync — Free Shared Expense &amp; Personal Loan Tracker Dashboard</image:title>
+      <image:caption>Clean overview showing overall balance, what friends owe you, live optional APR accrual, and balance privacy blur.</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/analytics-desktop-scrollup.png</image:loc>
-      <image:title>DebtSync — Server-Calibrated Network Trust Score (300–850) &amp; Analytics</image:title>
-      <image:caption>4-pillar server-calibrated Network Trust Score, 6-month liquidity forecast, and repayment velocity.</image:caption>
+      <image:title>DebtSync — Repayment Insights &amp; Network Trust Score (300–850)</image:title>
+      <image:caption>Track recovery pace, settlement speed, and your 300–850 Network Trust Score built from a 650 baseline.</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/directory-desktop.png</image:loc>
-      <image:title>DebtSync — Counterparty Directory &amp; Peer Trust Profiles</image:title>
-      <image:caption>Peer network directory with verified badges, shadow profile merging, and per-contact net balances.</image:caption>
+      <image:title>DebtSync — Private Contacts &amp; Net Balances</image:title>
+      <image:caption>Invite-only contacts with private placeholders, revocable invite links, and one-tap net balance settlement.</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/debt-detail-upscroll-desktop.png</image:loc>
-      <image:title>DebtSync — Bilateral Agreement Detail &amp; Verified Repayment History</image:title>
-      <image:caption>Detailed ledger view with continuous interest accrual, verified repayment receipts, and QR settlement.</image:caption>
+      <image:title>DebtSync — Shared Agreement &amp; Verified Repayment Receipts</image:title>
+      <image:caption>Side-by-side notes, verified repayment history, live optional interest breakdown, and direct UPI QR settlement.</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/split-bill-mobile.png</image:loc>
-      <image:title>DebtSync — Equal &amp; Custom Group Split Bills</image:title>
-      <image:caption>Split group bills across multiple peers with automatic per-member ledger generation.</image:caption>
+      <image:title>DebtSync — Group Bill Splitting</image:title>
+      <image:caption>Split dinners, trips, and rent equally or by custom shares with mutual confirmation for every person.</image:caption>
     </image:image>
     <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/share-public-mobile.png</image:loc>
       <image:title>DebtSync — Read-Only Public Share Receipt with Privacy Masking</image:title>
-      <image:caption>Cryptographic public share receipt with masked emails and verified ledger proof.</image:caption>
+      <image:caption>Shareable read-only receipt link with masked email addresses, hidden private notes, and verified payment history.</image:caption>
     </image:image>
   </url>
 
   <!-- 2. Sign Up -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/signup</loc>
-    <lastmod>2026-11-19</lastmod>
+    <lastmod>2026-12-29</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
@@ -52,7 +52,7 @@
   <!-- 3. Support, Feedback & Inquiries -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/contact</loc>
-    <lastmod>2026-11-19</lastmod>
+    <lastmod>2026-12-29</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -60,7 +60,7 @@
   <!-- 4. Privacy Policy (India DPDP Act Compliance) -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/privacy</loc>
-    <lastmod>2026-11-19</lastmod>
+    <lastmod>2026-12-29</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>
   </url>
@@ -68,7 +68,7 @@
   <!-- 5. Terms of Service -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/terms</loc>
-    <lastmod>2026-11-19</lastmod>
+    <lastmod>2026-12-29</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>
   </url>

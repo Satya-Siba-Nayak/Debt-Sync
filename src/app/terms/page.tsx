@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function TermsOfServicePage() {
-  const lastUpdated = 'October 23, 2026';
+  const lastUpdated = 'December 29, 2026';
 
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col selection:bg-[var(--primary)] selection:text-[var(--on-primary)] transition-colors">
@@ -45,7 +45,7 @@ export default function TermsOfServicePage() {
             </p>
           </section>
 
-          <section id="disclaimer" className="space-y-3 p-5 sm:p-6 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-[var(--on-surface)]">
+          <section id="disclaimer" className="scroll-mt-20 space-y-3 p-5 sm:p-6 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-[var(--on-surface)]">
             <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400 font-bold">
               <span className="material-symbols-outlined text-[20px]">warning</span>
               <h2 className="font-heading text-base sm:text-lg">
@@ -74,10 +74,11 @@ export default function TermsOfServicePage() {
 
           <section className="space-y-3">
             <h2 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)]">
-              4. Shared Agreements &amp; Mutual Confirmation
+              4. Shared Agreements, Private Contacts &amp; Mutual Confirmation
             </h2>
             <ul className="list-disc pl-5 space-y-2">
               <li>Proposed agreements remain <strong>Pending</strong> until the counterparty reviews and confirms the terms.</li>
+              <li>Contacts remain private through <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">exact_match</code> and <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">invite_only</code> discovery controls, private per-owner placeholder contacts, and revocable invite tokens.</li>
               <li>The creator of a pending agreement may edit or cancel it before acceptance.</li>
               <li>Logged repayments require lender verification. Contested receipts are marked <strong>Disputed</strong> to keep mutual records accurate.</li>
             </ul>
@@ -149,15 +150,16 @@ export default function TermsOfServicePage() {
             </p>
           </section>
 
-          <section className="space-y-3">
+          <section id="termination" className="scroll-mt-20 space-y-3">
             <h2 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)]">
-              10. Termination
+              10. Termination &amp; Self-Service Deletion
             </h2>
             <p>
-              You may request account deletion anytime via{' '}
+              You may permanently delete your account instantly anytime inside <strong className="text-[var(--on-surface)]">Settings &rarr; Account</strong> once your open balances are zero, or email{' '}
               <a href="mailto:support@satya-nayak.dev" className="text-[var(--primary)] underline font-semibold">
                 support@satya-nayak.dev
-              </a>. We reserve the right to suspend or terminate accounts that violate these Terms.
+              </a>{' '}
+              as a fallback. We reserve the right to suspend or terminate accounts that violate these Terms.
             </p>
           </section>
 

@@ -18,6 +18,86 @@ export type PreviewTabId =
 interface InteractivePreviewSandboxProps {
   activeTab: PreviewTabId;
   fallbackScreenshotUrl?: string;
+  onTabChange?: (tab: PreviewTabId) => void;
+}
+
+const TAB_CHROME: Record<
+  PreviewTabId,
+  { title: string; subtitle: string; icon: string; url: string }
+> = {
+  dashboard: {
+    title: 'Home',
+    subtitle: 'Your balances, pending approvals & activity',
+    icon: 'space_dashboard',
+    url: 'debt-sync.satya-nayak.dev/dash',
+  },
+  split: {
+    title: 'Split Bills',
+    subtitle: 'Equal or custom group expense splits',
+    icon: 'call_split',
+    url: 'debt-sync.satya-nayak.dev/dash?action=split',
+  },
+  directory: {
+    title: 'People',
+    subtitle: 'Private contacts & automatic net balances',
+    icon: 'group',
+    url: 'debt-sync.satya-nayak.dev/directory',
+  },
+  detail: {
+    title: 'Receipts',
+    subtitle: 'Repayment timeline & mutual verification',
+    icon: 'receipt_long',
+    url: 'debt-sync.satya-nayak.dev/transactions',
+  },
+  reminders: {
+    title: 'Reminders',
+    subtitle: 'Gentle email & push nudges with weekly caps',
+    icon: 'alarm',
+    url: 'debt-sync.satya-nayak.dev/reminders',
+  },
+  share: {
+    title: 'Share Links',
+    subtitle: 'Public masked receipts & private links',
+    icon: 'public',
+    url: 'debt-sync.satya-nayak.dev/share',
+  },
+  analytics: {
+    title: 'Analytics',
+    subtitle: 'Repayment velocity & trust score overview',
+    icon: 'monitoring',
+    url: 'debt-sync.satya-nayak.dev/analytics',
+  },
+};
+
+function fallbackCopyText(text: string): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const textArea = document.createElement('textarea');
+    textArea.value = text;
+    textArea.style.position = 'fixed';
+    textArea.style.top = '-999999px';
+    textArea.style.left = '-999999px';
+    textArea.setAttribute('readonly', '');
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textArea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (navigator?.clipboard?.writeText && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  return fallbackCopyText(text);
 }
 
 const CHART_SERIES = {
@@ -25,31 +105,37 @@ const CHART_SERIES = {
     '30D': {
       yLabels: ['₹1,400', '₹1,000', '₹600', '₹200', '₹0'],
       xLabels: ['Oct 1', 'Oct 8', 'Oct 15', 'Oct 22', 'Oct 29', 'Nov 5', 'Nov 12'],
-      lentPath: 'M 40 160 L 120 138 Q 200 112 280 86 T 400 50',
-      lentArea: 'M 40 160 L 120 138 Q 200 112 280 86 T 400 50 L 400 160 Z',
-      lentProjY: 44,
-      owedPath: 'M 40 160 L 160 148 Q 260 132 340 120 T 400 112',
-      owedProjY: 108,
+      lentPath: 'M 0 160 L 80 138 Q 160 112 240 86 T 360 50',
+      lentArea: 'M 0 160 L 80 138 Q 160 112 240 86 T 360 50 L 360 160 Z',
+      lentProjStartY: 50,
+      lentProjEndY: 36,
+      owedPath: 'M 0 160 L 120 148 Q 220 132 300 120 T 360 112',
+      owedProjStartY: 112,
+      owedProjEndY: 104,
       todayLabel: 'Oct 29',
     },
     '90D': {
       yLabels: ['₹1,800', '₹1,350', '₹900', '₹450', '₹0'],
       xLabels: ['Aug 1', 'Aug 21', 'Sep 10', 'Sep 30', 'Oct 20', 'Nov 9', 'Nov 29'],
-      lentPath: 'M 40 160 L 110 155 Q 190 128 270 92 T 400 40',
-      lentArea: 'M 40 160 L 110 155 Q 190 128 270 92 T 400 40 L 400 160 Z',
-      lentProjY: 32,
-      owedPath: 'M 40 160 L 150 152 Q 250 140 320 118 T 400 106',
-      owedProjY: 100,
+      lentPath: 'M 0 160 L 70 155 Q 150 128 230 92 T 360 40',
+      lentArea: 'M 0 160 L 70 155 Q 150 128 230 92 T 360 40 L 360 160 Z',
+      lentProjStartY: 40,
+      lentProjEndY: 26,
+      owedPath: 'M 0 160 L 110 152 Q 210 140 280 118 T 360 106',
+      owedProjStartY: 106,
+      owedProjEndY: 96,
       todayLabel: 'Oct 20',
     },
     '1Y': {
       yLabels: ['₹2,400', '₹1,800', '₹1,200', '₹600', '₹0'],
       xLabels: ['Nov', 'Jan', 'Mar', 'May', 'Jul', 'Sep', 'Nov'],
-      lentPath: 'M 40 160 L 100 142 Q 180 122 260 72 T 400 28',
-      lentArea: 'M 40 160 L 100 142 Q 180 122 260 72 T 400 28 L 400 160 Z',
-      lentProjY: 18,
-      owedPath: 'M 40 160 L 140 145 Q 240 126 330 108 T 400 94',
-      owedProjY: 84,
+      lentPath: 'M 0 160 L 60 142 Q 140 122 220 72 T 360 28',
+      lentArea: 'M 0 160 L 60 142 Q 140 122 220 72 T 360 28 L 360 160 Z',
+      lentProjStartY: 28,
+      lentProjEndY: 16,
+      owedPath: 'M 0 160 L 100 145 Q 200 126 290 108 T 360 94',
+      owedProjStartY: 94,
+      owedProjEndY: 84,
       todayLabel: 'Jul',
     },
   },
@@ -103,7 +189,16 @@ const ANALYTICS_DATA = {
   '1Y': { recovered: '₹96,750', rate: '91% recovery rate', outstanding: '₹6,250', active: '1 active loan', settleDays: '9.4 days', score: '98% on-time' },
 } as const;
 
-const INITIAL_PEOPLE = [
+const INITIAL_PEOPLE: Array<{
+  id: string;
+  name: string;
+  email: string;
+  lent: number;
+  borrowed: number;
+  net: number;
+  trustScore: number;
+  status: 'active' | 'settled';
+}> = [
   {
     id: 'p1',
     name: 'Rohan Verma',
@@ -112,7 +207,7 @@ const INITIAL_PEOPLE = [
     borrowed: 2000,
     net: 10000,
     trustScore: 812,
-    status: 'active' as const,
+    status: 'active',
   },
   {
     id: 'p2',
@@ -122,7 +217,7 @@ const INITIAL_PEOPLE = [
     borrowed: 4500,
     net: -4500,
     trustScore: 785,
-    status: 'active' as const,
+    status: 'active',
   },
   {
     id: 'p3',
@@ -132,7 +227,7 @@ const INITIAL_PEOPLE = [
     borrowed: 5000,
     net: 0,
     trustScore: 840,
-    status: 'settled' as const,
+    status: 'settled',
   },
 ];
 
@@ -141,21 +236,26 @@ const SAMPLE_DEBT_ID = '81d9115e-d237-49eb-8be5-16bb3a9ea408';
 export function InteractivePreviewSandbox({
   activeTab,
   fallbackScreenshotUrl,
+  onTabChange,
 }: InteractivePreviewSandboxProps) {
   const svgUid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const lentGradId = `preview-lent-${svgUid}`;
 
   const [viewMode, setViewMode] = useState<'interactive' | 'screenshot'>('interactive');
   const [isFullSizeOpen, setIsFullSizeOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
 
-  const [tickerMicro, setTickerMicro] = useState(6903);
+  const [tickerVal, setTickerVal] = useState(26903);
   useEffect(() => {
+    if (activeTab !== 'dashboard') return;
     const interval = setInterval(() => {
-      setTickerMicro((prev) => (prev >= 9990 ? 1000 : prev + 7));
+      setTickerVal((prev) => prev + 7);
     }, 180);
     return () => clearInterval(interval);
-  }, []);
+  }, [activeTab]);
+
+  const tickerWhole = Math.floor(tickerVal / 10000);
+  const tickerFrac = String(tickerVal % 10000).padStart(4, '0');
 
   const [chartMode, setChartMode] = useState<'growth' | 'cashflow'>('growth');
   const [chartDays, setChartDays] = useState<'30D' | '90D' | '1Y'>('30D');
@@ -183,29 +283,52 @@ export function InteractivePreviewSandbox({
   const [analyticsTf, setAnalyticsTf] = useState<'1M' | '3M' | '6M' | '1Y'>('3M');
 
   const resetDemoState = () => {
+    setViewMode('interactive');
+    setTickerVal(26903);
+    setChartMode('growth');
+    setChartDays('30D');
     setActiveLedgersCount(31);
     setDashToast(null);
+    setDirectorySearch('');
+    setDirectoryFilter('all');
     setDirectoryPeople(INITIAL_PEOPLE);
     setDirectoryToast(null);
     setIsReceiptVerified(false);
+    setActiveNoteTab('my');
+    setReminderType('email');
     setEmailQuota(2);
     setPushQuota(3);
     setReminderDispatched(null);
+    setSharePrivacyMode('public');
+    setCopyState('idle');
+    setSplitTotal(3600);
     setSplitSuccess(false);
+    setAnalyticsTf('3M');
   };
 
-  const navItems = [
+  const navItems: Array<{ id: PreviewTabId | 'settings'; label: string; icon: string }> = [
     { id: 'dashboard', label: 'Home', icon: 'space_dashboard' },
+    { id: 'split', label: 'Split Bills', icon: 'call_split' },
     { id: 'directory', label: 'People', icon: 'group' },
-    { id: 'detail', label: 'Transactions', icon: 'receipt_long' },
+    { id: 'detail', label: 'Receipts', icon: 'receipt_long' },
+    { id: 'reminders', label: 'Reminders', icon: 'alarm' },
+    { id: 'share', label: 'Share Links', icon: 'public' },
     { id: 'analytics', label: 'Analytics', icon: 'monitoring' },
     { id: 'settings', label: 'Settings', icon: 'settings' },
   ];
 
+  const currentChrome = TAB_CHROME[activeTab];
   const growthData = CHART_SERIES.growth[chartDays];
   const cashflowData = CHART_SERIES.cashflow[chartDays];
   const activeAnalytics = ANALYTICS_DATA[analyticsTf];
   const activeQuota = reminderType === 'email' ? emailQuota : pushQuota;
+
+  const filteredPeople = directoryPeople.filter((p) => {
+    if (directoryFilter === 'active' && p.status !== 'active') return false;
+    if (directoryFilter === 'settled' && p.status !== 'settled') return false;
+    if (directorySearch && !p.name.toLowerCase().includes(directorySearch.toLowerCase())) return false;
+    return true;
+  });
 
   const handleDispatchReminder = () => {
     if (reminderType === 'email') {
@@ -255,27 +378,29 @@ export function InteractivePreviewSandbox({
 
             <nav aria-label="Preview workspace navigation" className="space-y-1">
               {navItems.map((item) => {
-                const isActive =
-                  (activeTab === 'dashboard' && item.id === 'dashboard') ||
-                  (activeTab === 'directory' && item.id === 'directory') ||
-                  (activeTab === 'detail' && item.id === 'detail') ||
-                  (activeTab === 'analytics' && item.id === 'analytics') ||
-                  (activeTab === 'split' && item.id === 'dashboard') ||
-                  (activeTab === 'reminders' && item.id === 'dashboard') ||
-                  (activeTab === 'share' && item.id === 'detail');
+                const isActive = item.id === activeTab;
 
                 return (
-                  <div
+                  <button
                     key={item.id}
-                    className={`flex items-center gap-3 px-3 py-2 rounded-xl text-xs transition-colors ${
+                    type="button"
+                    onClick={() => {
+                      if (item.id === 'settings') {
+                        setDashToast('Settings preview — sign in free to customize your account.');
+                        setTimeout(() => setDashToast(null), 3000);
+                        return;
+                      }
+                      onTabChange?.(item.id);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-2 min-h-[38px] rounded-xl text-xs transition-colors cursor-pointer text-left ${
                       isActive
                         ? 'bg-[var(--surface-container-high)] text-[var(--primary)] font-bold'
-                        : 'text-[var(--on-surface-variant)] font-medium'
+                        : 'text-[var(--on-surface-variant)] hover:bg-[var(--surface-container-high)]/60 hover:text-[var(--on-surface)] font-medium'
                     }`}
                   >
                     <span className="material-symbols-outlined text-[18px] shrink-0">{item.icon}</span>
                     <span>{item.label}</span>
-                  </div>
+                  </button>
                 );
               })}
             </nav>
@@ -291,19 +416,19 @@ export function InteractivePreviewSandbox({
       )}
 
       {/* Main Responsive Workspace Canvas */}
-      <div className="flex-1 min-w-0 p-4 sm:p-6 flex flex-col justify-between overflow-x-hidden space-y-5">
+      <div className="flex-1 min-w-0 p-3.5 sm:p-6 flex flex-col justify-between overflow-x-hidden space-y-5">
         {/* Top Bar Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--outline-variant)]/25">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/25 flex items-center justify-center text-[var(--primary)] shrink-0">
-              <span className="material-symbols-outlined text-[20px]">space_dashboard</span>
+              <span className="material-symbols-outlined text-[20px]">{currentChrome.icon}</span>
             </div>
             <div className="min-w-0">
               <div className="font-heading font-bold text-base sm:text-lg text-[var(--on-surface)] tracking-tight leading-tight truncate">
-                Home
+                {currentChrome.title}
               </div>
               <p className="text-xs text-[var(--on-surface-variant)] truncate">
-                Your balances, pending approvals &amp; activity
+                {currentChrome.subtitle}
               </p>
             </div>
           </div>
@@ -340,11 +465,29 @@ export function InteractivePreviewSandbox({
           </div>
         </div>
 
+        {/* Global Toast across ALL tabs */}
+        {dashToast && (
+          <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center justify-between gap-2 animate-fadeIn">
+            <span className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-[16px] shrink-0">check_circle</span>
+              <span>{dashToast}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setDashToast(null)}
+              aria-label="Dismiss notification"
+              className="text-emerald-700 dark:text-emerald-300 hover:opacity-75 cursor-pointer p-0.5"
+            >
+              <span className="material-symbols-outlined text-[15px]">close</span>
+            </button>
+          </div>
+        )}
+
         {/* TAB 1: DASHBOARD */}
         {activeTab === 'dashboard' && (
           <div className="space-y-5">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              {/* Net Position Card */}
+              {/* Overall Balance Card */}
               <div className="md:col-span-6 rounded-2xl p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 flex flex-col justify-between shadow-xs">
                 <div>
                   <div className="flex items-center justify-between gap-2">
@@ -352,7 +495,7 @@ export function InteractivePreviewSandbox({
                       <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">
                         account_balance
                       </span>
-                      <span>Net Position</span>
+                      <span>Overall Balance</span>
                     </div>
                     <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 border border-emerald-500/25">
                       Net Creditor
@@ -402,11 +545,11 @@ export function InteractivePreviewSandbox({
                 </div>
               </div>
 
-              {/* Total Lent */}
+              {/* You're owed */}
               <div className="md:col-span-3 rounded-2xl p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 flex flex-col justify-between shadow-xs">
                 <div>
                   <div className="flex items-center justify-between text-[var(--on-surface-variant)] text-xs uppercase tracking-wider font-semibold">
-                    <span>Total Lent</span>
+                    <span>You&apos;re owed</span>
                     <div className="w-7 h-7 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
                       <span className="material-symbols-outlined text-[15px]">north_east</span>
                     </div>
@@ -425,11 +568,11 @@ export function InteractivePreviewSandbox({
                 </div>
               </div>
 
-              {/* Total Owed */}
+              {/* You owe */}
               <div className="md:col-span-3 rounded-2xl p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 flex flex-col justify-between shadow-xs">
                 <div>
                   <div className="flex items-center justify-between text-[var(--on-surface-variant)] text-xs uppercase tracking-wider font-semibold">
-                    <span>Total Owed</span>
+                    <span>You owe</span>
                     <div className="w-7 h-7 rounded-lg bg-red-500/15 text-red-600 dark:text-red-400 flex items-center justify-center">
                       <span className="material-symbols-outlined text-[15px]">south_west</span>
                     </div>
@@ -516,78 +659,137 @@ export function InteractivePreviewSandbox({
                     </div>
                   </div>
 
-                  {/* Interactive SVG Chart — dynamically switches curves on Growth/Cashflow & 30D/90D/1Y */}
-                  <div className="w-full h-56 relative pt-2">
-                    <svg className="w-full h-full" viewBox="0 0 600 200" preserveAspectRatio="none">
-                      <defs>
-                        <linearGradient id={lentGradId} x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#10b981" stopOpacity="0.32" />
-                          <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
-                        </linearGradient>
-                      </defs>
+                  {/* Interactive SVG Chart — HTML Y-axis labels so text never stretches; aligned projection endpoints */}
+                  <div className="w-full pt-2 space-y-1.5">
+                    <div className="flex items-stretch gap-2 h-48">
+                      <div className="flex flex-col justify-between text-right font-mono text-[10px] text-[var(--on-surface-variant)] shrink-0 py-[1px] select-none w-11">
+                        {(chartMode === 'growth' ? growthData.yLabels : cashflowData.yLabels).map((yl) => (
+                          <span key={yl} className="leading-none">
+                            {yl}
+                          </span>
+                        ))}
+                      </div>
 
-                      {[20, 55, 90, 125, 160].map((y, idx) => (
-                        <g key={y}>
-                          <line x1="46" y1={y} x2="590" y2={y} stroke="var(--outline-variant)" strokeOpacity="0.3" strokeWidth="1" />
-                          <text x="40" y={y + 4} fill="var(--on-surface-variant)" fontSize="10" fontFamily="monospace" textAnchor="end">
-                            {chartMode === 'growth' ? growthData.yLabels[idx] : cashflowData.yLabels[idx]}
-                          </text>
-                        </g>
-                      ))}
+                      <div className="flex-1 min-w-0 h-full">
+                        <svg className="w-full h-full overflow-visible" viewBox="0 0 540 160" preserveAspectRatio="none">
+                          <defs>
+                            <linearGradient id={lentGradId} x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#10b981" stopOpacity="0.32" />
+                              <stop offset="100%" stopColor="#10b981" stopOpacity="0.0" />
+                            </linearGradient>
+                          </defs>
 
-                      {chartMode === 'growth' ? (
-                        <>
-                          <path d={growthData.lentArea} fill={`url(#${lentGradId})`} />
-                          <path d={growthData.lentPath} fill="none" stroke="#10b981" strokeWidth="2.5" />
-                          <line x1="400" y1={growthData.lentProjY} x2="590" y2={Math.max(12, growthData.lentProjY - 6)} stroke="#10b981" strokeWidth="2.5" strokeDasharray="5,5" />
+                          {[0, 40, 80, 120, 160].map((y) => (
+                            <line
+                              key={y}
+                              x1="0"
+                              y1={y}
+                              x2="540"
+                              y2={y}
+                              stroke="var(--outline-variant)"
+                              strokeOpacity="0.3"
+                              strokeWidth="1"
+                              vectorEffect="non-scaling-stroke"
+                            />
+                          ))}
 
-                          <path d={growthData.owedPath} fill="none" stroke="#ef4444" strokeWidth="2" />
-                          <line x1="400" y1={growthData.owedProjY} x2="590" y2={Math.max(60, growthData.owedProjY - 4)} stroke="#ef4444" strokeWidth="2" strokeDasharray="5,5" />
-
-                          <line x1="400" y1="20" x2="400" y2="160" stroke="var(--outline)" strokeOpacity="0.5" strokeWidth="1" strokeDasharray="3,3" />
-                        </>
-                      ) : (
-                        cashflowData.bars.map((bar, idx) => {
-                          const groupX = 72 + idx * 74;
-                          return (
-                            <g key={idx}>
-                              <rect
-                                x={groupX}
-                                y={160 - bar.inH}
-                                width="20"
-                                height={bar.inH}
-                                rx="4"
-                                fill="#10b981"
-                                fillOpacity="0.88"
+                          {chartMode === 'growth' ? (
+                            <>
+                              <path d={growthData.lentArea} fill={`url(#${lentGradId})`} />
+                              <path
+                                d={growthData.lentPath}
+                                fill="none"
+                                stroke="#10b981"
+                                strokeWidth="2.5"
+                                vectorEffect="non-scaling-stroke"
                               />
-                              <rect
-                                x={groupX + 24}
-                                y={160 - bar.outH}
-                                width="20"
-                                height={bar.outH}
-                                rx="4"
-                                fill="#ef4444"
-                                fillOpacity="0.82"
+                              <line
+                                x1="360"
+                                y1={growthData.lentProjStartY}
+                                x2="540"
+                                y2={growthData.lentProjEndY}
+                                stroke="#10b981"
+                                strokeWidth="2.5"
+                                strokeDasharray="6,5"
+                                vectorEffect="non-scaling-stroke"
                               />
-                            </g>
-                          );
-                        })
-                      )}
-                    </svg>
 
-                    <div className="flex justify-between pl-12 pr-2 pt-1 font-mono text-[10px] text-[var(--on-surface-variant)]">
-                      {(chartMode === 'growth' ? growthData.xLabels : cashflowData.xLabels).map((lbl, idx) => (
-                        <span
-                          key={`${lbl}-${idx}`}
-                          className={
-                            chartMode === 'growth' && lbl === growthData.todayLabel
-                              ? 'text-[var(--primary)] font-bold'
-                              : ''
-                          }
-                        >
-                          {lbl}
-                        </span>
-                      ))}
+                              <path
+                                d={growthData.owedPath}
+                                fill="none"
+                                stroke="#ef4444"
+                                strokeWidth="2"
+                                vectorEffect="non-scaling-stroke"
+                              />
+                              <line
+                                x1="360"
+                                y1={growthData.owedProjStartY}
+                                x2="540"
+                                y2={growthData.owedProjEndY}
+                                stroke="#ef4444"
+                                strokeWidth="2"
+                                strokeDasharray="6,5"
+                                vectorEffect="non-scaling-stroke"
+                              />
+
+                              <line
+                                x1="360"
+                                y1="0"
+                                x2="360"
+                                y2="160"
+                                stroke="var(--outline)"
+                                strokeOpacity="0.5"
+                                strokeWidth="1"
+                                strokeDasharray="3,3"
+                                vectorEffect="non-scaling-stroke"
+                              />
+                            </>
+                          ) : (
+                            cashflowData.bars.map((bar, idx) => {
+                              const groupX = 18 + idx * 75;
+                              return (
+                                <g key={idx}>
+                                  <rect
+                                    x={groupX}
+                                    y={160 - bar.inH}
+                                    width="20"
+                                    height={bar.inH}
+                                    rx="3"
+                                    fill="#10b981"
+                                    fillOpacity="0.88"
+                                  />
+                                  <rect
+                                    x={groupX + 24}
+                                    y={160 - bar.outH}
+                                    width="20"
+                                    height={bar.outH}
+                                    rx="3"
+                                    fill="#ef4444"
+                                    fillOpacity="0.82"
+                                  />
+                                </g>
+                              );
+                            })
+                          )}
+                        </svg>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-between pl-13 pr-0.5 font-mono text-[10px] text-[var(--on-surface-variant)]">
+                      {(chartMode === 'growth' ? growthData.xLabels : cashflowData.xLabels).map((lbl, idx) => {
+                        const isToday = chartMode === 'growth' && lbl === growthData.todayLabel;
+                        const hideOnMobile = !isToday && idx % 2 === 1 && idx !== 0 && idx !== 6;
+                        return (
+                          <span
+                            key={`${lbl}-${idx}`}
+                            className={`${hideOnMobile ? 'hidden sm:inline' : ''} ${
+                              isToday ? 'text-[var(--primary)] font-bold' : ''
+                            }`}
+                          >
+                            {lbl}
+                          </span>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -630,8 +832,8 @@ export function InteractivePreviewSandbox({
                     </div>
                     <div className="font-numeric-ticker font-extrabold tracking-tight mt-2 flex items-baseline justify-center">
                       <span className="text-3xl text-teal-200 mr-1">₹</span>
-                      <span className="text-6xl text-white">2</span>
-                      <span className="text-2xl text-teal-200 ml-0.5">.{tickerMicro}</span>
+                      <span className="text-6xl text-white">{tickerWhole}</span>
+                      <span className="text-2xl text-teal-200 ml-0.5">.{tickerFrac}</span>
                     </div>
                     <div className="text-xs text-teal-100/90 mt-2 flex items-center justify-center gap-3 font-numeric-ticker">
                       <span>
@@ -662,13 +864,6 @@ export function InteractivePreviewSandbox({
                 </div>
               </div>
             </div>
-
-            {dashToast && (
-              <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-2 animate-fadeIn">
-                <span className="material-symbols-outlined text-[16px]">check_circle</span>
-                <span>{dashToast}</span>
-              </div>
-            )}
           </div>
         )}
 
@@ -708,15 +903,31 @@ export function InteractivePreviewSandbox({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {directoryPeople
-                .filter((p) => {
-                  if (directoryFilter === 'active' && p.status !== 'active') return false;
-                  if (directoryFilter === 'settled' && p.status !== 'settled') return false;
-                  if (directorySearch && !p.name.toLowerCase().includes(directorySearch.toLowerCase())) return false;
-                  return true;
-                })
-                .map((p) => (
+            {filteredPeople.length === 0 ? (
+              <div className="p-8 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 text-center space-y-2">
+                <span className="material-symbols-outlined text-2xl text-[var(--on-surface-variant)]">
+                  person_search
+                </span>
+                <div className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                  No matching people found
+                </div>
+                <p className="text-xs text-[var(--on-surface-variant)]">
+                  Try clearing your search or switching the status filter.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirectorySearch('');
+                    setDirectoryFilter('all');
+                  }}
+                  className="mt-1 px-3.5 min-h-[36px] rounded-xl border border-[var(--outline-variant)]/40 text-xs font-semibold text-[var(--primary)] hover:bg-[var(--surface-container)] cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredPeople.map((p) => (
                   <div
                     key={p.id}
                     className="p-4 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 hover:border-[var(--primary)]/40 transition-all shadow-xs space-y-3"
@@ -764,10 +975,12 @@ export function InteractivePreviewSandbox({
                           onClick={() => {
                             setDirectoryPeople((prev) =>
                               prev.map((item) =>
-                                item.id === p.id ? { ...item, net: 0, status: 'settled', lent: item.borrowed } : item
+                                item.id === p.id ? { ...item, net: 0, status: 'settled' } : item
                               )
                             );
-                            setDirectoryToast(`Settled net balance with ${p.name} to ₹0.`);
+                            setDirectoryToast(
+                              `Settled ${p.net > 0 ? 'receivable' : 'repayment'} of ₹${Math.abs(p.net).toLocaleString()} with ${p.name}. Net balance is now ₹0.`
+                            );
                             setTimeout(() => setDirectoryToast(null), 3500);
                           }}
                           className="px-3 min-h-[36px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1 cursor-pointer shrink-0"
@@ -784,7 +997,8 @@ export function InteractivePreviewSandbox({
                     </div>
                   </div>
                 ))}
-            </div>
+              </div>
+            )}
 
             {directoryToast && (
               <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-2 animate-fadeIn">
@@ -991,14 +1205,32 @@ export function InteractivePreviewSandbox({
               </div>
             )}
 
-            {reminderDispatched ? (
+            <button
+              type="button"
+              disabled={activeQuota <= 0}
+              onClick={handleDispatchReminder}
+              className="w-full min-h-[44px] py-3 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-[0.99] transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <span className="material-symbols-outlined text-[18px]">send</span>
+              <span>
+                {activeQuota <= 0
+                  ? `${reminderType === 'push' ? 'Push' : 'Email'} weekly quota reached (reset below)`
+                  : reminderType === 'push'
+                  ? `Send Web Push Alert (${pushQuota}/3 left)`
+                  : `Send Email Reminder (${emailQuota}/2 left)`}
+              </span>
+            </button>
+
+            {(reminderDispatched || emailQuota < 2 || pushQuota < 3) && (
               <div className="p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-semibold text-xs flex items-center justify-between gap-2">
                 <span className="flex items-center gap-2">
-                  <span className="material-symbols-outlined text-[18px]">task_alt</span>
+                  <span className="material-symbols-outlined text-[18px] shrink-0">task_alt</span>
                   <span>
                     {reminderDispatched === 'push'
-                      ? 'Web Push alert sent! (Push quota updated)'
-                      : 'Email reminder sent! (Email quota updated)'}
+                      ? `Web Push alert sent! (${pushQuota}/3 left this week)`
+                      : reminderDispatched === 'email'
+                      ? `Email reminder sent! (${emailQuota}/2 left this week)`
+                      : 'Demo quotas modified. Click reset anytime.'}
                   </span>
                 </span>
                 <button
@@ -1013,20 +1245,6 @@ export function InteractivePreviewSandbox({
                   Reset
                 </button>
               </div>
-            ) : (
-              <button
-                type="button"
-                disabled={activeQuota <= 0}
-                onClick={handleDispatchReminder}
-                className="w-full min-h-[44px] py-3 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-[0.99] transition-all shadow-xs flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <span className="material-symbols-outlined text-[18px]">send</span>
-                <span>
-                  {reminderType === 'push'
-                    ? `Send Web Push Alert (${pushQuota}/3 left)`
-                    : `Send Email Reminder (${emailQuota}/2 left)`}
-                </span>
-              </button>
             )}
           </div>
         )}
@@ -1109,15 +1327,23 @@ export function InteractivePreviewSandbox({
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(shareUrl).catch(() => {});
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 2500);
+                onClick={async () => {
+                  const ok = await copyText(shareUrl);
+                  setCopyState(ok ? 'copied' : 'error');
+                  setTimeout(() => setCopyState('idle'), 2500);
                 }}
-                className="px-4 min-h-[44px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                className={`px-4 min-h-[44px] rounded-xl font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                  copyState === 'error'
+                    ? 'bg-red-600 text-white'
+                    : copyState === 'copied'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[var(--primary)] text-[var(--on-primary)]'
+                }`}
               >
-                <span className="material-symbols-outlined text-[16px]">{copied ? 'check' : 'content_copy'}</span>
-                <span>{copied ? 'Copied' : 'Copy'}</span>
+                <span className="material-symbols-outlined text-[16px]">
+                  {copyState === 'copied' ? 'check' : copyState === 'error' ? 'error' : 'content_copy'}
+                </span>
+                <span>{copyState === 'copied' ? 'Copied' : copyState === 'error' ? 'Failed' : 'Copy'}</span>
               </button>
             </div>
           </div>
@@ -1166,18 +1392,18 @@ export function InteractivePreviewSandbox({
 
             <div className="space-y-2">
               {[
-                { name: 'You (Payer)', share: Math.round(splitTotal / 3), badge: 'Paid full bill' },
-                { name: 'Rohan Verma', share: Math.round(splitTotal / 3), badge: 'Owes you' },
-                { name: 'Priya Sharma', share: Math.round(splitTotal / 3), badge: 'Owes you' },
+                { avatarName: 'You', label: 'You (Payer)', share: Math.round(splitTotal / 3), badge: 'Paid full bill' },
+                { avatarName: 'Rohan Verma', label: 'Rohan Verma', share: Math.round(splitTotal / 3), badge: 'Owes you' },
+                { avatarName: 'Priya Sharma', label: 'Priya Sharma', share: Math.round(splitTotal / 3), badge: 'Owes you' },
               ].map((p, i) => (
                 <div
                   key={i}
                   className="p-3.5 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 flex items-center justify-between"
                 >
                   <div className="flex items-center gap-3">
-                    <Avatar name={p.name} size="sm" />
+                    <Avatar name={p.avatarName} size="sm" />
                     <div>
-                      <div className="font-heading font-bold text-xs text-[var(--on-surface)]">{p.name}</div>
+                      <div className="font-heading font-bold text-xs text-[var(--on-surface)]">{p.label}</div>
                       <div className="text-[11px] text-[var(--on-surface-variant)]">{p.badge}</div>
                     </div>
                   </div>
@@ -1267,6 +1493,62 @@ export function InteractivePreviewSandbox({
                 <span className="text-xs text-[var(--on-surface-variant)]">{activeAnalytics.score}</span>
               </div>
             </div>
+
+            {/* Mini Network Trust Score Card */}
+            <div className="p-4 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[11px] uppercase font-semibold tracking-wider text-[var(--on-surface-variant)]">
+                    Network Trust Score
+                  </div>
+                  <div className="flex items-baseline gap-2 mt-0.5">
+                    <span className="font-numeric-ticker text-2xl font-extrabold text-[var(--on-surface)]">
+                      792
+                    </span>
+                    <span className="text-xs font-mono text-[var(--on-surface-variant)]">/ 850</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                      Very Good
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[11px] text-[var(--on-surface-variant)] font-mono tabular-nums">
+                  Baseline 650 &bull; Range 300–850
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <div className="w-full h-2 rounded-full bg-[var(--surface-container-high)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[var(--primary)] to-emerald-500"
+                    style={{ width: `${((792 - 300) / (850 - 300)) * 100}%` }}
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] font-mono text-[var(--on-surface-variant)]">
+                  <span>300</span>
+                  <span>650 baseline</span>
+                  <span>850</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-xs">
+                {[
+                  { label: 'Payment History', value: '94%' },
+                  { label: 'Clearance Pace', value: '88%' },
+                  { label: 'Peer Diversity', value: '82%' },
+                  { label: 'Dispute Clean', value: '100%' },
+                ].map((pillar) => (
+                  <div
+                    key={pillar.label}
+                    className="p-2.5 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 space-y-1"
+                  >
+                    <div className="text-[10px] text-[var(--on-surface-variant)] truncate">{pillar.label}</div>
+                    <div className="font-numeric-ticker font-bold text-sm text-[var(--on-surface)]">
+                      {pillar.value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1294,7 +1576,7 @@ export function InteractivePreviewSandbox({
 
           <div className="hidden md:flex flex-1 max-w-md mx-auto items-center justify-center gap-1.5 px-3 py-1 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 text-xs font-mono text-[var(--on-surface-variant)] truncate">
             <span className="material-symbols-outlined text-[14px] text-emerald-500">lock</span>
-            <span className="truncate">debt-sync.satya-nayak.dev/dash</span>
+            <span className="truncate">{currentChrome.url}</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto md:ml-0">
@@ -1302,9 +1584,9 @@ export function InteractivePreviewSandbox({
               type="button"
               onClick={resetDemoState}
               title="Reset demo state"
-              className="px-2.5 min-h-[32px] rounded-lg text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-high)] text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+              className="px-3 min-h-[36px] rounded-lg text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-high)] text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[15px]">restart_alt</span>
+              <span className="material-symbols-outlined text-[16px]">restart_alt</span>
               <span>Reset</span>
             </button>
 
@@ -1312,18 +1594,18 @@ export function InteractivePreviewSandbox({
               type="button"
               onClick={() => setIsFullSizeOpen(true)}
               title="Open full-size interactive preview"
-              className="px-2.5 min-h-[32px] rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/35 text-[var(--primary)] hover:bg-[var(--surface-container-low)] text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+              className="px-3 min-h-[36px] rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/35 text-[var(--primary)] hover:bg-[var(--surface-container-low)] text-xs font-semibold transition-colors flex items-center gap-1 cursor-pointer"
             >
-              <span className="material-symbols-outlined text-[15px]">open_in_full</span>
+              <span className="material-symbols-outlined text-[16px]">open_in_full</span>
               <span>Expand</span>
             </button>
 
             {fallbackScreenshotUrl && (
-              <div className="flex bg-[var(--surface-container-high)] p-0.5 rounded-lg border border-[var(--outline-variant)]/25 text-xs">
+              <div className="flex bg-[var(--surface-container-high)] p-0.5 rounded-lg border border-[var(--outline-variant)]/25 text-xs min-h-[36px] items-center">
                 <button
                   type="button"
                   onClick={() => setViewMode('interactive')}
-                  className={`px-2.5 min-h-[28px] rounded-md transition-all font-semibold cursor-pointer ${
+                  className={`px-3 min-h-[32px] rounded-md transition-all font-semibold cursor-pointer ${
                     viewMode === 'interactive'
                       ? 'bg-[var(--primary)] text-[var(--on-primary)] font-bold'
                       : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -1334,7 +1616,7 @@ export function InteractivePreviewSandbox({
                 <button
                   type="button"
                   onClick={() => setViewMode('screenshot')}
-                  className={`px-2.5 min-h-[28px] rounded-md transition-all font-semibold cursor-pointer ${
+                  className={`px-3 min-h-[32px] rounded-md transition-all font-semibold cursor-pointer ${
                     viewMode === 'screenshot'
                       ? 'bg-[var(--primary)] text-[var(--on-primary)] font-bold'
                       : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'

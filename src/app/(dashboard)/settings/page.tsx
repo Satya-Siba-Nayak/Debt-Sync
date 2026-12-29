@@ -49,6 +49,7 @@ import {
 } from '@/lib/utils/web-notifications';
 import { useViewMode } from '@/lib/hooks/useViewMode';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+import { triggerHaptic } from '@/lib/utils/haptics';
 import type { Debt, Payment } from '@/lib/types/database';
 
 type SettingsTab = 'profile' | 'payments' | 'privacy' | 'notifications' | 'preferences' | 'account';
@@ -277,6 +278,7 @@ export default function SettingsPage() {
   }, []);
 
   const handleSelectTab = (tab: SettingsTab) => {
+    triggerHaptic('light');
     setActiveTab(tab);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
@@ -1187,8 +1189,8 @@ export default function SettingsPage() {
         </p>
       </div>
 
-      {/* Sticky 6-Tab Pill Bar */}
-      <div className="sticky top-0 z-20 -mx-1 px-1 py-2 bg-[var(--background)]/90 backdrop-blur-md">
+      {/* Sticky 6-Tab Pill Bar (pinned cleanly below TopBar on mobile & desktop) */}
+      <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top,0px))] md:top-[64px] z-20 -mx-1 px-1 py-2 bg-[var(--background)]/90 backdrop-blur-md">
         <div
           role="tablist"
           aria-label="Settings sections"
@@ -1203,7 +1205,7 @@ export default function SettingsPage() {
                 role="tab"
                 aria-selected={active}
                 onClick={() => handleSelectTab(tab.id)}
-                className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-all cursor-pointer shrink-0 active:scale-[0.98] native-tap ${
                   active
                     ? 'bg-[var(--primary)] text-[var(--on-primary)] shadow-sm'
                     : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-high)]'

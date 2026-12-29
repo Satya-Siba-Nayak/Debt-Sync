@@ -99,9 +99,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!optInCommunications) {
+    if (phone?.trim() && !optInCommunications) {
       return NextResponse.json(
-        { success: false, error: 'You must agree to the communication consent checkbox before submitting.' },
+        {
+          success: false,
+          error: 'Please confirm reply consent when providing a phone number, or leave the phone field blank.',
+        },
         { status: 400 }
       );
     }
@@ -146,7 +149,7 @@ export async function POST(request: NextRequest) {
     const categoryLabels: Record<string, string> = {
       support: '🛠️ Technical & Account Support',
       deletion: '🗑️ Account & Data Deletion Request',
-      rcs_sms: '📡 Telecom / Carrier / RCS Inquiry',
+      rcs_sms: '🔔 Notifications & Messaging Inquiry',
       general: '💬 General Feedback & Partnerships',
     };
     const categoryLabel = categoryLabels[category] || sanitizeDiscordText(String(category || 'General Inquiry'), 80);
@@ -179,8 +182,10 @@ export async function POST(request: NextRequest) {
         inline: false,
       },
       {
-        name: '📜 Telecom / Operator Consent',
-        value: '✅ Consented to communications via SMS, RCS, WhatsApp & Email for service receipts & reminders.',
+        name: '📜 Communication Consent',
+        value: optInCommunications
+          ? '✅ Consented to replies via SMS, RCS, WhatsApp & Email.'
+          : 'ℹ️ Email-only inquiry (phone reply opt-in not selected).',
         inline: false,
       },
     ];

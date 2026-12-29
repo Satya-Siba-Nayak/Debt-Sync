@@ -69,7 +69,7 @@ export function LandingAuthCtas({ variant, samplePublicShareUrl }: LandingAuthCt
             href="/signup"
             className="px-5 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity min-h-[44px] inline-flex items-center gap-1.5 shadow-xs"
           >
-            <span>Try DebtSync Free</span>
+            <span>Get Started Free</span>
             <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
           </Link>
         )}

@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPolicyPage() {
-  const lastUpdated = 'October 23, 2026';
+  const lastUpdated = 'December 29, 2026';
 
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col selection:bg-[var(--primary)] selection:text-[var(--on-primary)] transition-colors">
@@ -58,7 +58,10 @@ export default function PrivacyPolicyPage() {
                 <strong className="text-[var(--on-surface)]">Account Credentials &amp; Profile:</strong> Your email address, display name, profile avatar, and (if you choose to provide one) your mobile phone number.
               </li>
               <li>
-                <strong className="text-[var(--on-surface)]">Transaction &amp; Ledger Records:</strong> Amounts, currency, optional interest rules (Simple or Compound APR), dates, due dates, settlement status, and two-sided notes between participants.
+                <strong className="text-[var(--on-surface)]">Private Contacts &amp; Invite Tokens:</strong> Contacts use privacy-first lookup (<code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">exact_match</code> or <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">invite_only</code>), private per-owner placeholder records visible only to the creator, and revocable invite tokens so strangers cannot browse or enumerate your profile.
+              </li>
+              <li>
+                <strong className="text-[var(--on-surface)]">Transaction &amp; Ledger Records:</strong> Amounts, currency, optional interest rules (Simple or Compound APR), dates, due dates, settlement status, and two-sided notes between participants. Zero bank login credentials are ever collected.
               </li>
               <li>
                 <strong className="text-[var(--on-surface)]">Repayment Receipts:</strong> Recorded repayment amounts, timestamps, verification status, dispute records, and optional payment method tags (UPI, Cash, Bank Transfer, or reference IDs).
@@ -127,7 +130,7 @@ export default function PrivacyPolicyPage() {
             </ul>
           </section>
 
-          <section id="dpdp" className="space-y-3 p-5 sm:p-6 rounded-2xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/30">
+          <section id="dpdp" className="scroll-mt-20 space-y-3 p-5 sm:p-6 rounded-2xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/30">
             <h2 className="font-heading text-lg font-bold text-[var(--on-surface)] flex items-center gap-2">
               <span className="material-symbols-outlined text-[20px] text-emerald-500">gavel</span>
               <span>6. India DPDP Act Compliance</span>
@@ -154,19 +157,19 @@ export default function PrivacyPolicyPage() {
             </ul>
           </section>
 
-          <section id="data-deletion" className="space-y-3">
+          <section id="data-deletion" className="scroll-mt-20 space-y-3">
             <h2 className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)]">
               7. Data Retention &amp; Account Deletion
             </h2>
             <p>
-              Your records remain stored while your account is active or until you remove them. You can cancel pending agreements directly in the app.
+              Your records remain stored while your account is active or until you remove them. You can export your data as CSV, cancel pending agreements, or permanently delete your account instantly anytime inside <strong className="text-[var(--on-surface)]">Settings &rarr; Account</strong> once your open balances are settled to zero.
             </p>
             <p>
-              To request permanent deletion of your account, credentials, and personal records, email{' '}
+              If you cannot sign in or need assistance deleting your account and personal records, email{' '}
               <a href="mailto:support@satya-nayak.dev" className="text-[var(--primary)] underline font-semibold">
                 support@satya-nayak.dev
               </a>{' '}
-              from your registered email address with the subject &quot;Account Deletion Request&quot;. Requests are processed within 48 hours.
+              from your registered email address with the subject &quot;Account Deletion Request&quot; as a fallback. Email requests are processed within 48 hours.
             </p>
           </section>
 

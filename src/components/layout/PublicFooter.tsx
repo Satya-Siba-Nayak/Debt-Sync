@@ -4,7 +4,11 @@ import React, { useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 
-const emptySubscribe = () => () => {};
+function subscribeStorage(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('storage', callback);
+  return () => window.removeEventListener('storage', callback);
+}
 
 function getKeepHomeQuerySnapshot(): boolean {
   if (typeof window === 'undefined') return false;
@@ -14,15 +18,19 @@ function getKeepHomeQuerySnapshot(): boolean {
     params.get('stay') === 'true' ||
     params.get('preview') === 'true';
   let stored = false;
+  let hasCachedProfile = false;
   try {
     stored = sessionStorage.getItem('debtsync_viewing_public_site') === 'true';
   } catch {}
-  return hasHome || stored;
+  try {
+    hasCachedProfile = Boolean(localStorage.getItem('debtsync_cached_profile'));
+  } catch {}
+  return hasHome || stored || hasCachedProfile;
 }
 
 export function PublicFooter() {
   const shouldKeepHomeQuery = useSyncExternalStore(
-    emptySubscribe,
+    subscribeStorage,
     getKeepHomeQuerySnapshot,
     () => false
   );
@@ -33,11 +41,11 @@ export function PublicFooter() {
   const contactHref = shouldKeepHomeQuery ? '/contact?home=true' : '/contact';
 
   return (
-    <footer className="border-t border-[var(--outline-variant)]/25 bg-[var(--surface-container-low)] text-[var(--on-surface-variant)] transition-colors">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 md:py-16">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-8 md:gap-12">
+    <footer className="border-t border-[var(--outline-variant)]/25 bg-[var(--surface-container-low)] text-[var(--on-surface-variant)] pb-[env(safe-area-inset-bottom,0px)] transition-colors">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 md:py-16">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-8 md:gap-12">
           {/* Brand Info & Mission */}
-          <div className="md:col-span-1 space-y-4">
+          <div className="col-span-2 md:col-span-1 space-y-4">
             <BrandLogo size="md" tagline="Synced Ledgers" href={homeHref} />
             <p className="text-sm leading-relaxed text-[var(--on-surface-variant)]">
               Free, open-source app to split everyday expenses and track personal loans with friends—with mutual confirmation and zero awkwardness.
@@ -50,40 +58,50 @@ export function PublicFooter() {
             </div>
           </div>
 
-          {/* Product Links */}
+          {/* Product Links — distinct anchor targets */}
           <div className="space-y-3 text-sm">
             <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
-              Product &amp; Features
+              Product
             </h2>
             <ul className="space-y-2">
               <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
-                  Group Split Bills
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Features &amp; Split Bills
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
-                  Mutual Loan Confirmation
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#screenshots' : '/#screenshots'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Interactive Preview
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
-                  Optional APR Interest
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#how-it-works' : '/#how-it-works'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  How It Works
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
-                  Smart Payment Reminders
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#live-demo' : '/#live-demo'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Sample Receipt Link
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#live-demo' : '/#live-demo'} className="hover:text-[var(--primary)] transition-colors">
-                  Public &amp; Private Share Links
-                </Link>
-              </li>
-              <li>
-                <Link href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'} className="hover:text-[var(--primary)] transition-colors">
-                  Installable Mobile App (PWA)
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#faq' : '/#faq'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Trust Score &amp; FAQ
                 </Link>
               </li>
             </ul>
@@ -92,7 +110,7 @@ export function PublicFooter() {
           {/* Legal & Governance */}
           <div className="space-y-3 text-sm">
             <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
-              Trust &amp; Governance
+              Trust &amp; Legal
             </h2>
             <ul className="space-y-2">
               <li>
@@ -106,25 +124,34 @@ export function PublicFooter() {
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/privacy?home=true#dpdp' : '/privacy#dpdp'} className="hover:text-[var(--primary)] transition-colors">
+                <Link
+                  href={shouldKeepHomeQuery ? '/privacy?home=true#dpdp' : '/privacy#dpdp'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
                   DPDP Act Compliance
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/privacy?home=true#data-deletion' : '/privacy#data-deletion'} className="hover:text-[var(--primary)] transition-colors">
-                  Account &amp; Data Deletion
+                <Link
+                  href={shouldKeepHomeQuery ? '/privacy?home=true#data-deletion' : '/privacy#data-deletion'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Account Deletion
                 </Link>
               </li>
               <li>
-                <Link href={shouldKeepHomeQuery ? '/terms?home=true#disclaimer' : '/terms#disclaimer'} className="hover:text-[var(--primary)] transition-colors">
-                  Record-Keeping Disclaimer
+                <Link
+                  href={shouldKeepHomeQuery ? '/terms?home=true#disclaimer' : '/terms#disclaimer'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Ledger Disclaimer
                 </Link>
               </li>
             </ul>
           </div>
 
           {/* Support & Community */}
-          <div className="space-y-3 text-sm">
+          <div className="col-span-2 md:col-span-1 space-y-3 text-sm">
             <h2 className="font-heading font-bold text-sm text-[var(--on-surface)] tracking-wide">
               Support &amp; Community
             </h2>
@@ -179,7 +206,7 @@ export function PublicFooter() {
         </div>
 
         {/* Bottom Bar */}
-        <div className="mt-12 pt-8 border-t border-[var(--outline-variant)]/20 flex flex-col md:flex-row items-center justify-between gap-4 text-xs">
+        <div className="mt-10 md:mt-12 pt-6 md:pt-8 border-t border-[var(--outline-variant)]/20 flex flex-col md:flex-row items-center justify-between gap-4 text-xs">
           <p className="text-[var(--on-surface-variant)] text-center md:text-left">
             &copy; {new Date().getFullYear()} DebtSync. Built by{' '}
             <a

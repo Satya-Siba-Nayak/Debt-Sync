@@ -1,8 +1,8 @@
 <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="monolith-base-grad" x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#00F0FF" />
-      <stop offset="100%" stop-color="#00757F" />
+      <stop offset="0%" stop-color="#14b8a6" />
+      <stop offset="100%" stop-color="#0f766e" />
     </linearGradient>
   </defs>
   <rect width="40" height="40" rx="10.5" fill="url(#monolith-base-grad)" />

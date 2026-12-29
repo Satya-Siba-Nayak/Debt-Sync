@@ -1,9 +1,11 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useViewMode } from '@/lib/hooks/useViewMode';
+import { triggerHaptic } from '@/lib/utils/haptics';
+import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
 
 interface BottomNavProps {
   onNewTransaction?: () => void;
@@ -64,6 +66,19 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
     });
   };
 
+  useEffect(() => {
+    if (!isQuickMenuOpen || inAdminMode) return;
+    acquireScrollLock();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setQuickMenuPath(null);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      releaseScrollLock();
+    };
+  }, [isQuickMenuOpen, inAdminMode]);
+
   const checkIsActive = (href: string) => {
     if (inAdminMode) {
       if (href === '/settings') return pathname === '/settings';
@@ -79,6 +94,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
   };
 
   const handleNavClick = (href: string) => {
+    triggerHaptic('light');
     if (href.includes('tab=')) {
       const t = new URLSearchParams(href.split('?')[1]).get('tab');
       if (t) {
@@ -125,7 +141,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
           handleNavClick(item.href);
         }}
         aria-current={isActive ? 'page' : undefined}
-        className={`relative flex flex-col items-center justify-center flex-1 min-w-[52px] h-14 rounded-xl transition-colors active:scale-95 ${
+        className={`relative flex flex-col items-center justify-center flex-1 min-w-[52px] h-14 rounded-xl transition-colors active:scale-95 native-tap ${
           isActive
             ? 'text-[var(--primary)] dark:text-[var(--primary-fixed-dim)]'
             : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -155,41 +171,40 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
   };
 
   const fabClass =
-    'hero-accent-card w-14 h-14 rounded-2xl text-white shadow-lg flex items-center justify-center ring-4 ring-[var(--surface-container-lowest)] active:scale-90 transition-all cursor-pointer';
+    'hero-accent-card w-14 h-14 rounded-2xl text-white shadow-lg flex items-center justify-center ring-4 ring-[var(--surface-container-lowest)] active:scale-90 transition-all cursor-pointer native-tap';
 
   return (
     <>
-      {/* Mobile Quick Create Backdrop & Floating Menu */}
+      {/* Mobile Quick Create Full-Width Bottom Action Sheet docked above BottomNav */}
       {isQuickMenuOpen && !inAdminMode && (
-        <div
-          className="md:hidden fixed inset-0 z-30 bg-black/45 backdrop-blur-[2px] animate-in fade-in duration-150"
-          onClick={() => setIsQuickMenuOpen(false)}
-        >
+        <>
           <div
-            className="fixed bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 w-[min(21.5rem,calc(100vw-2rem))] bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/40 rounded-2xl p-3 shadow-2xl space-y-2 animate-in slide-in-from-bottom-4 duration-150"
-            onClick={(e) => e.stopPropagation()}
+            className="md:hidden fixed inset-0 z-30 bg-black/45 backdrop-blur-[2px] animate-in fade-in duration-150 touch-none"
+            onClick={() => setIsQuickMenuOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-label="Quick actions"
+            className="md:hidden fixed inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] z-30 w-full bg-[var(--surface-container-lowest)] border-t border-[var(--outline-variant)]/40 rounded-t-3xl px-4 pt-3 pb-9 shadow-2xl space-y-2.5 modal-animate-in"
           >
-            <div className="flex items-center justify-between pl-2 pr-0.5 pb-1.5 border-b border-[var(--outline-variant)]/20">
+            {/* Grabber Handle */}
+            <div className="w-12 h-1.5 rounded-full bg-[var(--outline-variant)]/50 mx-auto mb-1" />
+
+            <div className="px-1 pb-1">
               <span className="text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface-variant)]">
                 Quick Actions
               </span>
-              <button
-                type="button"
-                onClick={() => setIsQuickMenuOpen(false)}
-                className="w-10 h-10 rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer"
-                aria-label="Close quick actions"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
             </div>
 
             <button
               type="button"
               onClick={() => {
+                triggerHaptic('light');
                 setIsQuickMenuOpen(false);
                 onNewTransaction?.();
               }}
-              className="w-full p-3 rounded-xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
+              className="w-full p-3.5 rounded-2xl bg-[var(--primary)]/10 hover:bg-[var(--primary)]/20 border border-[var(--primary)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.985] cursor-pointer min-h-[58px] native-tap"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] flex items-center justify-center shrink-0 shadow-xs">
                 <span className="material-symbols-outlined text-[20px]">add_card</span>
@@ -210,10 +225,11 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
             <button
               type="button"
               onClick={() => {
+                triggerHaptic('light');
                 setIsQuickMenuOpen(false);
                 window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'));
               }}
-              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
+              className="w-full p-3.5 rounded-2xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.985] cursor-pointer min-h-[58px] native-tap"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center shrink-0">
                 <span className="material-symbols-outlined text-[20px]">call_split</span>
@@ -234,10 +250,11 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
             <button
               type="button"
               onClick={() => {
+                triggerHaptic('light');
                 setIsQuickMenuOpen(false);
                 window.dispatchEvent(new CustomEvent('debtsync:open_add_person'));
               }}
-              className="w-full p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.99] cursor-pointer min-h-[56px]"
+              className="w-full p-3.5 rounded-2xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.985] cursor-pointer min-h-[58px] native-tap"
             >
               <div className="w-10 h-10 rounded-xl bg-[var(--secondary)]/15 text-[var(--secondary)] flex items-center justify-center shrink-0">
                 <span className="material-symbols-outlined text-[20px]">person_add</span>
@@ -255,11 +272,11 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
               </span>
             </button>
           </div>
-        </div>
+        </>
       )}
 
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--surface-container-lowest)]/95 backdrop-blur-lg border-t border-[var(--outline-variant)]/30 shadow-[0_-4px_20px_rgba(0,0,0,0.06)] pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[max(0.25rem,env(safe-area-inset-right,0px))]"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--surface-container-lowest)]/95 backdrop-blur-lg border-t border-[var(--outline-variant)]/30 shadow-[0_-4px_20px_rgba(0,0,0,0.06)] pb-[env(safe-area-inset-bottom,0px)] pl-[max(0.25rem,env(safe-area-inset-left,0px))] pr-[max(0.25rem,env(safe-area-inset-right,0px))] native-tap"
         aria-label="Primary"
       >
         <div className="h-16 px-1 flex items-center">
@@ -280,10 +297,13 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
             ) : (
               <button
                 type="button"
-                onClick={() => setIsQuickMenuOpen((prev) => !prev)}
+                onClick={() => {
+                  triggerHaptic('light');
+                  setIsQuickMenuOpen((prev) => !prev);
+                }}
                 className={fabClass}
                 title="Create: Record Debt, Split Bill, or Add Friend"
-                aria-label="Open quick create menu"
+                aria-label={isQuickMenuOpen ? 'Close quick create menu' : 'Open quick create menu'}
                 aria-expanded={isQuickMenuOpen}
               >
                 <span

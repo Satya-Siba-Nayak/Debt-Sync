@@ -31,7 +31,7 @@ export default function LandingPage() {
 
       <main className="flex-1">
         {/* Hero Section */}
-        <section className="relative overflow-hidden pt-12 pb-20 md:pt-20 md:pb-28">
+        <section className="relative overflow-x-clip pt-12 pb-20 md:pt-20 md:pb-28">
           <div
             className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[640px] h-[360px] bg-gradient-to-tr from-[var(--primary)]/15 via-emerald-500/10 to-transparent blur-3xl pointer-events-none rounded-full"
             aria-hidden="true"
@@ -75,15 +75,15 @@ export default function LandingPage() {
               </div>
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">call_split</span>
-                <span>Equal &amp; Custom Splits</span>
+                <span>Group Bill Splitting</span>
               </div>
               <div className="flex items-center justify-center gap-2">
-                <span className="material-symbols-outlined text-[18px] text-teal-500">schedule</span>
-                <span>Optional Live APR</span>
+                <span className="material-symbols-outlined text-[18px] text-teal-500">qr_code_2</span>
+                <span>UPI QR &amp; Live APR</span>
               </div>
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[18px] text-amber-500">lock</span>
-                <span>Zero Ads &bull; Free Forever</span>
+                <span>Zero Bank Login &bull; Free</span>
               </div>
             </div>
 
@@ -110,7 +110,7 @@ export default function LandingPage() {
         </section>
 
         {/* Core Features Grid — Elevated Split Bills & Friend-First Copy */}
-        <section id="features" className="py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
+        <section id="features" className="scroll-mt-20 py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-16">
               <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2">
@@ -120,7 +120,7 @@ export default function LandingPage() {
                 Everything you need to keep shared money crystal clear.
               </h2>
               <p className="mt-3 text-sm sm:text-base text-[var(--on-surface-variant)]">
-                From splitting dinner tonight to tracking a bigger loan over months.
+                From splitting dinner tonight to tracking a bigger loan over months—no bank login required.
               </p>
             </div>
 
@@ -139,10 +139,10 @@ export default function LandingPage() {
                   desc: 'Every shared expense or loan starts pending until both friends review and confirm—keeping both ledgers identical.',
                 },
                 {
-                  icon: 'contacts',
+                  icon: 'person_add',
                   color: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
-                  title: 'Automatic Net Balances',
-                  desc: 'When friends owe each other back and forth, DebtSync nets everything out into one clear balance with 1-tap settlement.',
+                  title: 'Private, Invite-Only Contacts',
+                  desc: 'Keep your circle closed with exact-match lookup, private placeholders, revocable invites, and automatic net balances.',
                 },
                 {
                   icon: 'calculate',
@@ -151,28 +151,28 @@ export default function LandingPage() {
                   desc: 'Keep it interest-free or add Simple or Compound APR (Daily, Weekly, Monthly, or Yearly) with live accrual breakdowns.',
                 },
                 {
-                  icon: 'alarm',
+                  icon: 'qr_code_2',
                   color: 'bg-purple-500/12 text-purple-600 dark:text-purple-400 border-purple-500/25',
-                  title: 'Gentle Payment Reminders',
-                  desc: 'Send polite email or push nudges with built-in weekly limits (Email 2/wk, Push 3/wk) plus 1-day due date alerts.',
+                  title: 'UPI QR Settlement',
+                  desc: 'Settle directly via UPI QR, cash, or bank transfer with zero bank login required—then verify receipts in 1 tap.',
+                },
+                {
+                  icon: 'visibility_off',
+                  color: 'bg-cyan-500/12 text-cyan-600 dark:text-cyan-400 border-cyan-500/25',
+                  title: 'Balance Privacy Blur',
+                  desc: 'Mask dollar and rupee amounts across dashboards and lists with a single toggle whenever you check balances in public.',
                 },
                 {
                   icon: 'share',
-                  color: 'bg-cyan-500/12 text-cyan-600 dark:text-cyan-400 border-cyan-500/25',
-                  title: 'Public & Private Links',
-                  desc: 'Share a read-only receipt with masked emails and hidden notes to anyone, or keep a link restricted to members.',
-                },
-                {
-                  icon: 'devices',
                   color: 'bg-rose-500/12 text-rose-600 dark:text-rose-400 border-rose-500/25',
-                  title: 'Seamless on Any Screen',
-                  desc: 'Fast, uncluttered experience across desktop browsers, tablets, and phones—with 1-tap actions right under your thumb.',
+                  title: 'Public & Private Links',
+                  desc: 'Share a read-only receipt with masked emails and hidden notes to anyone, or restrict links strictly to members.',
                 },
                 {
                   icon: 'install_mobile',
                   color: 'bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 border-indigo-500/25',
-                  title: 'Installable App (PWA)',
-                  desc: 'Add DebtSync straight to your iPhone or Android home screen for instant launch, offline shell, and push notifications.',
+                  title: 'PWA & Full Data Control',
+                  desc: 'Install to your home screen for polite reminders (Email 2/wk, Push 3/wk), CSV export, and instant self-service deletion.',
                 },
               ].map((feat) => (
                 <div
@@ -229,7 +229,7 @@ export default function LandingPage() {
                   </li>
                 </ul>
                 <div className="pt-2">
-                  <a href="#screenshots" className="text-sm font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1">
+                  <a href="#screenshots-split" className="text-sm font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1 min-h-[44px]">
                     <span>Try the Split Bills demo</span>
                     <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
                   </a>
@@ -255,7 +255,7 @@ export default function LandingPage() {
                   </li>
                 </ul>
                 <div className="pt-2">
-                  <a href="#screenshots" className="text-sm font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1">
+                  <a href="#screenshots-detail" className="text-sm font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1 min-h-[44px]">
                     <span>Try the Receipts demo</span>
                     <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
                   </a>
@@ -266,7 +266,7 @@ export default function LandingPage() {
         </section>
 
         {/* Interactive Demo Sandbox */}
-        <section id="screenshots" className="py-20">
+        <section id="screenshots" className="scroll-mt-20 py-20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-10">
               <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2">
@@ -285,7 +285,7 @@ export default function LandingPage() {
         </section>
 
         {/* How It Works */}
-        <section id="how-it-works" className="py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
+        <section id="how-it-works" className="scroll-mt-20 py-20 bg-[var(--surface-container-low)] border-y border-[var(--outline-variant)]/20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-16">
               <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2">
@@ -334,7 +334,7 @@ export default function LandingPage() {
         </section>
 
         {/* Live Public Share Receipt Demo */}
-        <section id="live-demo" className="py-20">
+        <section id="live-demo" className="scroll-mt-20 py-20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="p-8 md:p-12 rounded-3xl bg-gradient-to-br from-[var(--surface-container)] via-[var(--surface-container-low)] to-[var(--surface-container-lowest)] border border-[var(--primary)]/30 shadow-xl space-y-6">
               <div className="max-w-3xl space-y-3">
@@ -367,7 +367,7 @@ export default function LandingPage() {
         </section>
 
         {/* FAQ */}
-        <section id="faq" className="py-20 bg-[var(--surface-container-low)] border-t border-[var(--outline-variant)]/20">
+        <section id="faq" className="scroll-mt-20 py-20 bg-[var(--surface-container-low)] border-t border-[var(--outline-variant)]/20">
           <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center mb-12">
               <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2">
@@ -378,15 +378,15 @@ export default function LandingPage() {
               </h2>
             </div>
 
-            <div className="space-y-4">
+            <div className="space-y-3">
               {[
                 {
                   q: 'Is DebtSync free to use?',
-                  a: 'Yes, DebtSync is completely free and open-source under the MIT license. Track unlimited shared expenses, loans, interest schedules, and reminders without subscriptions or ads.',
+                  a: 'Yes, DebtSync is completely free and open-source under the MIT license. Track unlimited shared expenses, loans, interest schedules, and reminders without subscriptions, ads, or bank logins.',
                 },
                 {
-                  q: 'Does DebtSync move real money or hold funds?',
-                  a: 'No. DebtSync is a shared ledger and record-keeping app. You pay friends directly via UPI, cash, or bank transfer, then record and confirm the payment inside DebtSync.',
+                  q: 'Does DebtSync move real money or require bank login?',
+                  a: 'No. DebtSync is a shared ledger and record-keeping app with zero bank login required. You pay friends directly via UPI QR, cash, or bank transfer, then record and confirm the payment inside DebtSync.',
                 },
                 {
                   q: 'How does optional interest calculation work?',
@@ -394,7 +394,7 @@ export default function LandingPage() {
                 },
                 {
                   q: 'How is the Network Trust Score (300–850) calculated?',
-                  a: 'It is calculated on the server across repayment punctuality (38%), clearance velocity (27%), verified peer breadth (15%), and dispute-free consensus (20%)—without exposing private loan amounts.',
+                  a: 'New accounts start unrated until their first confirmed agreement, then build from a 650 baseline on a 300–850 scale. The server adjusts your score based on payment history, debt clearance velocity, counterparty diversity, and dispute cleanliness—without exposing private loan amounts.',
                 },
                 {
                   q: 'How do public and private share links differ?',
@@ -406,20 +406,24 @@ export default function LandingPage() {
                 },
                 {
                   q: 'How can I delete my account and data?',
-                  a: 'Email support@satya-nayak.dev from your registered email address with "Account Deletion Request" and your account and personal records will be permanently removed within 48 hours.',
+                  a: 'You can permanently delete your account instantly anytime inside Settings → Account once your open balances are settled to zero. If you need assistance, email support@satya-nayak.dev from your registered address as a fallback.',
                 },
-              ].map((item) => (
-                <div
+              ].map((item, idx) => (
+                <details
                   key={item.q}
-                  className="p-5 sm:p-6 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 space-y-2"
+                  open={idx === 0}
+                  className="group rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 open:border-[var(--primary)]/40 transition-colors overflow-hidden"
                 >
-                  <h3 className="font-heading text-base font-bold text-[var(--on-surface)]">
-                    {item.q}
-                  </h3>
-                  <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+                  <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer px-5 sm:px-6 py-4 min-h-[56px] flex items-center justify-between gap-4 font-heading text-base font-bold text-[var(--on-surface)] hover:bg-[var(--surface-container-low)]/60 transition-colors">
+                    <span>{item.q}</span>
+                    <span className="material-symbols-outlined text-[20px] text-[var(--on-surface-variant)] shrink-0 transition-transform duration-200 group-open:rotate-180">
+                      expand_more
+                    </span>
+                  </summary>
+                  <div className="px-5 sm:px-6 pb-5 pt-1 text-sm text-[var(--on-surface-variant)] leading-relaxed border-t border-[var(--outline-variant)]/15">
                     {item.a}
-                  </p>
-                </div>
+                  </div>
+                </details>
               ))}
             </div>
           </div>

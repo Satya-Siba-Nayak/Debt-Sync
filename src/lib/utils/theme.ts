@@ -112,7 +112,7 @@ export function applyTheme(theme: Theme) {
 
   // 4. Update mobile browser chrome theme-color dynamically
   try {
-    const themeColor = isDark ? '#161b22' : '#ffffff';
+    const themeColor = isDark ? '#0b0f14' : '#f8fafc';
     const metaTags = document.querySelectorAll('meta[name="theme-color"]');
     if (metaTags.length > 0) {
       metaTags.forEach((tag) => tag.setAttribute('content', themeColor));

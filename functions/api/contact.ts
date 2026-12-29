@@ -112,9 +112,12 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
       );
     }
 
-    if (!optInCommunications) {
+    if (phone?.trim() && !optInCommunications) {
       return new Response(
-        JSON.stringify({ success: false, error: 'You must agree to the communication consent checkbox.' }),
+        JSON.stringify({
+          success: false,
+          error: 'Please confirm reply consent when providing a phone number, or leave the phone field blank.',
+        }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -171,7 +174,7 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
     const categoryLabels: Record<string, string> = {
       support: '🛠️ Technical & Account Support',
       deletion: '🗑️ Account & Data Deletion Request',
-      rcs_sms: '📡 Telecom / Carrier / RCS Inquiry',
+      rcs_sms: '🔔 Notifications & Messaging Inquiry',
       general: '💬 General Feedback & Partnerships',
     };
     const categoryLabel = categoryLabels[category || ''] || sanitizeDiscordText(String(category || 'General Inquiry'), 80);
@@ -204,8 +207,10 @@ export const onRequestPost = async (context: { request: Request; env: Env }) => 
         inline: false,
       },
       {
-        name: '📜 Telecom / Operator Consent',
-        value: '✅ Consented to communications via SMS, RCS, WhatsApp & Email for service updates & receipts.',
+        name: '📜 Communication Consent',
+        value: optInCommunications
+          ? '✅ Consented to replies via SMS, RCS, WhatsApp & Email.'
+          : 'ℹ️ Email-only inquiry (phone reply opt-in not selected).',
         inline: false,
       },
     ];

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment } from '@/lib/types/database';
@@ -26,6 +26,8 @@ import {
 import { PAYMENT_METHOD_LABELS, isUPIMethod, PRIMARY_PAYMENT_METHODS } from '@/lib/utils/upi-link';
 import { exportUserDataToCSV } from '@/lib/utils/export-csv';
 import { useToast } from '@/components/ui/ToastProvider';
+import { triggerHaptic } from '@/lib/utils/haptics';
+import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
 
 /**
  * Parses a YYYY-MM-DD (or ISO timestamp) into a local calendar midnight Date
@@ -59,6 +61,38 @@ export default function AnalyticsPage() {
   );
   const [showTrustDetails, setShowTrustDetails] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!isMoreMenuOpen) return;
+    let didLock = false;
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      acquireScrollLock();
+      didLock = true;
+    }
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(target) &&
+        !moreTriggerRef.current?.contains(target)
+      ) {
+        setIsMoreMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMoreMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+      if (didLock) releaseScrollLock();
+    };
+  }, [isMoreMenuOpen]);
 
   const fetchAnalyticsData = useCallback(async () => {
     try {
@@ -558,154 +592,512 @@ export default function AnalyticsPage() {
   return (
     <div className="page-enter space-y-5 md:space-y-6">
       {/* Compact Header Bar (TopBar already renders desktop H1) */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <p className="text-xs sm:text-sm text-[var(--on-surface-variant)]">
-          Portfolio health, counterparty exposure, repayment speed, and maturity schedule
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs sm:text-sm text-[var(--on-surface-variant)] min-w-0">
+          Portfolio health, trust score, exposure, and maturity schedule
         </p>
 
-        <button
-          type="button"
-          onClick={() => void handleExportCSV()}
-          disabled={exportingCsv || !currentUserId}
-          className="self-start sm:self-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs disabled:opacity-50"
-        >
-          <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">download</span>
-          <span>{exportingCsv ? 'Exporting...' : 'Export CSV Archive'}</span>
-        </button>
+        {/* Subtle overflow More Menu (Export CSV Archive + Refresh Analytics) */}
+        <div className="relative shrink-0">
+          <button
+            ref={moreTriggerRef}
+            type="button"
+            onClick={() => {
+              triggerHaptic('light');
+              setIsMoreMenuOpen((prev) => !prev);
+            }}
+            aria-label="More analytics actions"
+            aria-haspopup="menu"
+            aria-expanded={isMoreMenuOpen}
+            className="w-11 h-11 md:w-10 md:h-10 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-all cursor-pointer active:scale-95 native-tap"
+            title="More actions"
+          >
+            <span className="material-symbols-outlined text-[20px]">more_horiz</span>
+          </button>
+
+          {isMoreMenuOpen && (
+            <>
+              <div
+                className="md:hidden fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] animate-in fade-in duration-150 touch-none"
+                onClick={() => setIsMoreMenuOpen(false)}
+                aria-hidden="true"
+              />
+              <div
+                ref={moreMenuRef}
+                role="menu"
+                className="fixed inset-x-0 bottom-0 md:inset-x-auto md:bottom-auto md:absolute md:right-0 md:top-full md:mt-2 md:w-56 bg-[var(--surface-container-lowest)] rounded-t-3xl md:rounded-2xl border-t md:border border-[var(--outline-variant)]/35 shadow-2xl z-[60] p-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:p-1.5 space-y-1 modal-animate-in"
+              >
+                <div className="w-12 h-1.5 rounded-full bg-[var(--outline-variant)]/50 mx-auto mb-2 md:hidden" />
+                <div className="px-2.5 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)] md:hidden">
+                  Analytics Actions
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={exportingCsv || !currentUserId}
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setIsMoreMenuOpen(false);
+                    void handleExportCSV();
+                  }}
+                  className="w-full min-h-[44px] md:min-h-[38px] px-3 rounded-xl hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] flex items-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap"
+                >
+                  <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
+                    download
+                  </span>
+                  <span>{exportingCsv ? 'Exporting CSV...' : 'Export CSV Archive'}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setIsMoreMenuOpen(false);
+                    void fetchAnalyticsData();
+                    toast.info('Analytics refreshed.');
+                  }}
+                  className="w-full min-h-[44px] md:min-h-[38px] px-3 rounded-xl hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] flex items-center gap-2.5 transition-colors cursor-pointer active:scale-[0.98] native-tap"
+                >
+                  <span className="material-symbols-outlined text-[18px] text-[var(--secondary)]">
+                    refresh
+                  </span>
+                  <span>Refresh Analytics</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
       </div>
 
-      {/* Top 4 KPI Summary Cards */}
+      {/* Position #1: KPI Summary Strip (compact hero + 2-col strip on < sm, 4-col grid on lg) */}
       {loading && debts.length === 0 ? (
         <SkeletonBalanceCards />
       ) : (
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Active Receivable */}
-          <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
-                  Active Receivable
-                </span>
-                <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center">
-                  <span className="material-symbols-outlined text-[18px]">call_made</span>
-                </div>
-              </div>
-              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
-                {analytics.lentSummary.primary}
-              </div>
-              {analytics.lentSummary.secondary.length > 0 && (
-                <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
-                  +{analytics.lentSummary.secondary.join(', ')}
-                </div>
-              )}
-            </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
-              <span>
-                Collected:{' '}
-                <strong className="font-mono tabular-nums text-[var(--secondary)]">
-                  {formatCurrency(analytics.totalRepaymentsReceived, currency)}
-                </strong>
-              </span>
-              <span>
-                <span className="font-mono tabular-nums">{analytics.activeLentCount}</span> active
-              </span>
-            </div>
-          </div>
-
-          {/* Active Payable */}
-          <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
-                  Active Payable
-                </span>
-                <div className="w-8 h-8 rounded-xl bg-red-500/12 text-[var(--error)] flex items-center justify-center">
-                  <span className="material-symbols-outlined text-[18px]">call_received</span>
-                </div>
-              </div>
-              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--error)]">
-                {analytics.owedSummary.primary}
-              </div>
-              {analytics.owedSummary.secondary.length > 0 && (
-                <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
-                  +{analytics.owedSummary.secondary.join(', ')}
-                </div>
-              )}
-            </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
-              <span>
-                Repaid:{' '}
-                <strong className="font-mono tabular-nums text-[var(--on-surface)]">
-                  {formatCurrency(analytics.totalRepaymentsMade, currency)}
-                </strong>
-              </span>
-              <span>
-                <span className="font-mono tabular-nums">{analytics.activeOwedCount}</span> active
-              </span>
-            </div>
-          </div>
-
-          {/* Net Portfolio Position (.hero-accent-card for guaranteed >8:1 contrast in light & dark modes) */}
-          <div className="hero-accent-card p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
-            <div className="relative z-10">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs uppercase tracking-wider font-semibold text-teal-100/90">
+        <>
+          {/* Compact Mobile KPI Strip (< sm) */}
+          <section className="sm:hidden space-y-2.5" aria-label="Portfolio KPI summary">
+            {/* Net Position Hero */}
+            <div className="hero-accent-card p-4 rounded-2xl shadow-md relative overflow-hidden">
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="text-[11px] uppercase tracking-wider font-semibold text-teal-100/90">
                   Net Position
                 </span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/15 text-white border border-white/15">
                   {analytics.netPosition > 0 ? 'Creditor' : analytics.netPosition < 0 ? 'Borrower' : 'Balanced'}
                 </span>
               </div>
-              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-white">
+              <div className="font-mono tabular-nums text-2xl font-bold text-white">
                 {analytics.netPosition > 0 ? '+' : ''}
                 {analytics.netSummary.primary}
               </div>
               {analytics.netSummary.secondary.length > 0 && (
-                <div className="font-mono tabular-nums text-[11px] text-teal-100/85 mt-1">
+                <div className="font-mono tabular-nums text-[11px] text-teal-100/85 mt-0.5">
                   +{analytics.netSummary.secondary.join(', ')}
                 </div>
               )}
-            </div>
-            <div className="relative z-10 mt-4 pt-3 border-t border-white/15 flex items-center justify-between text-xs text-teal-50/90">
-              <span>
-                Volume:{' '}
-                <span className="font-mono tabular-nums font-semibold">
-                  {formatCurrency(analytics.lifetimeLentPrincipal + analytics.lifetimeBorrowedPrincipal, currency)}
+              <div className="mt-2.5 pt-2 border-t border-white/15 flex items-center justify-between text-[11px] text-teal-50/90">
+                <span>
+                  Volume:{' '}
+                  <span className="font-mono tabular-nums font-semibold">
+                    {formatCurrency(analytics.lifetimeLentPrincipal + analytics.lifetimeBorrowedPrincipal, currency)}
+                  </span>
                 </span>
-              </span>
-              <span>
-                <span className="font-mono tabular-nums">{analytics.settledDebtsCount}</span> settled
-              </span>
+                <span>
+                  <span className="font-mono tabular-nums">{analytics.settledDebtsCount}</span> settled
+                </span>
+              </div>
+            </div>
+
+            {/* Compact 2-Column Metric Strip */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="bg-[var(--surface-container-lowest)] p-3.5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-2xs">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                    Receivable
+                  </span>
+                  <span className="material-symbols-outlined text-[15px] text-[var(--secondary)]">
+                    call_made
+                  </span>
+                </div>
+                <div className="font-mono tabular-nums text-lg font-bold text-[var(--on-surface)] truncate">
+                  {analytics.lentSummary.primary}
+                </div>
+                <div className="text-[10px] text-[var(--on-surface-variant)] mt-0.5">
+                  <span className="font-mono tabular-nums">{analytics.activeLentCount}</span> active
+                </div>
+              </div>
+
+              <div className="bg-[var(--surface-container-lowest)] p-3.5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-2xs">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                    Payable
+                  </span>
+                  <span className="material-symbols-outlined text-[15px] text-[var(--error)]">
+                    call_received
+                  </span>
+                </div>
+                <div className="font-mono tabular-nums text-lg font-bold text-[var(--error)] truncate">
+                  {analytics.owedSummary.primary}
+                </div>
+                <div className="text-[10px] text-[var(--on-surface-variant)] mt-0.5">
+                  <span className="font-mono tabular-nums">{analytics.activeOwedCount}</span> active
+                </div>
+              </div>
+
+              <div className="col-span-2 bg-[var(--surface-container-lowest)] px-3.5 py-3 rounded-2xl border border-[var(--outline-variant)]/30 shadow-2xs flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+                    <span className="material-symbols-outlined text-[17px]">monitoring</span>
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold block">
+                      Interest Yield
+                    </span>
+                    <span className="text-[10px] text-[var(--on-surface-variant)]">
+                      Cost:{' '}
+                      <span className="font-mono tabular-nums">
+                        {formatCurrency(analytics.borrowingInterestCost, currency, { showDecimals: true })}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+                <div className="font-mono tabular-nums text-lg font-bold text-[var(--secondary)] shrink-0">
+                  +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Desktop / Tablet 4-Column KPI Grid (>= sm) */}
+          <section className="hidden sm:grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {/* Active Receivable */}
+            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                    Active Receivable
+                  </span>
+                  <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[18px]">call_made</span>
+                  </div>
+                </div>
+                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
+                  {analytics.lentSummary.primary}
+                </div>
+                {analytics.lentSummary.secondary.length > 0 && (
+                  <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
+                    +{analytics.lentSummary.secondary.join(', ')}
+                  </div>
+                )}
+              </div>
+              <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+                <span>
+                  Collected:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--secondary)]">
+                    {formatCurrency(analytics.totalRepaymentsReceived, currency)}
+                  </strong>
+                </span>
+                <span>
+                  <span className="font-mono tabular-nums">{analytics.activeLentCount}</span> active
+                </span>
+              </div>
+            </div>
+
+            {/* Active Payable */}
+            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                    Active Payable
+                  </span>
+                  <div className="w-8 h-8 rounded-xl bg-red-500/12 text-[var(--error)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[18px]">call_received</span>
+                  </div>
+                </div>
+                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--error)]">
+                  {analytics.owedSummary.primary}
+                </div>
+                {analytics.owedSummary.secondary.length > 0 && (
+                  <div className="font-mono tabular-nums text-[11px] text-[var(--on-surface-variant)] mt-1">
+                    +{analytics.owedSummary.secondary.join(', ')}
+                  </div>
+                )}
+              </div>
+              <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+                <span>
+                  Repaid:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                    {formatCurrency(analytics.totalRepaymentsMade, currency)}
+                  </strong>
+                </span>
+                <span>
+                  <span className="font-mono tabular-nums">{analytics.activeOwedCount}</span> active
+                </span>
+              </div>
+            </div>
+
+            {/* Net Portfolio Position (.hero-accent-card for guaranteed >8:1 contrast in light & dark modes) */}
+            <div className="hero-accent-card p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
+              <div className="relative z-10">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs uppercase tracking-wider font-semibold text-teal-100/90">
+                    Net Position
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/15 text-white border border-white/15">
+                    {analytics.netPosition > 0 ? 'Creditor' : analytics.netPosition < 0 ? 'Borrower' : 'Balanced'}
+                  </span>
+                </div>
+                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-white">
+                  {analytics.netPosition > 0 ? '+' : ''}
+                  {analytics.netSummary.primary}
+                </div>
+                {analytics.netSummary.secondary.length > 0 && (
+                  <div className="font-mono tabular-nums text-[11px] text-teal-100/85 mt-1">
+                    +{analytics.netSummary.secondary.join(', ')}
+                  </div>
+                )}
+              </div>
+              <div className="relative z-10 mt-4 pt-3 border-t border-white/15 flex items-center justify-between text-xs text-teal-50/90">
+                <span>
+                  Volume:{' '}
+                  <span className="font-mono tabular-nums font-semibold">
+                    {formatCurrency(analytics.lifetimeLentPrincipal + analytics.lifetimeBorrowedPrincipal, currency)}
+                  </span>
+                </span>
+                <span>
+                  <span className="font-mono tabular-nums">{analytics.settledDebtsCount}</span> settled
+                </span>
+              </div>
+            </div>
+
+            {/* Accrued Interest Yield */}
+            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                    Interest Yield
+                  </span>
+                  <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[18px]">monitoring</span>
+                  </div>
+                </div>
+                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--secondary)]">
+                  +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
+                </div>
+              </div>
+              <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
+                <span>
+                  Cost:{' '}
+                  <span className="font-mono tabular-nums">
+                    {formatCurrency(analytics.borrowingInterestCost, currency, { showDecimals: true })}
+                  </span>
+                </span>
+                <span>{analytics.pendingCount > 0 ? `${analytics.pendingCount} pending` : 'Verified'}</span>
+              </div>
+            </div>
+          </section>
+        </>
+      )}
+
+      {/* Position #2: Elevated Network Trust Score (visible immediately on both phone & desktop!) */}
+      <section className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 sm:p-6 border border-[var(--outline-variant)]/30 shadow-sm">
+        <div className="flex flex-col md:flex-row md:items-center gap-5 md:gap-7">
+          {/* Diamond Score Badge */}
+          <div className="flex items-center gap-5 md:gap-6 shrink-0">
+            <div className="relative w-24 h-24 sm:w-28 sm:h-28 flex items-center justify-center shrink-0">
+              <div
+                className={`absolute inset-1 border-2 rotate-45 rounded-2xl ${
+                  isNewScore ? 'border-[var(--outline-variant)]/60' : 'border-[var(--primary)]'
+                }`}
+              />
+              <div className="relative z-10 flex flex-col items-center">
+                {isNewScore ? (
+                  <>
+                    <span className="font-heading text-lg sm:text-xl font-bold text-[var(--on-surface)]">
+                      New
+                    </span>
+                    <span className="text-[10px] font-semibold text-[var(--on-surface-variant)]">
+                      Unrated
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="font-mono tabular-nums text-2xl sm:text-3xl font-bold text-[var(--on-surface)]">
+                      {trustScore}
+                    </span>
+                    <span className={`text-[10px] font-bold uppercase ${trustBreakdown.ratingColor}`}>
+                      {trustBreakdown.rating}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="md:hidden min-w-0 flex-1 space-y-1">
+              <div className="flex items-center gap-1.5">
+                <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
+                  {isNewScore ? 'sparkle' : 'verified_user'}
+                </span>
+                <span className="text-xs uppercase tracking-wider font-bold text-[var(--on-surface)]">
+                  Network Trust Score
+                </span>
+              </div>
+              <p className="text-xs text-[var(--on-surface-variant)] leading-snug">
+                {isNewScore
+                  ? '300–850 score activates after your first accepted agreement.'
+                  : `${analytics.settledDebtsCount} settled cycles • ${trustBreakdown.pillars.debtClearance}% clearance`}
+              </p>
             </div>
           </div>
 
-          {/* Accrued Interest Yield */}
-          <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
-                  Interest Yield
-                </span>
-                <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
-                  <span className="material-symbols-outlined text-[18px]">monitoring</span>
+          {/* Right Info + 4 Pillars */}
+          <div className="flex-1 min-w-0 space-y-3.5">
+            <div className="hidden md:flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
+                    {isNewScore ? 'sparkle' : 'verified_user'}
+                  </span>
+                  <h2 className="font-heading text-base font-bold text-[var(--on-surface)]">
+                    Network Trust Score
+                  </h2>
+                  {!isNewScore && (
+                    <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-full bg-[var(--primary)]/12 text-[var(--primary)] font-bold">
+                      300–850 Scale
+                    </span>
+                  )}
                 </div>
+                <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                  {isNewScore
+                    ? 'No confirmed agreements on-ledger yet. Your network score (300–850) activates automatically once your first agreement is accepted or settled.'
+                    : `Calibrated across ${analytics.settledDebtsCount} settled cycles, ${trustBreakdown.pillars.debtClearance}% clearance, and on-time records.`}
+                </p>
               </div>
-              <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--secondary)]">
-                +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light');
+                  setShowTrustDetails(!showTrustDetails);
+                }}
+                className="min-h-[40px] px-3.5 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--primary)] text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shrink-0 active:scale-[0.98] native-tap"
+              >
+                <span className="material-symbols-outlined text-[16px]">tune</span>
+                <span>{showTrustDetails ? 'Hide Breakdown' : 'How Score Works'}</span>
+              </button>
+            </div>
+
+            {!isNewScore && (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                {[
+                  { label: 'Punctuality', val: trustBreakdown.pillars.paymentHistory },
+                  { label: 'Clearance', val: trustBreakdown.pillars.debtClearance },
+                  { label: 'Peer Breadth', val: trustBreakdown.pillars.networkBreadth },
+                  { label: 'Dispute-Free', val: trustBreakdown.pillars.disputeCleanliness },
+                ].map((pil) => (
+                  <div
+                    key={pil.label}
+                    className="p-2.5 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20"
+                  >
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="text-[var(--on-surface-variant)] truncate">{pil.label}</span>
+                      <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] ml-1">
+                        {pil.val}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-[var(--surface-container-highest)] overflow-hidden">
+                      <div
+                        className="h-full bg-[var(--primary)] rounded-full transition-all duration-500"
+                        style={{ width: `${pil.val}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light');
+                setShowTrustDetails(!showTrustDetails);
+              }}
+              className="md:hidden w-full min-h-[44px] py-2 px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--primary)] text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-[0.98] native-tap"
+            >
+              <span className="material-symbols-outlined text-[16px]">tune</span>
+              <span>{showTrustDetails ? 'Hide Breakdown' : 'How Score Works'}</span>
+            </button>
+          </div>
+        </div>
+
+        {showTrustDetails && (
+          <div className="w-full mt-5 text-left space-y-4 pt-4 border-t border-[var(--outline-variant)]/20 animate-in fade-in duration-200">
+            <div>
+              <span className="text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface)] block mb-2">
+                Score Contributions
+              </span>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                {trustBreakdown.factors.map((f) => (
+                  <div
+                    key={f.name}
+                    className="p-2.5 rounded-xl bg-[var(--surface-container)] flex items-center justify-between text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="material-symbols-outlined text-[16px] text-[var(--primary)] shrink-0">
+                        {f.icon}
+                      </span>
+                      <div className="min-w-0">
+                        <span className="font-bold text-[var(--on-surface)] block truncate text-[11px]">
+                          {f.name}
+                        </span>
+                        <span className="text-[10px] text-[var(--on-surface-variant)] block leading-tight">
+                          {f.description}
+                        </span>
+                      </div>
+                    </div>
+                    <span
+                      className={`font-mono tabular-nums font-bold text-xs shrink-0 ml-2 ${
+                        f.points > 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : f.points < 0
+                          ? 'text-[var(--error)]'
+                          : 'text-[var(--on-surface-variant)]'
+                      }`}
+                    >
+                      {f.points > 0 ? `+${f.points}` : f.points}
+                    </span>
+                  </div>
+                ))}
               </div>
             </div>
-            <div className="mt-4 pt-3 border-t border-[var(--outline-variant)]/15 flex items-center justify-between text-xs text-[var(--on-surface-variant)]">
-              <span>
-                Cost:{' '}
-                <span className="font-mono tabular-nums">
-                  {formatCurrency(analytics.borrowingInterestCost, currency, { showDecimals: true })}
-                </span>
-              </span>
-              <span>{analytics.pendingCount > 0 ? `${analytics.pendingCount} pending` : 'Verified'}</span>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 text-[11px] font-bold uppercase tracking-wider">
+                  <span className="material-symbols-outlined text-[15px]">trending_up</span>
+                  <span>How to Improve</span>
+                </div>
+                <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-emerald-500">
+                  <li>Settle dated agreements on or before the due date (+18 pts each).</li>
+                  <li>Maintain clearance ≥ 85% (+30 pts) with zero overdue balances (+15 pts).</li>
+                  <li>Build verified settlements across 3+ distinct contacts (+25 to +40 pts).</li>
+                </ul>
+              </div>
+
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-red-700 dark:text-red-400 text-[11px] font-bold uppercase tracking-wider">
+                  <span className="material-symbols-outlined text-[15px]">warning</span>
+                  <span>What Lowers Your Score</span>
+                </div>
+                <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-red-500">
+                  <li>Overdue active debts incur graduated penalties (-25 to -65 pts each).</li>
+                  <li>Disputed transactions deduct -40 points until resolved.</li>
+                  <li>Settling past the agreed due date (-12 pts) or rejected proposals (-20 pts).</li>
+                </ul>
+              </div>
             </div>
           </div>
-        </section>
-      )}
+        )}
+      </section>
 
       {/* Interactive Financial Growth & Cashflow Chart */}
       <CashflowChart
@@ -1079,165 +1471,8 @@ export default function AnalyticsPage() {
           </div>
         </div>
 
-        {/* Right Column: Trust Score & Velocity */}
+        {/* Right Column: Velocity & Interest Yield Breakdown */}
         <div className="lg:col-span-4 space-y-6">
-          {/* Network Trust Score Card */}
-          <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-7 border border-[var(--outline-variant)]/30 shadow-sm flex flex-col items-center text-center">
-            <div
-              className={`w-10 h-10 rounded-xl flex items-center justify-center mb-3 bg-[var(--surface-container-high)] ${
-                isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
-              }`}
-            >
-              <span className="material-symbols-outlined text-[22px]">
-                {isNewScore ? 'sparkle' : 'verified_user'}
-              </span>
-            </div>
-            <span className="text-xs uppercase tracking-wider font-semibold text-[var(--on-surface-variant)]">
-              Network Trust Score
-            </span>
-
-            {/* Geometric Diamond Badge */}
-            <div className="my-6 relative w-36 h-36 flex items-center justify-center">
-              <div
-                className={`absolute inset-0 border-2 rotate-45 rounded-2xl ${
-                  isNewScore ? 'border-[var(--outline-variant)]/60' : 'border-[var(--primary)]'
-                }`}
-              />
-              <div className="relative z-10 flex flex-col items-center">
-                {isNewScore ? (
-                  <>
-                    <span className="font-heading text-2xl font-bold text-[var(--on-surface)]">
-                      New
-                    </span>
-                    <span className="text-[11px] font-semibold text-[var(--on-surface-variant)] mt-0.5">
-                      Unrated yet
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className="font-mono tabular-nums text-4xl font-bold text-[var(--on-surface)]">
-                      {trustScore}
-                    </span>
-                    <span className={`text-xs font-bold uppercase mt-0.5 ${trustBreakdown.ratingColor}`}>
-                      {trustBreakdown.rating}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <p className="text-xs text-[var(--on-surface-variant)] leading-relaxed mb-4">
-              {isNewScore
-                ? 'No confirmed agreements on-ledger yet. Your network score (300–850) activates automatically once your first agreement is accepted or settled.'
-                : `Calibrated across ${analytics.settledDebtsCount} settled cycles, ${trustBreakdown.pillars.debtClearance}% clearance, and on-time records.`}
-            </p>
-
-            {!isNewScore && (
-              <div className="w-full grid grid-cols-2 gap-2 mb-4 text-left">
-                {[
-                  { label: 'Punctuality', val: trustBreakdown.pillars.paymentHistory },
-                  { label: 'Clearance', val: trustBreakdown.pillars.debtClearance },
-                  { label: 'Peer Breadth', val: trustBreakdown.pillars.networkBreadth },
-                  { label: 'Dispute-Free', val: trustBreakdown.pillars.disputeCleanliness },
-                ].map((pil) => (
-                  <div
-                    key={pil.label}
-                    className="p-2.5 rounded-xl bg-[var(--surface-container)] border border-[var(--outline-variant)]/20"
-                  >
-                    <div className="flex items-center justify-between text-[11px] mb-1">
-                      <span className="text-[var(--on-surface-variant)]">{pil.label}</span>
-                      <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
-                        {pil.val}%
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-[var(--surface-container-highest)] overflow-hidden">
-                      <div
-                        className="h-full bg-[var(--primary)] rounded-full transition-all duration-500"
-                        style={{ width: `${pil.val}%` }}
-                      />
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setShowTrustDetails(!showTrustDetails)}
-              className="w-full min-h-[44px] py-2 px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] text-[var(--primary)] text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs"
-            >
-              <span className="material-symbols-outlined text-[16px]">tune</span>
-              <span>{showTrustDetails ? 'Hide Breakdown' : 'How Score Works'}</span>
-            </button>
-
-            {showTrustDetails && (
-              <div className="w-full mt-4 text-left space-y-4 pt-4 border-t border-[var(--outline-variant)]/20 animate-in fade-in duration-200">
-                <div>
-                  <span className="text-[11px] uppercase tracking-wider font-bold text-[var(--on-surface)] block mb-2">
-                    Score Contributions
-                  </span>
-                  <div className="space-y-1.5">
-                    {trustBreakdown.factors.map((f) => (
-                      <div
-                        key={f.name}
-                        className="p-2.5 rounded-xl bg-[var(--surface-container)] flex items-center justify-between text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="material-symbols-outlined text-[16px] text-[var(--primary)] shrink-0">
-                            {f.icon}
-                          </span>
-                          <div className="min-w-0">
-                            <span className="font-bold text-[var(--on-surface)] block truncate text-[11px]">
-                              {f.name}
-                            </span>
-                            <span className="text-[10px] text-[var(--on-surface-variant)] block leading-tight">
-                              {f.description}
-                            </span>
-                          </div>
-                        </div>
-                        <span
-                          className={`font-mono tabular-nums font-bold text-xs shrink-0 ml-2 ${
-                            f.points > 0
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : f.points < 0
-                              ? 'text-[var(--error)]'
-                              : 'text-[var(--on-surface-variant)]'
-                          }`}
-                        >
-                          {f.points > 0 ? `+${f.points}` : f.points}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 text-[11px] font-bold uppercase tracking-wider">
-                    <span className="material-symbols-outlined text-[15px]">trending_up</span>
-                    <span>How to Improve</span>
-                  </div>
-                  <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-emerald-500">
-                    <li>Settle dated agreements on or before the due date (+18 pts each).</li>
-                    <li>Maintain clearance ≥ 85% (+30 pts) with zero overdue balances (+15 pts).</li>
-                    <li>Build verified settlements across 3+ distinct contacts (+25 to +40 pts).</li>
-                  </ul>
-                </div>
-
-                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-red-700 dark:text-red-400 text-[11px] font-bold uppercase tracking-wider">
-                    <span className="material-symbols-outlined text-[15px]">warning</span>
-                    <span>What Lowers Your Score</span>
-                  </div>
-                  <ul className="text-[11px] text-[var(--on-surface)] space-y-1 pl-4 list-disc marker:text-red-500">
-                    <li>Overdue active debts incur graduated penalties (-25 to -65 pts each).</li>
-                    <li>Disputed transactions deduct -40 points until resolved.</li>
-                    <li>Settling past the agreed due date (-12 pts) or rejected proposals (-20 pts).</li>
-                  </ul>
-                </div>
-              </div>
-            )}
-          </div>
-
           {/* Repayment Velocity Card */}
           <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm">
             <div className="flex justify-between items-center mb-2 gap-2">

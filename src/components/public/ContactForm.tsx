@@ -51,6 +51,13 @@ function recordSubmissionTimestamp(): void {
   } catch {}
 }
 
+const CATEGORY_LABELS: Record<'support' | 'deletion' | 'rcs_sms' | 'general', string> = {
+  support: 'Technical & Account Support',
+  deletion: 'Account & Data Deletion Request',
+  rcs_sms: 'Notifications & Messaging Inquiry',
+  general: 'General Feedback & Partnerships',
+};
+
 export function ContactForm() {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -105,7 +112,7 @@ export function ContactForm() {
         phone: phone.trim() || undefined,
         category,
         message: message.trim(),
-        optInCommunications: hasPhone ? optInCommunications : true,
+        optInCommunications: Boolean(optInCommunications),
       };
 
       const res = await fetch('/api/contact', {
@@ -152,7 +159,10 @@ export function ContactForm() {
         </h3>
         <p className="text-sm text-[var(--on-surface-variant)] max-w-md mx-auto leading-relaxed">
           Thank you{fullName ? `, ${fullName}` : ''}! Your message regarding{' '}
-          <span className="text-[var(--primary)] font-semibold">{category}</span> has been delivered to our support team. We&apos;ll reply to <strong>{email}</strong>.
+          <span className="text-[var(--primary)] font-semibold">
+            {CATEGORY_LABELS[category]}
+          </span>{' '}
+          has been delivered to our support team. We&apos;ll reply to <strong>{email}</strong>.
         </p>
         <div className="text-xs text-[var(--on-surface-variant)]/80">
           Daily inquiries used:{' '}
@@ -197,19 +207,21 @@ export function ContactForm() {
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] self-start sm:self-center">
-          <span
-            className={`w-2 h-2 rounded-full ${
-              isDailyLimitReached ? 'bg-red-500' : 'bg-emerald-500'
-            }`}
-          />
-          <span>
-            <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
-              {remainingDaily}/{MAX_DAILY_INQUIRIES}
-            </span>{' '}
-            left today
-          </span>
-        </div>
+        {inquiriesToday > 0 && (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs bg-[var(--surface-container)] border border-[var(--outline-variant)]/30 text-[var(--on-surface-variant)] self-start sm:self-center">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isDailyLimitReached ? 'bg-red-500' : 'bg-emerald-500'
+              }`}
+            />
+            <span>
+              <span className="font-mono tabular-nums font-bold text-[var(--on-surface)]">
+                {remainingDaily}/{MAX_DAILY_INQUIRIES}
+              </span>{' '}
+              left today
+            </span>
+          </div>
+        )}
       </div>
 
       {isDailyLimitReached && (
@@ -303,7 +315,7 @@ export function ContactForm() {
             >
               <option value="support">Technical &amp; Account Support</option>
               <option value="deletion">Account &amp; Data Deletion Request</option>
-              <option value="rcs_sms">Messaging &amp; Notification Inquiry</option>
+              <option value="rcs_sms">Notifications &amp; Messaging Inquiry</option>
               <option value="general">General Feedback &amp; Partnerships</option>
             </select>
           </div>

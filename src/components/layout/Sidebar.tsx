@@ -55,7 +55,7 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
   const navItems: NavItem[] = inAdminMode ? adminNavItems : userNavItems;
 
   return (
-    <aside className="hidden md:flex bg-[var(--surface-container)] h-screen w-60 fixed left-0 top-0 flex-col p-4 border-r border-[var(--outline-variant)]/30 z-40 transition-colors overflow-hidden">
+    <aside className="hidden md:flex bg-[var(--surface-container)] h-[100dvh] w-60 fixed left-0 top-0 flex-col p-4 border-r border-[var(--outline-variant)]/30 z-40 transition-colors overflow-hidden">
       {/* Brand Header */}
       <div className="mb-5 w-full max-w-full overflow-hidden">
         <BrandLogo
@@ -144,7 +144,7 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
               key={item.href}
               href={item.href}
               aria-current={isActive ? 'page' : undefined}
-              className={`flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-all ${
+              className={`flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-all native-tap ${
                 isActive
                   ? 'bg-[var(--surface-container-high)] text-[var(--primary)] dark:text-[var(--primary-fixed-dim)] font-semibold shadow-2xs'
                   : 'text-[var(--on-surface-variant)] font-medium hover:bg-[var(--surface-container-high)]/60 hover:text-[var(--on-surface)]'
@@ -216,7 +216,7 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
         <button
           type="button"
           onClick={handleSignOut}
-          className="flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:bg-red-500/10 hover:text-[var(--error)] transition-colors text-left w-full cursor-pointer"
+          className="flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:bg-red-500/10 hover:text-[var(--error)] transition-colors text-left w-full cursor-pointer native-tap"
         >
           <span className="material-symbols-outlined text-[18px]">logout</span>
           <span>Sign Out</span>

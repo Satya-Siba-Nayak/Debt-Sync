@@ -1,10 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Avatar } from '../ui/Avatar';
 import { useToast } from '../ui/ToastProvider';
+import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
+import { triggerHaptic } from '@/lib/utils/haptics';
 import { formatCurrency } from '@/lib/utils/currency';
 import { calculateDebtBalance } from '@/lib/utils/interest';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
@@ -202,6 +205,7 @@ function broadcastSharedState(next: SharedNotificationState) {
 export function NotificationCenter() {
   const { toast } = useToast();
   const [isOpen, setIsOpen] = useState(false);
+  const [openAsSheet, setOpenAsSheet] = useState(false);
   const [activeTab, setActiveTab] = useState<'all' | 'debts' | 'contacts' | 'repayments'>('all');
   const [debtRequests, setDebtRequests] = useState<IncomingDebtRequest[]>(() => sharedState.debtRequests);
   const [contactRequests, setContactRequests] = useState<IncomingContactRequest[]>(() => sharedState.contactRequests);
@@ -546,8 +550,16 @@ export function NotificationCenter() {
     };
   }, [fetchNotifications, supabase]);
 
-  // Outside click & Escape key close listeners
+  // Outside click, Escape key close listeners & mobile bottom-sheet scroll lock
   useEffect(() => {
+    if (!isOpen) return;
+
+    let didLock = false;
+    if (openAsSheet) {
+      acquireScrollLock();
+      didLock = true;
+    }
+
     function handleClickOutside(e: MouseEvent) {
       if (
         containerRef.current &&
@@ -563,15 +575,14 @@ export function NotificationCenter() {
         triggerRef.current?.focus();
       }
     }
-    if (isOpen) {
-      document.addEventListener('mousedown', handleClickOutside);
-      document.addEventListener('keydown', handleKeyDown);
-    }
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
+      if (didLock) releaseScrollLock();
     };
-  }, [isOpen]);
+  }, [isOpen, openAsSheet]);
 
   const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
     setActionLoadingId(debtId);
@@ -947,43 +958,26 @@ export function NotificationCenter() {
     groupedPendingRepayments.length +
     globalShareAlerts.length;
 
-  return (
-    <div className="relative">
-      {/* Bell Button */}
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={() => setIsOpen((prev) => !prev)}
-        className="relative w-11 h-11 md:w-10 md:h-10 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-90"
-        title="Notifications & pending requests"
-        aria-label={
-          totalNotifications > 0
-            ? `Notifications (${totalNotifications} pending)`
-            : 'Notifications'
-        }
-        aria-expanded={isOpen}
-        aria-haspopup="dialog"
-      >
-        <span className="material-symbols-outlined text-[21px]">
-          {totalNotifications > 0 ? 'notifications_active' : 'notifications'}
-        </span>
-        {totalNotifications > 0 && (
-          <span className="absolute top-1 right-1 flex items-center justify-center min-w-[17px] h-[17px] px-1 bg-[var(--primary)] text-[var(--on-primary)] text-[10px] font-mono tabular-nums font-bold rounded-full shadow-sm">
-            {totalNotifications}
-          </span>
-        )}
-      </button>
+  const panelContent = (
+    <div
+      ref={containerRef}
+      role="dialog"
+      aria-label="Notifications"
+      className={
+        openAsSheet
+          ? 'fixed inset-x-0 bottom-0 md:inset-x-auto md:right-8 md:top-16 md:bottom-auto md:w-[24rem] bg-[var(--surface-container-lowest)] rounded-t-3xl md:rounded-2xl border-t md:border border-[var(--outline-variant)]/35 shadow-2xl z-[60] overflow-hidden modal-animate-in md:animate-in md:fade-in md:zoom-in-95 flex flex-col max-h-[82dvh] pb-[env(safe-area-inset-bottom,0px)] md:pb-0'
+          : 'md:absolute md:right-0 md:top-full md:mt-2 md:bottom-auto md:inset-x-auto md:w-[24rem] md:rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/35 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[82dvh]'
+      }
+    >
+      {/* Mobile Grabber Handle */}
+      {openAsSheet && (
+        <div className="pt-2.5 pb-1 bg-[var(--surface-container-low)] shrink-0 md:hidden">
+          <div className="w-12 h-1.5 rounded-full bg-[var(--outline-variant)]/50 mx-auto" />
+        </div>
+      )}
 
-      {/* Floating Notification Popover (fixed on mobile with safe areas, anchored relative on desktop) */}
-      {isOpen && (
-        <div
-          ref={containerRef}
-          role="dialog"
-          aria-label="Notifications"
-          className="fixed left-[max(0.75rem,env(safe-area-inset-left,0px))] right-[max(0.75rem,env(safe-area-inset-right,0px))] top-[calc(3.5rem+env(safe-area-inset-top,0px)+0.5rem)] md:absolute md:left-auto md:right-0 md:top-full md:mt-2 md:w-96 bg-[var(--surface-container-lowest)] rounded-2xl border border-[var(--outline-variant)]/35 shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150 flex flex-col max-h-[82dvh]"
-        >
-          {/* Header */}
-          <div className="p-3.5 pl-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between bg-[var(--surface-container-low)] shrink-0">
+      {/* Header */}
+      <div className="p-3.5 pl-4 border-b border-[var(--outline-variant)]/20 flex items-center justify-between bg-[var(--surface-container-low)] shrink-0">
             <div className="flex items-center gap-2">
               <span className="material-symbols-outlined text-[var(--primary)] text-[20px]">
                 notifications
@@ -1002,7 +996,7 @@ export function NotificationCenter() {
               type="button"
               onClick={() => setIsOpen(false)}
               aria-label="Close notifications"
-              className="w-10 h-10 rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer"
+              className="w-11 h-11 md:w-10 md:h-10 rounded-xl text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] flex items-center justify-center transition-colors cursor-pointer active:scale-90 native-tap"
             >
               <span className="material-symbols-outlined text-[18px]">close</span>
             </button>
@@ -1448,7 +1442,56 @@ export function NotificationCenter() {
             )}
           </div>
         </div>
-      )}
+  );
+
+  return (
+    <div className="relative">
+      {/* Bell Button */}
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => {
+          triggerHaptic('light');
+          if (typeof window !== 'undefined') {
+            setOpenAsSheet(window.innerWidth < 768);
+          }
+          setIsOpen((prev) => !prev);
+        }}
+        className="relative w-11 h-11 md:w-10 md:h-10 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-90 native-tap"
+        title="Notifications & pending requests"
+        aria-label={
+          totalNotifications > 0
+            ? `Notifications (${totalNotifications} pending)`
+            : 'Notifications'
+        }
+        aria-expanded={isOpen}
+        aria-haspopup="dialog"
+      >
+        <span className="material-symbols-outlined text-[21px]">
+          {totalNotifications > 0 ? 'notifications_active' : 'notifications'}
+        </span>
+        {totalNotifications > 0 && (
+          <span className="absolute top-1 right-1 flex items-center justify-center min-w-[17px] h-[17px] px-1 bg-[var(--primary)] text-[var(--on-primary)] text-[10px] font-mono tabular-nums font-bold rounded-full shadow-sm">
+            {totalNotifications}
+          </span>
+        )}
+      </button>
+
+      {/* Notification Sheet (portaled on mobile so backdrop-blur on <header> cannot trap position:fixed) */}
+      {isOpen &&
+        (openAsSheet && typeof document !== 'undefined'
+          ? createPortal(
+              <>
+                <div
+                  className="md:hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] animate-in fade-in duration-150 touch-none"
+                  onClick={() => setIsOpen(false)}
+                  aria-hidden="true"
+                />
+                {panelContent}
+              </>,
+              document.body
+            )
+          : panelContent)}
     </div>
   );
 }

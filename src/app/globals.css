@@ -118,6 +118,10 @@ html[data-theme="dark"],
   --font-mono: var(--font-mono), 'JetBrains Mono', monospace;
 }
 
+html {
+  scroll-padding-top: 5rem;
+}
+
 body {
   background-color: var(--background);
   color: var(--on-background);
@@ -231,6 +235,17 @@ body {
   }
 }
 
+@keyframes dsSlideInFromTop4 {
+  from {
+    opacity: 0;
+    transform: translateY(-1rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 @keyframes dsFadeZoomIn {
   from {
     opacity: 0;
@@ -266,6 +281,11 @@ body {
   animation-name: dsSlideInFromBottom4;
 }
 
+.slide-in-from-top-4 {
+  --tw-enter-translate-y: -1rem;
+  animation-name: dsSlideInFromTop4;
+}
+
 .animate-in.fade-in.zoom-in-95 {
   --tw-enter-scale: 0.95;
   animation-name: dsFadeZoomIn;
@@ -274,6 +294,56 @@ body {
 .animate-in.fade-in.slide-in-from-bottom-4 {
   --tw-enter-translate-y: 1rem;
   animation-name: dsFadeZoomIn;
+}
+
+.animate-in.fade-in.slide-in-from-top-4 {
+  --tw-enter-translate-y: -1rem;
+  animation-name: dsFadeZoomIn;
+}
+
+@media (max-width: 639px) {
+  .max-sm\:slide-in-from-top-4 {
+    --tw-enter-translate-y: -1rem;
+    animation-name: dsSlideInFromTop4;
+  }
+
+  .animate-in.fade-in.max-sm\:slide-in-from-top-4 {
+    --tw-enter-translate-y: -1rem;
+    animation-name: dsFadeZoomIn;
+  }
+}
+
+@media (min-width: 640px) {
+  .sm\:slide-in-from-bottom-4 {
+    --tw-enter-translate-y: 1rem;
+    animation-name: dsSlideInFromBottom4;
+  }
+
+  .animate-in.fade-in.sm\:slide-in-from-bottom-4 {
+    --tw-enter-translate-y: 1rem;
+    animation-name: dsFadeZoomIn;
+  }
+}
+
+/* Directional Shimmer Skeleton */
+@keyframes skeletonShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--surface-container-high) 25%,
+    color-mix(in srgb, var(--surface-container-highest) 75%, var(--surface-container-lowest)) 50%,
+    var(--surface-container-high) 75%
+  );
+  background-size: 200% 100%;
+  animation: skeletonShimmer 1.4s ease-in-out infinite;
 }
 
 /* Glass card styling */
@@ -311,8 +381,39 @@ body {
   }
 }
 
+@keyframes sheetSlideUp {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
 .modal-animate-in {
   animation: modalSlideUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (max-width: 639px) {
+  .modal-animate-in {
+    animation: sheetSlideUp 0.28s cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  }
+}
+
+.native-tap {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 .modal-scroll-container {
@@ -347,6 +448,10 @@ body {
 
 /* Native Edge-to-Edge Touch Polish */
 html,
+html {
+  scroll-padding-top: 5rem;
+}
+
 body {
   width: 100%;
   max-width: 100vw;

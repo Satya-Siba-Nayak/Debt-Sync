@@ -10,6 +10,7 @@ import React, {
   useState,
 } from 'react';
 import { ConfirmModal, ConfirmOptions } from './ConfirmModal';
+import { triggerHaptic } from '@/lib/utils/haptics';
 
 type ToastKind = 'success' | 'error' | 'info' | 'warning';
 
@@ -73,6 +74,80 @@ const TOAST_STYLES: Record<
   },
 };
 
+function SwipeableToast({
+  item,
+  onDismiss,
+}: {
+  item: ToastItem;
+  onDismiss: (id: string) => void;
+}) {
+  const style = TOAST_STYLES[item.kind];
+  const [dragY, setDragY] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const startYRef = useRef<number | null>(null);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement)?.closest('button')) return;
+    if (e.touches.length !== 1) return;
+    startYRef.current = e.touches[0].clientY;
+    setIsDragging(true);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (startYRef.current === null || e.touches.length !== 1) return;
+    const deltaY = e.touches[0].clientY - startYRef.current;
+    setDragY(deltaY < 0 ? deltaY : 0);
+  };
+
+  const handleTouchEnd = () => {
+    if (startYRef.current === null) return;
+    const shouldDismiss = dragY < -36;
+    startYRef.current = null;
+    setIsDragging(false);
+
+    if (shouldDismiss) {
+      triggerHaptic('light');
+      onDismiss(item.id);
+    } else {
+      setDragY(0);
+    }
+  };
+
+  const dragOpacity = dragY < 0 ? Math.max(0.25, 1 + dragY / 100) : 1;
+
+  return (
+    <div className="pointer-events-auto animate-in fade-in max-sm:slide-in-from-top-4 sm:slide-in-from-bottom-4 duration-200">
+      <div
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        style={{
+          transform: dragY < 0 ? `translateY(${dragY}px)` : undefined,
+          opacity: dragOpacity,
+          transition: isDragging ? 'none' : 'transform 180ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease',
+        }}
+        className={`flex items-center gap-3 px-4 py-3 rounded-2xl border shadow-xl backdrop-blur-md touch-pan-x native-tap ${style.container}`}
+      >
+        <span className={`material-symbols-outlined text-[20px] shrink-0 ${style.iconColor}`}>
+          {style.icon}
+        </span>
+        <p className="flex-1 min-w-0 text-sm font-medium leading-snug break-words">
+          {item.message}
+        </p>
+        <button
+          type="button"
+          onClick={() => onDismiss(item.id)}
+          aria-label="Dismiss notification"
+          className="w-9 h-9 -mr-1.5 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors shrink-0 cursor-pointer active:scale-90"
+        >
+          <span className="material-symbols-outlined text-[18px]">close</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null);
@@ -90,6 +165,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
   const pushToast = useCallback(
     (kind: ToastKind, message: string) => {
+      if (kind === 'success') triggerHaptic('success');
+      else if (kind === 'error') triggerHaptic('error');
+
       const id = `ds_toast_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       setToasts((prev) => [...prev.slice(-3), { id, kind, message }]);
 
@@ -155,30 +233,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         aria-atomic="false"
         className="fixed z-[130] pointer-events-none top-[calc(env(safe-area-inset-top,0px)+0.75rem)] left-3 right-3 md:top-auto md:left-auto md:bottom-6 md:right-6 md:w-[380px] flex flex-col gap-2.5"
       >
-        {toasts.map((item) => {
-          const style = TOAST_STYLES[item.kind];
-          return (
-            <div
-              key={item.id}
-              className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl border shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-bottom-4 duration-200 ${style.container}`}
-            >
-              <span className={`material-symbols-outlined text-[20px] shrink-0 ${style.iconColor}`}>
-                {style.icon}
-              </span>
-              <p className="flex-1 min-w-0 text-sm font-medium leading-snug break-words">
-                {item.message}
-              </p>
-              <button
-                type="button"
-                onClick={() => dismissToast(item.id)}
-                aria-label="Dismiss notification"
-                className="w-9 h-9 -mr-1.5 rounded-xl flex items-center justify-center text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container)] transition-colors shrink-0 cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[18px]">close</span>
-              </button>
-            </div>
-          );
-        })}
+        {toasts.map((item) => (
+          <SwipeableToast key={item.id} item={item} onDismiss={dismissToast} />
+        ))}
       </div>
 
       {/* Global Accessible Confirm Modal */}

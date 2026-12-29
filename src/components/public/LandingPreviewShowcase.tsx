@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import dynamic from 'next/dynamic';
 import type { PreviewTabId } from '@/components/public/InteractivePreviewSandbox';
 import { LandingAuthCtas } from '@/components/public/LandingAuthCtas';
@@ -30,6 +30,33 @@ interface LandingPreviewShowcaseProps {
   samplePublicShareUrl: string;
 }
 
+const VALID_TABS: PreviewTabId[] = [
+  'dashboard',
+  'split',
+  'directory',
+  'detail',
+  'reminders',
+  'share',
+  'analytics',
+];
+
+function parseShowcaseTabFromHash(hash: string): PreviewTabId | null {
+  if (!hash) return null;
+  const clean = hash.replace(/^#/, '').toLowerCase();
+  if (clean.startsWith('screenshots-')) {
+    const candidate = clean.slice('screenshots-'.length).split('?')[0] as PreviewTabId;
+    if (VALID_TABS.includes(candidate)) return candidate;
+  }
+  if (clean.startsWith('screenshots?')) {
+    try {
+      const sp = new URLSearchParams(clean.slice('screenshots?'.length));
+      const tab = sp.get('tab') as PreviewTabId | null;
+      if (tab && VALID_TABS.includes(tab)) return tab;
+    } catch {}
+  }
+  return null;
+}
+
 function subscribeToTheme(callback: () => void) {
   if (typeof document === 'undefined') return () => {};
   const observer = new MutationObserver(callback);
@@ -46,13 +73,83 @@ function getThemeServerSnapshot() {
   return false;
 }
 
+function subscribeToHash(callback: () => void) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener('hashchange', callback);
+  return () => window.removeEventListener('hashchange', callback);
+}
+
+function getHashTabSnapshot(): PreviewTabId | null {
+  if (typeof window === 'undefined') return null;
+  return parseShowcaseTabFromHash(window.location.hash);
+}
+
 export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewShowcaseProps) {
-  const [activeScreenshotTab, setActiveScreenshotTab] = useState<PreviewTabId>('dashboard');
+  const [selectedTab, setSelectedTab] = useState<PreviewTabId | null>(null);
+  const hashTab = useSyncExternalStore(subscribeToHash, getHashTabSnapshot, () => null);
   const isThemeDark = useSyncExternalStore(
     subscribeToTheme,
     getThemeSnapshot,
     getThemeServerSnapshot
   );
+
+  const activeScreenshotTab: PreviewTabId = selectedTab ?? hashTab ?? 'dashboard';
+
+  useEffect(() => {
+    const scrollToShowcaseIfMatched = (tab: PreviewTabId | null) => {
+      if (!tab) return;
+      const el = document.getElementById('screenshots');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+
+    const handleHashChange = () => {
+      const tab = parseShowcaseTabFromHash(window.location.hash);
+      if (tab) {
+        setSelectedTab(tab);
+        scrollToShowcaseIfMatched(tab);
+      }
+    };
+
+    const handleCustomTabEvent = (e: Event) => {
+      const custom = e as CustomEvent<unknown>;
+      const rawTab =
+        typeof custom.detail === 'string'
+          ? custom.detail
+          : typeof custom.detail === 'object' && custom.detail !== null && 'tab' in custom.detail
+          ? String((custom.detail as { tab?: unknown }).tab || '')
+          : '';
+      const tab = rawTab.toLowerCase() as PreviewTabId;
+      if (VALID_TABS.includes(tab)) {
+        setSelectedTab(tab);
+      }
+    };
+
+    const handleAnchorClick = (e: MouseEvent) => {
+      const target = e.target instanceof Element ? e.target.closest('a[href^="#screenshots"]') : null;
+      if (!target) return;
+      const href = target.getAttribute('href') || '';
+      const tab = parseShowcaseTabFromHash(href);
+      if (tab) {
+        e.preventDefault();
+        setSelectedTab(tab);
+        if (window.location.hash !== href) {
+          window.history.replaceState(null, '', href);
+        }
+        scrollToShowcaseIfMatched(tab);
+      }
+    };
+
+    window.addEventListener('hashchange', handleHashChange);
+    window.addEventListener('debtsync:showcase_tab', handleCustomTabEvent);
+    document.addEventListener('click', handleAnchorClick);
+    return () => {
+      window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('debtsync:showcase_tab', handleCustomTabEvent);
+      document.removeEventListener('click', handleAnchorClick);
+    };
+  }, []);
 
   const screenshots: Record<
     PreviewTabId,
@@ -104,9 +201,13 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
 
   const currentShot = screenshots[activeScreenshotTab];
 
+  const handleSelectTab = (tab: PreviewTabId) => {
+    setSelectedTab(tab);
+  };
+
   return (
     <>
-      <div className="flex flex-wrap items-center justify-center gap-2 mb-8 text-xs">
+      <div className="flex overflow-x-auto no-scrollbar sm:flex-wrap sm:justify-center gap-2 mb-6 sm:mb-8 pb-1 -mx-4 px-4 sm:mx-0 sm:px-0 text-xs">
         {[
           { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
           { id: 'split', label: 'Split Bills', icon: 'call_split' },
@@ -119,8 +220,8 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
           <button
             key={tab.id}
             type="button"
-            onClick={() => setActiveScreenshotTab(tab.id as PreviewTabId)}
-            className={`px-4 py-2 rounded-xl border flex items-center gap-2 cursor-pointer transition-all min-h-[44px] ${
+            onClick={() => handleSelectTab(tab.id as PreviewTabId)}
+            className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-xl border flex items-center gap-2 cursor-pointer transition-all min-h-[44px] ${
               activeScreenshotTab === tab.id
                 ? 'bg-[var(--primary)] text-[var(--on-primary)] border-[var(--primary)] font-bold shadow-xs'
                 : 'border-[var(--outline-variant)]/35 bg-[var(--surface-container-lowest)] text-[var(--on-surface-variant)] hover:bg-[var(--surface-container)] hover:text-[var(--on-surface)] font-semibold'
@@ -132,14 +233,14 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
         ))}
       </div>
 
-      <div className="bg-[var(--surface-container-low)] rounded-3xl border border-[var(--outline-variant)]/30 p-5 sm:p-8 shadow-lg space-y-6">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5 pb-5 border-b border-[var(--outline-variant)]/20">
+      <div className="bg-[var(--surface-container-low)] rounded-2xl sm:rounded-3xl border border-[var(--outline-variant)]/30 p-3.5 sm:p-8 shadow-lg space-y-5 sm:space-y-6">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 sm:gap-5 pb-4 sm:pb-5 border-b border-[var(--outline-variant)]/20">
           <div className="space-y-2 max-w-2xl">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/25">
               <span className="material-symbols-outlined text-[14px]">verified</span>
               <span>{currentShot.tag}</span>
             </div>
-            <h3 className="font-heading text-2xl sm:text-3xl font-extrabold text-[var(--on-surface)] leading-snug">
+            <h3 className="font-heading text-xl sm:text-3xl font-extrabold text-[var(--on-surface)] leading-snug">
               {currentShot.title}
             </h3>
             <p className="text-sm sm:text-base text-[var(--on-surface-variant)] leading-relaxed">
@@ -155,6 +256,7 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
         <InteractivePreviewSandbox
           activeTab={activeScreenshotTab}
           fallbackScreenshotUrl={currentShot.desktop}
+          onTabChange={handleSelectTab}
         />
       </div>
     </>

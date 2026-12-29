@@ -29,6 +29,8 @@ import { parseSplitDetails, parseShareMetadata, getCleanDebtNotes } from '@/lib/
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
 import { exportUserDataToCSV } from '@/lib/utils/export-csv';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+import { triggerHaptic } from '@/lib/utils/haptics';
+import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -147,6 +149,38 @@ function TransactionsPageContent() {
   const [selectedDebtForEdit, setSelectedDebtForEdit] = useState<Debt | null>(null);
   const [activeDebtForPayment, setActiveDebtForPayment] = useState<{ debt: Debt; balance: number } | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!isMoreMenuOpen) return;
+    let didLock = false;
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      acquireScrollLock();
+      didLock = true;
+    }
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(target) &&
+        !moreTriggerRef.current?.contains(target)
+      ) {
+        setIsMoreMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMoreMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+      if (didLock) releaseScrollLock();
+    };
+  }, [isMoreMenuOpen]);
 
   const [deepLinkFetchedDebt, setDeepLinkFetchedDebt] = useState<Debt | null>(null);
   const handledDeepLinkRef = useRef<string | null>(null);
@@ -506,7 +540,7 @@ function TransactionsPageContent() {
           Full audit trail of peer-to-peer loans, group splits, and verified repayments
         </p>
 
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
           <div className="relative flex-1 sm:flex-none">
             <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-[var(--on-surface-variant)] pointer-events-none">
               search
@@ -517,7 +551,7 @@ function TransactionsPageContent() {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               aria-label="Search transactions"
-              className="w-full sm:w-64 pl-9 pr-9 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface)] text-base md:text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] min-h-[44px] md:min-h-[38px]"
+              className="w-full sm:w-64 pl-9 pr-9 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] text-base md:text-sm text-[var(--on-surface)] outline-none focus:border-[var(--primary)] min-h-[44px] md:min-h-[40px]"
             />
             {searchQuery && (
               <button
@@ -531,49 +565,95 @@ function TransactionsPageContent() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          {/* Overflow More Menu (Export CSV Archive + Refresh History) */}
+          <div className="relative shrink-0">
             <button
+              ref={moreTriggerRef}
               type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_record_modal'))}
-              className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-95 transition-opacity shadow-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              onClick={() => {
+                triggerHaptic('light');
+                setIsMoreMenuOpen((prev) => !prev);
+              }}
+              aria-label="More history actions"
+              aria-haspopup="menu"
+              aria-expanded={isMoreMenuOpen}
+              className="w-11 h-11 md:w-10 md:h-10 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-all cursor-pointer active:scale-95 native-tap"
+              title="More actions"
             >
-              <span className="material-symbols-outlined text-[16px]">add_circle</span>
-              <span>Record Debt</span>
+              <span className="material-symbols-outlined text-[20px]">more_horiz</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
-              className="md:hidden min-h-[44px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">call_split</span>
-              <span>Split Bill</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleExportCSV()}
-              disabled={exportingCsv || !currentUserId}
-              className="min-h-[44px] md:min-h-[38px] px-3.5 py-2 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] text-[var(--on-surface)] text-xs font-bold transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">download</span>
-              <span>{exportingCsv ? 'Exporting...' : 'Export CSV'}</span>
-            </button>
+            {isMoreMenuOpen && (
+              <>
+                <div
+                  className="md:hidden fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] animate-in fade-in duration-150 touch-none"
+                  onClick={() => setIsMoreMenuOpen(false)}
+                  aria-hidden="true"
+                />
+                <div
+                  ref={moreMenuRef}
+                  role="menu"
+                  className="fixed inset-x-0 bottom-0 md:inset-x-auto md:bottom-auto md:absolute md:right-0 md:top-full md:mt-2 md:w-56 bg-[var(--surface-container-lowest)] rounded-t-3xl md:rounded-2xl border-t md:border border-[var(--outline-variant)]/35 shadow-2xl z-[60] p-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] md:p-1.5 space-y-1 modal-animate-in"
+                >
+                  <div className="w-12 h-1.5 rounded-full bg-[var(--outline-variant)]/50 mx-auto mb-2 md:hidden" />
+                  <div className="px-2.5 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)] md:hidden">
+                    History Actions
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={exportingCsv || !currentUserId}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setIsMoreMenuOpen(false);
+                      void handleExportCSV();
+                    }}
+                    className="w-full min-h-[44px] md:min-h-[38px] px-3 rounded-xl hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] flex items-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap"
+                  >
+                    <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
+                      download
+                    </span>
+                    <span>{exportingCsv ? 'Exporting CSV...' : 'Export CSV Archive'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setIsMoreMenuOpen(false);
+                      void fetchTransactions();
+                      toast.info('History refreshed.');
+                    }}
+                    className="w-full min-h-[44px] md:min-h-[38px] px-3 rounded-xl hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] flex items-center gap-2.5 transition-colors cursor-pointer active:scale-[0.98] native-tap"
+                  >
+                    <span className="material-symbols-outlined text-[18px] text-[var(--secondary)]">
+                      refresh
+                    </span>
+                    <span>Refresh History</span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
 
       {/* Filter Tabs & Multi-Currency Summary Bar */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 bg-[var(--surface-container-lowest)] p-3 rounded-2xl border border-[var(--outline-variant)]/30 shadow-2xs">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 md:bg-[var(--surface-container-lowest)] md:p-3 md:rounded-2xl md:border md:border-[var(--outline-variant)]/30 md:shadow-2xs">
         <div className="flex bg-[var(--surface-container)] p-1 rounded-xl border border-[var(--outline-variant)]/20 overflow-x-auto no-scrollbar items-center gap-1">
-          {VALID_FILTERS.map((tab) => {
+          {VALID_FILTERS.filter(
+            (tab) => (tab !== 'declined' && tab !== 'purged') || filterCounts[tab] > 0 || filter === tab
+          ).map((tab) => {
             const count = filterCounts[tab];
             return (
               <button
                 key={tab}
                 type="button"
-                onClick={() => setFilter(tab)}
-                className={`shrink-0 whitespace-nowrap min-h-[38px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                onClick={() => {
+                  triggerHaptic('light');
+                  setFilter(tab);
+                }}
+                className={`shrink-0 whitespace-nowrap min-h-[40px] sm:min-h-[34px] px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] native-tap ${
                   filter === tab
                     ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-xs'
                     : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
@@ -644,12 +724,12 @@ function TransactionsPageContent() {
         </div>
       </div>
 
-      {/* Main Content Container */}
-      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 sm:p-6 border border-[var(--outline-variant)]/30 shadow-sm overflow-x-auto">
+      {/* Main Content Container (unboxed on mobile to prevent double-nested cards) */}
+      <div className="md:bg-[var(--surface-container-lowest)] md:rounded-2xl md:p-6 md:border md:border-[var(--outline-variant)]/30 md:shadow-sm md:overflow-x-auto">
         {loading && debts.length === 0 ? (
           <SkeletonTableRows rows={8} />
         ) : filteredDebts.length === 0 ? (
-          <div className="py-12 text-center text-sm text-[var(--on-surface-variant)]">
+          <div className="py-12 text-center text-sm text-[var(--on-surface-variant)] rounded-2xl bg-[var(--surface-container-lowest)] md:bg-transparent border md:border-0 border-[var(--outline-variant)]/25">
             No transactions found for this filter.
           </div>
         ) : (
@@ -681,12 +761,12 @@ function TransactionsPageContent() {
                     tabIndex={0}
                     onClick={() => setSelectedDebtForDetail(d)}
                     onKeyDown={(e) => handleRowKeyDown(e, () => setSelectedDebtForDetail(d))}
-                    className={`block p-4 rounded-xl border transition-all shadow-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)] ${
+                    className={`block p-4 rounded-2xl border transition-all shadow-xs cursor-pointer active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-[var(--primary)] native-tap ${
                       isPurged
                         ? 'bg-red-500/5 border-red-500/30 hover:bg-red-500/10'
                         : effectiveStatus === 'declined'
-                        ? 'bg-[var(--surface-container-low)]/40 border-red-500/20 opacity-85'
-                        : 'bg-[var(--surface-container-low)]/70 hover:bg-[var(--surface-container-high)]/70 border-[var(--outline-variant)]/20'
+                        ? 'bg-[var(--surface-container-lowest)]/70 border-red-500/20 opacity-85'
+                        : 'bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-low)] border-[var(--outline-variant)]/25'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-3">
@@ -830,73 +910,66 @@ function TransactionsPageContent() {
                       </div>
                     )}
 
-                    <div
-                      className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2 flex-wrap"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {effectiveStatus === 'active' && !isPurged && unverifiedCount > 0 && isLender ? (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedDebtForDetail(d)}
-                            className="min-h-[40px] py-1.5 px-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-xs font-bold flex items-center gap-1 hover:bg-emerald-500/25 cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[15px]">fact_check</span>
-                            <span>Verify</span>
-                          </button>
-                        ) : effectiveStatus === 'active' && !isPurged && calc.currentBalance > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => setActiveDebtForPayment({ debt: d, balance: calc.currentBalance })}
-                            className="min-h-[40px] py-1.5 px-3 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold flex items-center gap-1 hover:opacity-90 shadow-xs cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[15px]">{isLender ? 'add' : 'payments'}</span>
-                            <span>{isLender ? 'Record Pay' : 'Pay'}</span>
-                          </button>
-                        ) : null}
+                    {/* Simplified mobile footer: 1 contextual CTA + subtle details cue */}
+                    {!isIncoming && !isOutgoing && (
+                      <div
+                        className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/15 flex items-center justify-between gap-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center gap-2">
+                          {effectiveStatus === 'active' && !isPurged && unverifiedCount > 0 && isLender ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedDebtForDetail(d)}
+                              className="min-h-[40px] py-1.5 px-3.5 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1 hover:bg-emerald-500 shadow-xs cursor-pointer active:scale-[0.98] native-tap"
+                            >
+                              <span className="material-symbols-outlined text-[15px]">fact_check</span>
+                              <span>Verify Receipt</span>
+                            </button>
+                          ) : effectiveStatus === 'active' && !isPurged && calc.currentBalance > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => setActiveDebtForPayment({ debt: d, balance: calc.currentBalance })}
+                              className="min-h-[40px] py-1.5 px-3.5 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold flex items-center gap-1 hover:opacity-90 shadow-xs cursor-pointer active:scale-[0.98] native-tap"
+                            >
+                              <span className="material-symbols-outlined text-[15px]">{isLender ? 'add' : 'payments'}</span>
+                              <span>{isLender ? 'Record Pay' : 'Pay Now'}</span>
+                            </button>
+                          ) : isPurged ? (
+                            <a
+                              href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
+                              className="min-h-[40px] py-1.5 px-3.5 rounded-xl border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400 text-xs font-bold flex items-center gap-1 active:scale-[0.98]"
+                            >
+                              <span className="material-symbols-outlined text-[14px]">mail</span>
+                              <span>Support</span>
+                            </a>
+                          ) : d.status === 'declined' ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
+                              className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-red-600 text-xs font-semibold flex items-center gap-1 cursor-pointer active:scale-[0.98]"
+                            >
+                              <span className="material-symbols-outlined text-[15px]">visibility_off</span>
+                              <span>Hide</span>
+                            </button>
+                          ) : (
+                            <span className="text-xs font-medium text-[var(--on-surface-variant)]">
+                              Tap for audit log
+                            </span>
+                          )}
+                        </div>
 
                         <button
                           type="button"
-                          onClick={() => setSelectedDebtForNote(d)}
-                          className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                          onClick={() => setSelectedDebtForDetail(d)}
+                          className="min-h-[40px] px-2 rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:text-[var(--primary)] flex items-center gap-0.5 cursor-pointer active:scale-95 native-tap"
+                          aria-label="Open transaction details"
                         >
-                          <span className="material-symbols-outlined text-[15px]">
-                            {cleanNotes || d.counterparty_notes ? 'note' : 'add_comment'}
-                          </span>
-                          <span>{cleanNotes || d.counterparty_notes ? 'Notes' : 'Note'}</span>
+                          <span>Details</span>
+                          <span className="material-symbols-outlined text-[16px]">chevron_right</span>
                         </button>
-
-                        <Link
-                          href={`/directory/detail?id=${otherPerson?.id || d.id}`}
-                          className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-[var(--primary)] text-xs font-semibold flex items-center gap-1"
-                        >
-                          <span>Ledger</span>
-                        </Link>
                       </div>
-
-                      <div className="flex items-center gap-1.5">
-                        {isPurged && (
-                          <a
-                            href={`mailto:support@satya-nayak.dev?subject=Support%20Inquiry%20-%20Purged%20Transaction%20${d.id}`}
-                            className="min-h-[40px] py-1.5 px-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400 text-xs font-bold flex items-center gap-1"
-                          >
-                            <span className="material-symbols-outlined text-[14px]">mail</span>
-                            <span>Support</span>
-                          </a>
-                        )}
-
-                        {d.status === 'declined' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDismissDeclinedDebt(d.id, d.hidden_by || [])}
-                            className="min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--outline-variant)]/35 text-[var(--on-surface-variant)] hover:text-red-600 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[15px]">visibility_off</span>
-                            <span>Hide</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                    )}
 
                     {isIncoming && (
                       <div
