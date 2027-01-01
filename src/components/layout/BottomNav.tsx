@@ -186,7 +186,7 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
           <div
             role="dialog"
             aria-label="Quick actions"
-            className="md:hidden fixed inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] z-30 w-full bg-[var(--surface-container-lowest)] border-t border-[var(--outline-variant)]/40 rounded-t-3xl px-4 pt-3 pb-9 shadow-2xl space-y-2.5 modal-animate-in"
+            className="md:hidden fixed inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] z-30 w-full max-h-[78dvh] overflow-y-auto overscroll-contain bg-[var(--surface-container-lowest)] border-t border-[var(--outline-variant)]/40 rounded-t-3xl px-4 pt-3 pb-9 shadow-2xl space-y-2.5 modal-animate-in"
           >
             {/* Grabber Handle */}
             <div className="w-12 h-1.5 rounded-full bg-[var(--outline-variant)]/50 mx-auto mb-1" />
@@ -240,6 +240,31 @@ export function BottomNav({ onNewTransaction, isAdmin }: BottomNavProps) {
                 </div>
                 <div className="text-xs text-[var(--on-surface-variant)] truncate">
                   Divide dinner, rent, or trip expenses
+                </div>
+              </div>
+              <span className="material-symbols-outlined text-[18px] text-[var(--on-surface-variant)]">
+                chevron_right
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light');
+                setIsQuickMenuOpen(false);
+                window.dispatchEvent(new CustomEvent('debtsync:open_create_group'));
+              }}
+              className="w-full p-3.5 rounded-2xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 flex items-center gap-3 text-left transition-colors active:scale-[0.985] cursor-pointer min-h-[58px] native-tap"
+            >
+              <div className="w-10 h-10 rounded-xl bg-teal-500/15 text-teal-700 dark:text-teal-300 flex items-center justify-center shrink-0">
+                <span className="material-symbols-outlined text-[20px]">groups</span>
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-heading text-sm font-bold text-[var(--on-surface)]">
+                  Create Group / Project
+                </div>
+                <div className="text-xs text-[var(--on-surface-variant)] truncate">
+                  Shared ledger with approval voting &amp; receipts
                 </div>
               </div>
               <span className="material-symbols-outlined text-[18px] text-[var(--on-surface-variant)]">

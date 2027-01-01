@@ -46,6 +46,7 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
 
   const userNavItems: NavItem[] = [
     { label: 'Home', href: '/dash', icon: 'space_dashboard' },
+    { label: 'Groups', href: '/groups', icon: 'groups' },
     { label: 'People', href: '/directory', icon: 'group' },
     { label: 'Transactions', href: '/transactions', icon: 'receipt_long' },
     { label: 'Analytics', href: '/analytics', icon: 'monitoring' },

@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import Link from 'next/link';
 import { Modal } from '../ui/Modal';
 import { createClient } from '@/lib/supabase/client';
-import type { Debt, Payment, ActivityLogEntry } from '@/lib/types/database';
+import type { Debt, Payment, ActivityLogEntry, DebtEditSuggestion } from '@/lib/types/database';
 import {
   calculateDebtBalance,
   isDebtPurgedByAdmin,
@@ -21,6 +21,15 @@ import { getDueDateInfo } from '@/lib/utils/due-date';
 import { PaymentModal } from './PaymentModal';
 import { CounterpartyNoteModal } from './CounterpartyNoteModal';
 import { EditPendingDebtModal } from './EditPendingDebtModal';
+import {
+  SuggestDebtEditModal,
+  getSuggestionDiffsFromRecord,
+} from './SuggestDebtEditModal';
+import {
+  respondToDebtEditSuggestion,
+  isMissingMigrationError,
+} from '@/lib/utils/debt-edit-suggestions';
+import { triggerHaptic } from '@/lib/utils/haptics';
 import { formatPaymentMethodDisplay } from '@/lib/utils/upi-link';
 import {
   parseSplitDetails,
@@ -151,6 +160,9 @@ export function DebtDetailModal({
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [isNoteModalOpen, setIsNoteModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [isSuggestEditModalOpen, setIsSuggestEditModalOpen] = useState(false);
+  const [suggestions, setSuggestions] = useState<DebtEditSuggestion[]>([]);
+  const [suggestionActionLoading, setSuggestionActionLoading] = useState<string | null>(null);
   const [reminderLoading, setReminderLoading] = useState(false);
   const [reminderFeedback, setReminderFeedback] = useState<string | null>(null);
 
@@ -177,6 +189,8 @@ export function DebtDetailModal({
     if (initialDebt?.id && initialDebt.id !== prevDebtIdRef.current) {
       setInternalDebt(initialDebt);
       setIsShareDrawerOpen(false);
+      setIsSuggestEditModalOpen(false);
+      setSuggestions([]);
       setReminderFeedback(null);
       setPaymentReminderFeedback(null);
       prevDebtIdRef.current = initialDebt.id;
@@ -249,6 +263,30 @@ export function DebtDetailModal({
       if (myProfRes?.data) {
         setIsCurrentUserIsolated(Boolean((myProfRes.data as { is_isolated?: boolean }).is_isolated));
       }
+
+      if (fetchedDebt && fetchedDebt.status === 'pending') {
+        try {
+          const { data: suggestionRows, error: suggestionErr } = await supabase
+            .from('debt_edit_suggestions')
+            .select('*')
+            .eq('debt_id', initialDebtId)
+            .order('created_at', { ascending: false })
+            .limit(5);
+          if (suggestionErr) {
+            if (isMissingMigrationError(suggestionErr)) {
+              setSuggestions([]);
+            }
+          } else {
+            setSuggestions((suggestionRows ?? []) as DebtEditSuggestion[]);
+          }
+        } catch (sErr) {
+          if (isMissingMigrationError(sErr)) {
+            setSuggestions([]);
+          }
+        }
+      } else {
+        setSuggestions([]);
+      }
       // NOTE: Do NOT write to debts.notes on modal open; snapshots are only written when user toggles/refreshes sharing.
     } catch (err) {
       console.error('Error loading debt details modal data:', err);
@@ -265,6 +303,23 @@ export function DebtDetailModal({
   if (!debt) return null;
 
   const isLender = debt.lender_id === currentUserId;
+  const isOwner = Boolean(currentUserId && debt.created_by === currentUserId);
+  const isReceiver = Boolean(
+    currentUserId &&
+      debt.created_by !== currentUserId &&
+      (currentUserId === debt.lender_id || currentUserId === debt.borrower_id)
+  );
+  const latestPendingSuggestion =
+    debt.status === 'pending'
+      ? suggestions.find((s) => s.status === 'pending') || null
+      : null;
+  const latestMySuggestion =
+    debt.status === 'pending' && currentUserId
+      ? suggestions.find((s) => s.suggested_by === currentUserId) || null
+      : null;
+  const pendingSuggestionDiffs = latestPendingSuggestion
+    ? getSuggestionDiffsFromRecord(debt, latestPendingSuggestion)
+    : [];
   const myPerson = isLender ? debt.lender : debt.borrower;
   const myName = myPerson?.full_name || myPerson?.email || 'Participant';
   const otherPerson = isLender ? debt.borrower : debt.lender;
@@ -706,6 +761,38 @@ export function DebtDetailModal({
     }
   };
 
+  const handleRespondSuggestion = async (
+    suggestionId: string,
+    decision: 'accepted' | 'rejected'
+  ) => {
+    if (suggestionActionLoading) return;
+    setSuggestionActionLoading(suggestionId);
+    try {
+      const result = await respondToDebtEditSuggestion(suggestionId, decision);
+      if (!result.success) {
+        triggerHaptic('error');
+        toast.error(result.error || 'Could not process edit suggestion.');
+        return;
+      }
+
+      triggerHaptic(decision === 'accepted' ? 'success' : 'light');
+      toast.success(
+        decision === 'accepted'
+          ? 'Updated terms applied to this pending request.'
+          : 'Suggested edit declined.'
+      );
+      invalidateLedgerCache();
+      window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+      await fetchDebtDetails();
+      onDebtUpdated?.();
+    } catch (err) {
+      triggerHaptic('error');
+      toast.error(err instanceof Error ? err.message : 'Failed to respond to edit suggestion.');
+    } finally {
+      setSuggestionActionLoading(null);
+    }
+  };
+
   // Pending Debt Reminder Logic — guard against backdated created_at by using max(created_at, updated_at)
   const reminderLogs = activityLogs.filter((l) => l.action === 'debt_pending_reminder');
   const reminderCount = Math.max(debt.reminder_count || 0, reminderLogs.length);
@@ -720,7 +807,7 @@ export function DebtDetailModal({
   const isLastReminderAtLeast1Day = timeSinceLastReminder >= ONE_DAY_MS;
 
   let canSendReminder = false;
-  let reminderLabel = 'Send Reminder (1/2)';
+  let reminderLabel = 'Send Reminder (0/2 sent)';
   let reminderTooltip = 'Send a reminder (1/day, max 2)';
 
   if (reminderCount >= 2) {
@@ -733,7 +820,7 @@ export function DebtDetailModal({
       reminderTooltip = `First reminder available 24h after posting (${hoursRemaining}h left).`;
     } else {
       canSendReminder = true;
-      reminderLabel = 'Send Reminder (1/2)';
+      reminderLabel = 'Send Reminder (0/2 sent)';
       reminderTooltip = `Send a reminder to ${otherName}.`;
     }
   } else if (reminderCount === 1) {
@@ -743,7 +830,7 @@ export function DebtDetailModal({
       reminderTooltip = `Second reminder available in ${hoursRemaining}h.`;
     } else {
       canSendReminder = true;
-      reminderLabel = 'Send Reminder (2/2)';
+      reminderLabel = 'Send Reminder (1/2 sent)';
       reminderTooltip = `Send final reminder to ${otherName}.`;
     }
   }
@@ -1536,34 +1623,153 @@ export function DebtDetailModal({
             </div>
           )}
 
-          {/* Pending Recipient Banner */}
-          {debt.status === 'pending' && debt.created_by !== currentUserId && (
-            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <div className="font-bold text-xs text-amber-900 dark:text-amber-200">
-                  Review Request from {otherName}
+          {/* Pending Owner: Suggested Edit Diff Card */}
+          {debt.status === 'pending' && isOwner && latestPendingSuggestion && (
+            <div className="p-4 rounded-2xl bg-[var(--primary)]/8 border border-[var(--primary)]/30 space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className="material-symbols-outlined text-[var(--primary)] text-[20px] shrink-0 mt-0.5">
+                    edit_note
+                  </span>
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm text-[var(--on-surface)]">
+                      {otherName} suggested an edit
+                    </div>
+                    <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                      Review the proposed changes before accepting. Accepting updates this pending agreement.
+                    </p>
+                  </div>
                 </div>
-                <p className="text-xs text-amber-800/90 dark:text-amber-300/90 mt-0.5">
-                  Confirm the amount and terms before accepting.
-                </p>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30 shrink-0">
+                  Review
+                </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+
+              <div className="rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/25 divide-y divide-[var(--outline-variant)]/15 overflow-hidden">
+                <div className="px-3 py-1.5 bg-[var(--surface-container-low)] grid grid-cols-12 text-[10px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)]">
+                  <span className="col-span-3">Field</span>
+                  <span className="col-span-4">Current</span>
+                  <span className="col-span-5 text-[var(--primary)]">Proposed</span>
+                </div>
+                {pendingSuggestionDiffs.length > 0 ? (
+                  pendingSuggestionDiffs.map((diff) => (
+                    <div
+                      key={diff.field}
+                      className="px-3 py-2 grid grid-cols-12 items-baseline gap-2 text-xs"
+                    >
+                      <span className="col-span-3 font-semibold text-[var(--on-surface-variant)]">
+                        {diff.label}
+                      </span>
+                      <span className="col-span-4 text-[var(--on-surface-variant)] line-through font-mono tabular-nums break-words">
+                        {diff.before}
+                      </span>
+                      <span className="col-span-5 font-bold text-[var(--primary)] font-mono tabular-nums break-words">
+                        {diff.after}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="px-3 py-2.5 text-xs text-[var(--on-surface-variant)]">
+                    Proposed terms match the current agreement.
+                  </div>
+                )}
+              </div>
+
+              {latestPendingSuggestion.reason && (
+                <div className="p-2.5 rounded-xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 text-xs text-[var(--on-surface)]">
+                  <span className="font-semibold text-[var(--on-surface-variant)] mr-1">
+                    Reason:
+                  </span>
+                  <span className="italic">&ldquo;{latestPendingSuggestion.reason}&rdquo;</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => handleAcceptDebt('active')}
-                  disabled={actionLoading}
-                  className="min-h-[40px] py-1.5 px-3.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  disabled={suggestionActionLoading === latestPendingSuggestion.id}
+                  onClick={() => handleRespondSuggestion(latestPendingSuggestion.id, 'rejected')}
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-red-500/35 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  Accept
+                  Reject
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleAcceptDebt('declined')}
-                  disabled={actionLoading}
-                  className="min-h-[40px] py-1.5 px-3.5 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  disabled={suggestionActionLoading === latestPendingSuggestion.id}
+                  onClick={() => handleRespondSuggestion(latestPendingSuggestion.id, 'accepted')}
+                  className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  Decline
+                  <span className="material-symbols-outlined text-[16px]">check_circle</span>
+                  <span>
+                    {suggestionActionLoading === latestPendingSuggestion.id
+                      ? 'Updating...'
+                      : 'Accept Update'}
+                  </span>
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Pending Recipient Banner */}
+          {debt.status === 'pending' && isReceiver && (
+            <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="font-bold text-xs text-amber-900 dark:text-amber-200">
+                    Review Request from {otherName}
+                  </div>
+                  <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
+                    Confirm the amount and terms, or suggest changes before accepting.
+                  </p>
+                  {latestMySuggestion?.status === 'pending' && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-amber-500/20 text-amber-900 dark:text-amber-200 border border-amber-500/35">
+                      <span className="material-symbols-outlined text-[14px]">schedule</span>
+                      <span>Edit suggestion sent — awaiting owner</span>
+                    </span>
+                  )}
+                  {latestMySuggestion?.status === 'accepted' && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30">
+                      <span className="material-symbols-outlined text-[14px]">check_circle</span>
+                      <span>Your suggested edit was accepted — review and accept below</span>
+                    </span>
+                  )}
+                  {latestMySuggestion?.status === 'rejected' && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                      <span className="material-symbols-outlined text-[14px]">cancel</span>
+                      <span>Your suggested edit was declined</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsSuggestEditModalOpen(true)}
+                    disabled={actionLoading}
+                    className="min-h-[44px] py-2 px-3.5 rounded-xl border border-[var(--primary)]/40 bg-[var(--surface-container-lowest)] text-[var(--primary)] hover:bg-[var(--primary)]/10 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">edit_note</span>
+                    <span>
+                      {latestMySuggestion?.status === 'pending' ? 'Revise Edit' : 'Suggest Edit'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptDebt('declined')}
+                    disabled={actionLoading}
+                    className="min-h-[44px] py-2 px-3.5 rounded-xl border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Decline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptDebt('active')}
+                    disabled={actionLoading}
+                    className="min-h-[44px] py-2 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Accept
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -2012,6 +2218,15 @@ export function DebtDetailModal({
                       } else if (log.action === 'debt_pending_edited') {
                         dotColor = 'bg-amber-500';
                         label = 'Pending Agreement Edited';
+                      } else if (log.action === 'debt_edit_suggested') {
+                        dotColor = 'bg-[var(--primary)]';
+                        label = 'Edit Suggestion Sent';
+                      } else if (log.action === 'debt_edit_accepted') {
+                        dotColor = 'bg-emerald-500';
+                        label = 'Suggested Edit Accepted';
+                      } else if (log.action === 'debt_edit_rejected') {
+                        dotColor = 'bg-rose-500';
+                        label = 'Suggested Edit Declined';
                       } else if (log.action === 'debt_accepted') {
                         dotColor = 'bg-emerald-500';
                         label = 'Agreement Accepted';
@@ -2116,6 +2331,18 @@ export function DebtDetailModal({
           debt={debt}
           onClose={() => setIsEditModalOpen(false)}
           onDebtUpdated={() => {
+            fetchDebtDetails();
+            onDebtUpdated?.();
+          }}
+        />
+      )}
+
+      {isSuggestEditModalOpen && (
+        <SuggestDebtEditModal
+          isOpen={isSuggestEditModalOpen}
+          debt={debt}
+          onClose={() => setIsSuggestEditModalOpen(false)}
+          onSubmitted={() => {
             fetchDebtDetails();
             onDebtUpdated?.();
           }}

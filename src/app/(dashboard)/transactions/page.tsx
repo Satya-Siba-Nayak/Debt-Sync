@@ -4,7 +4,7 @@ import React, { useState, useEffect, useCallback, useRef, useMemo, Suspense } fr
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
-import { Debt, Payment } from '@/lib/types/database';
+import { Debt, Payment, DebtEditSuggestion } from '@/lib/types/database';
 import {
   calculateDebtBalance,
   sortDebtsActiveFirst,
@@ -19,6 +19,8 @@ import { Avatar } from '@/components/ui/Avatar';
 import { CounterpartyNoteModal } from '@/components/debts/CounterpartyNoteModal';
 import { DebtDetailModal } from '@/components/debts/DebtDetailModal';
 import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
+import { SuggestDebtEditModal } from '@/components/debts/SuggestDebtEditModal';
+import { fetchPendingSuggestionsForDebts } from '@/lib/utils/debt-edit-suggestions';
 import { PaymentModal } from '@/components/debts/PaymentModal';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getDueDateInfo } from '@/lib/utils/due-date';
@@ -147,6 +149,8 @@ function TransactionsPageContent() {
   const [selectedDebtForNote, setSelectedDebtForNote] = useState<Debt | null>(null);
   const [selectedDebtForDetail, setSelectedDebtForDetail] = useState<Debt | null>(null);
   const [selectedDebtForEdit, setSelectedDebtForEdit] = useState<Debt | null>(null);
+  const [selectedDebtForSuggestEdit, setSelectedDebtForSuggestEdit] = useState<Debt | null>(null);
+  const [pendingSuggestionsByDebt, setPendingSuggestionsByDebt] = useState<Record<string, DebtEditSuggestion>>({});
   const [activeDebtForPayment, setActiveDebtForPayment] = useState<{ debt: Debt; balance: number } | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
@@ -276,15 +280,21 @@ function TransactionsPageContent() {
       setDebts(allDebts);
 
       const debtIds = allDebts.map((d) => d.id);
+      const pendingDebtIds = allDebts
+        .filter((d) => d.status === 'pending' && !isDebtPurgedByAdmin(d))
+        .map((d) => d.id);
       let allPayments: Payment[] = [];
-      if (debtIds.length > 0) {
-        const { data: paymentRows } = await supabase
-          .from('payments')
-          .select('*')
-          .in('debt_id', debtIds);
-        allPayments = (paymentRows as Payment[] | null) || [];
-      }
+      const [paymentRowsRes, sugRes] = await Promise.all([
+        debtIds.length > 0
+          ? supabase.from('payments').select('*').in('debt_id', debtIds)
+          : Promise.resolve({ data: [] as Payment[] }),
+        pendingDebtIds.length > 0
+          ? fetchPendingSuggestionsForDebts(pendingDebtIds, supabase)
+          : Promise.resolve({ suggestionsByDebt: {} as Record<string, DebtEditSuggestion>, migrationMissing: false }),
+      ]);
+      allPayments = (paymentRowsRes.data as Payment[] | null) || [];
       setPayments(allPayments);
+      setPendingSuggestionsByDebt(sugRes.suggestionsByDebt);
 
       autoSettleClearedDebts(supabase, allDebts, allPayments).then(
         (settledIds) => {
@@ -753,6 +763,7 @@ function TransactionsPageContent() {
                 const cleanNotes = getCleanDebtNotes(d.notes);
                 const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
                 const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
+                const pendingSuggestion = d.status === 'pending' ? pendingSuggestionsByDebt[d.id] : undefined;
 
                 return (
                   <div
@@ -815,6 +826,18 @@ function TransactionsPageContent() {
                           }
                           icon={isPurged ? 'admin_panel_settings' : undefined}
                         />
+                        {pendingSuggestion && !isPurged && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
+                              isOutgoing
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                                : 'bg-teal-500/12 text-teal-800 dark:text-teal-300 border-teal-500/30'
+                            }`}
+                          >
+                            <span className="material-symbols-outlined text-[11px]">edit_note</span>
+                            <span>Edit Suggested</span>
+                          </span>
+                        )}
                         {dueDateInfo && effectiveStatus !== 'declined' && !isPurged && (
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
                             <span className="material-symbols-outlined text-[11px]">
@@ -973,11 +996,21 @@ function TransactionsPageContent() {
 
                     {isIncoming && (
                       <div
-                        className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2"
+                        className="mt-3 pt-3 border-t border-amber-500/20 flex items-center justify-between gap-2 flex-wrap"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <span className="text-xs text-amber-700 dark:text-amber-400 font-medium">Awaiting your approval</span>
-                        <div className="flex items-center gap-2">
+                        <span className="text-xs text-amber-700 dark:text-amber-400 font-medium">
+                          {pendingSuggestion ? 'Suggestion sent' : 'Awaiting your approval'}
+                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedDebtForSuggestEdit(d)}
+                            className="min-h-[40px] px-3 py-1.5 border border-[var(--primary)]/35 bg-[var(--primary)]/8 text-[var(--primary)] rounded-xl text-xs font-bold hover:bg-[var(--primary)]/15 flex items-center gap-1 cursor-pointer"
+                          >
+                            <span className="material-symbols-outlined text-[15px]">edit_note</span>
+                            <span>{pendingSuggestion ? 'Revise' : 'Suggest Edit'}</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleAcceptDebt(d.id, 'declined')}
@@ -1063,6 +1096,7 @@ function TransactionsPageContent() {
                     const cleanNotes = getCleanDebtNotes(d.notes);
                     const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
                     const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
+                    const pendingSuggestion = d.status === 'pending' ? pendingSuggestionsByDebt[d.id] : undefined;
 
                     return (
                       <tr
@@ -1208,6 +1242,18 @@ function TransactionsPageContent() {
                               }
                               icon={isPurged ? 'admin_panel_settings' : undefined}
                             />
+                            {pendingSuggestion && !isPurged && (
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
+                                  isOutgoing
+                                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35'
+                                    : 'bg-teal-500/12 text-teal-800 dark:text-teal-300 border-teal-500/30'
+                                }`}
+                              >
+                                <span className="material-symbols-outlined text-[11px]">edit_note</span>
+                                <span>Edit Suggested</span>
+                              </span>
+                            )}
                             {dueDateInfo && effectiveStatus !== 'declined' && !isPurged && (
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${dueDateInfo.className} flex items-center gap-1`}>
                                 <span className="material-symbols-outlined text-[11px]">
@@ -1301,7 +1347,15 @@ function TransactionsPageContent() {
                             )}
 
                             {isIncoming ? (
-                              <div className="flex items-center justify-end gap-1.5">
+                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedDebtForSuggestEdit(d)}
+                                  className="min-h-[34px] px-2.5 py-1 border border-[var(--primary)]/35 bg-[var(--primary)]/8 text-[var(--primary)] rounded-lg text-xs font-bold hover:bg-[var(--primary)]/15 transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <span className="material-symbols-outlined text-[13px]">edit_note</span>
+                                  <span>{pendingSuggestion ? 'Revise' : 'Suggest Edit'}</span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => void handleAcceptDebt(d.id, 'active')}
@@ -1385,6 +1439,15 @@ function TransactionsPageContent() {
           debt={selectedDebtForEdit}
           onClose={() => setSelectedDebtForEdit(null)}
           onDebtUpdated={() => void fetchTransactions()}
+        />
+      )}
+
+      {selectedDebtForSuggestEdit && (
+        <SuggestDebtEditModal
+          isOpen={Boolean(selectedDebtForSuggestEdit)}
+          debt={selectedDebtForSuggestEdit}
+          onClose={() => setSelectedDebtForSuggestEdit(null)}
+          onSubmitted={() => void fetchTransactions()}
         />
       )}
 

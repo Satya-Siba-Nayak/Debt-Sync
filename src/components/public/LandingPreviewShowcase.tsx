@@ -33,6 +33,7 @@ interface LandingPreviewShowcaseProps {
 const VALID_TABS: PreviewTabId[] = [
   'dashboard',
   'split',
+  'groups',
   'directory',
   'detail',
   'reminders',
@@ -167,6 +168,12 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
       desc: 'Divide dinners, trips, and rent equally or with custom shares—each person confirms their part.',
       tag: 'Dinners & Trips',
     },
+    groups: {
+      desktop: '/screenshots/groups-desktop.png',
+      title: 'Consensus Groups & Projects',
+      desc: 'Track shared trips or team expenses with receipt photos, >50% member approval, and automatic minimum-transfer settlements.',
+      tag: 'Majority Verified',
+    },
     directory: {
       desktop: isThemeDark ? '/screenshots/directory-desktop.png' : '/screenshots/directory-desktop-light.png',
       title: 'People & Net Balances',
@@ -211,6 +218,7 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
         {[
           { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
           { id: 'split', label: 'Split Bills', icon: 'call_split' },
+          { id: 'groups', label: 'Groups', icon: 'groups' },
           { id: 'directory', label: 'People', icon: 'group' },
           { id: 'detail', label: 'Receipts', icon: 'receipt_long' },
           { id: 'reminders', label: 'Reminders', icon: 'alarm' },

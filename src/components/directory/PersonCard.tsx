@@ -17,6 +17,8 @@ export interface PersonSummary {
   lentAmount: number;
   owedAmount: number;
   historicalVolume?: number;
+  pendingNetBalance?: number;
+  pendingBalancesByCurrency?: Record<string, number>;
   balancesByCurrency?: Record<string, number>;
   status: 'active' | 'settled' | 'pending';
   isShadow?: boolean;
@@ -37,13 +39,22 @@ interface PersonCardProps {
 
 export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCardProps) {
   const primaryCode = (currency || 'inr').toLowerCase();
-  const balanceSummary = person.balancesByCurrency
-    ? formatMultiCurrencySummary(person.balancesByCurrency, primaryCode, true)
-    : { primary: formatCurrency(Math.abs(person.netBalance), primaryCode, { showDecimals: true }), secondary: [] };
+  const isPendingOnly = person.status === 'pending';
+  const hasPendingAmounts =
+    isPendingOnly &&
+    ((person.pendingBalancesByCurrency && Object.keys(person.pendingBalancesByCurrency).length > 0) ||
+      Math.abs(person.pendingNetBalance ?? 0) > 0.01);
 
-  const primaryVal = person.balancesByCurrency
-    ? (person.balancesByCurrency[primaryCode] ?? 0)
-    : person.netBalance;
+  const activeBalanceMap = hasPendingAmounts ? person.pendingBalancesByCurrency : person.balancesByCurrency;
+  const activePrimaryVal = hasPendingAmounts
+    ? (person.pendingBalancesByCurrency?.[primaryCode] ?? person.pendingNetBalance ?? 0)
+    : (person.balancesByCurrency ? (person.balancesByCurrency[primaryCode] ?? 0) : person.netBalance);
+
+  const balanceSummary = activeBalanceMap
+    ? formatMultiCurrencySummary(activeBalanceMap, primaryCode, true)
+    : { primary: formatCurrency(Math.abs(activePrimaryVal), primaryCode, { showDecimals: true }), secondary: [] };
+
+  const primaryVal = activePrimaryVal;
 
   const isNetPositive = primaryVal > 0.01;
   const isNetNegative = primaryVal < -0.01;
@@ -174,16 +185,18 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
 
           <div
             className={`font-mono tabular-nums text-base font-bold ${
-              isNetPositive
+              isPendingOnly
+                ? 'text-amber-600 dark:text-amber-400'
+                : isNetPositive
                 ? 'text-[var(--secondary)]'
                 : isNetNegative
                 ? 'text-[var(--error)]'
                 : 'text-[var(--on-surface-variant)]'
             }`}
           >
-            {person.balancesByCurrency
+            {activeBalanceMap
               ? `${primaryVal > 0.01 ? '+' : ''}${balanceSummary.primary}`
-              : `${isNetPositive ? '+' : isNetNegative ? '-' : ''}${formatCurrency(Math.abs(person.netBalance), primaryCode, { showDecimals: true })}`}
+              : `${primaryVal > 0.01 ? '+' : primaryVal < -0.01 ? '-' : ''}${formatCurrency(Math.abs(primaryVal), primaryCode, { showDecimals: true })}`}
           </div>
         </div>
 
@@ -207,7 +220,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
               <span>Awaiting acceptance</span>
             </span>
             <span className="font-semibold">
-              {person.lentAmount >= person.owedAmount ? 'Receivable' : 'Payable'}
+              {primaryVal >= 0 ? 'Receivable' : 'Payable'}
             </span>
           </div>
         ) : isSettled ? (

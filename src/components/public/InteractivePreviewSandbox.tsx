@@ -13,6 +13,7 @@ export type PreviewTabId =
   | 'reminders'
   | 'share'
   | 'split'
+  | 'groups'
   | 'analytics';
 
 interface InteractivePreviewSandboxProps {
@@ -36,6 +37,12 @@ const TAB_CHROME: Record<
     subtitle: 'Equal or custom group expense splits',
     icon: 'call_split',
     url: 'debt-sync.satya-nayak.dev/dash?action=split',
+  },
+  groups: {
+    title: 'Groups & Projects',
+    subtitle: 'Majority-consensus expenses, receipts & equalizer',
+    icon: 'groups',
+    url: 'debt-sync.satya-nayak.dev/groups',
   },
   directory: {
     title: 'People',
@@ -221,8 +228,8 @@ const INITIAL_PEOPLE: Array<{
   },
   {
     id: 'p3',
-    name: 'Karan Mehta',
-    email: 'karan.m@example.com',
+    name: 'Kabir Joshi',
+    email: 'kabir.joshi@example.com',
     lent: 5000,
     borrowed: 5000,
     net: 0,
@@ -280,6 +287,9 @@ export function InteractivePreviewSandbox({
   const [splitTotal, setSplitTotal] = useState(3600);
   const [splitSuccess, setSplitSuccess] = useState(false);
 
+  const [isGroupExpenseApproved, setIsGroupExpenseApproved] = useState(false);
+  const [isGroupReceiptOpen, setIsGroupReceiptOpen] = useState(false);
+
   const [analyticsTf, setAnalyticsTf] = useState<'1M' | '3M' | '6M' | '1Y'>('3M');
 
   const resetDemoState = () => {
@@ -303,12 +313,15 @@ export function InteractivePreviewSandbox({
     setCopyState('idle');
     setSplitTotal(3600);
     setSplitSuccess(false);
+    setIsGroupExpenseApproved(false);
+    setIsGroupReceiptOpen(false);
     setAnalyticsTf('3M');
   };
 
   const navItems: Array<{ id: PreviewTabId | 'settings'; label: string; icon: string }> = [
     { id: 'dashboard', label: 'Home', icon: 'space_dashboard' },
     { id: 'split', label: 'Split Bills', icon: 'call_split' },
+    { id: 'groups', label: 'Groups', icon: 'groups' },
     { id: 'directory', label: 'People', icon: 'group' },
     { id: 'detail', label: 'Receipts', icon: 'receipt_long' },
     { id: 'reminders', label: 'Reminders', icon: 'alarm' },
@@ -459,8 +472,8 @@ export function InteractivePreviewSandbox({
             </button>
 
             <div className="hidden sm:flex items-center gap-2 pl-1.5 py-1 pr-2.5 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/25 text-xs text-[var(--on-surface)]">
-              <Avatar name="Aayush Singh" size="xs" />
-              <span className="font-semibold">Aayush Singh</span>
+              <Avatar name="Aarav Mehta" size="xs" />
+              <span className="font-semibold">Aarav Mehta</span>
             </div>
           </div>
         </div>
@@ -1026,8 +1039,12 @@ export function InteractivePreviewSandbox({
                     </span>
                   </div>
                   <p className="text-xs text-[var(--on-surface-variant)] mt-1">
-                    Lender: Satya Nayak &bull; Borrower: Rohan Verma &bull; Due in 14 days
+                    Lender: Aarav Mehta &bull; Borrower: Rohan Verma &bull; Due in 14 days
                   </p>
+                  <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[var(--surface-container)] text-[var(--on-surface-variant)] border border-[var(--outline-variant)]/30">
+                    <span className="material-symbols-outlined text-[14px] text-[var(--primary)]">edit_note</span>
+                    <span>Counterparty Edit Suggestions: receiver suggests change &rarr; owner accepts</span>
+                  </div>
                 </div>
               </div>
 
@@ -1184,7 +1201,7 @@ export function InteractivePreviewSandbox({
                   Friendly reminder: MacBook Pro M3 share (₹12,000 due in 14 days)
                 </div>
                 <p className="text-[var(--on-surface-variant)] leading-relaxed">
-                  Hi Rohan, this is a friendly reminder from Satya on DebtSync. A balance of ₹12,000 is coming due in 14 days.
+                  Hi Rohan, this is a friendly reminder from Aarav on DebtSync. A balance of ₹12,000 is coming due in 14 days.
                 </p>
               </div>
             ) : (
@@ -1196,7 +1213,7 @@ export function InteractivePreviewSandbox({
                     <span className="text-[10px] text-[var(--on-surface-variant)]">now</span>
                   </div>
                   <p className="text-xs font-semibold text-[var(--on-surface)]">
-                    Payment Reminder from Satya
+                    Payment Reminder from Aarav
                   </p>
                   <p className="text-xs text-[var(--on-surface-variant)] leading-snug">
                     Friendly nudge: ₹12,000 for MacBook Pro M3 share is due in 14 days. Tap to view or log a repayment.
@@ -1436,6 +1453,403 @@ export function InteractivePreviewSandbox({
             )}
           </div>
         )}
+
+        {/* TAB 6B: GROUPS & PROJECTS */}
+        {activeTab === 'groups' && (() => {
+          const confirmedTotal = isGroupExpenseApproved ? 16000 : 12000;
+          const fairShare = isGroupExpenseApproved ? 4000 : 3000;
+          const approvalCount = isGroupExpenseApproved ? 2 : 1;
+          const members = [
+            { name: 'Aarav Mehta', paid: 12000, net: isGroupExpenseApproved ? 8000 : 9000, role: 'Admin' },
+            { name: 'Priya Sharma', paid: isGroupExpenseApproved ? 4000 : 0, net: isGroupExpenseApproved ? 0 : -3000, role: 'Member' },
+            { name: 'Rohan Verma', paid: 0, net: isGroupExpenseApproved ? -4000 : -3000, role: 'Member' },
+            { name: 'Neha Kapoor', paid: 0, net: isGroupExpenseApproved ? -4000 : -3000, role: 'Member' },
+          ];
+          const transfers = isGroupExpenseApproved
+            ? [
+                { from: 'Rohan Verma', to: 'Aarav Mehta', amount: 4000 },
+                { from: 'Neha Kapoor', to: 'Aarav Mehta', amount: 4000 },
+              ]
+            : [
+                { from: 'Priya Sharma', to: 'Aarav Mehta', amount: 3000 },
+                { from: 'Rohan Verma', to: 'Aarav Mehta', amount: 3000 },
+                { from: 'Neha Kapoor', to: 'Aarav Mehta', amount: 3000 },
+              ];
+
+          return (
+            <div className="space-y-4">
+              {/* Group Overview & Hero Summary */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-7 rounded-2xl p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-xs space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-heading font-extrabold text-lg text-[var(--on-surface)] tracking-tight">
+                          Goa Offsite 2027
+                        </span>
+                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/25">
+                          4 Members
+                        </span>
+                      </div>
+                      <p className="text-xs text-[var(--on-surface-variant)]">
+                        Equal split &bull; Majority consensus (&gt;50%) locks expenses into the equalizer
+                      </p>
+                    </div>
+
+                    <div className="flex -space-x-2 shrink-0" aria-label="Group members">
+                      {members.map((m) => (
+                        <div key={m.name} className="ring-2 ring-[var(--surface-container-lowest)] rounded-full">
+                          <Avatar name={m.name} size="sm" />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {members.map((m) => (
+                      <div
+                        key={m.name}
+                        className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/25 flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Avatar name={m.name} size="sm" />
+                          <div className="min-w-0">
+                            <div className="font-heading font-bold text-xs text-[var(--on-surface)] truncate">
+                              {m.name}
+                            </div>
+                            <div className="text-[11px] text-[var(--on-surface-variant)] font-mono tabular-nums">
+                              Paid ₹{m.paid.toLocaleString()}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div
+                            className={`font-numeric-ticker font-bold text-sm ${
+                              m.net > 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : m.net < 0
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {m.net > 0
+                              ? `+₹${m.net.toLocaleString()}`
+                              : m.net < 0
+                              ? `-₹${Math.abs(m.net).toLocaleString()}`
+                              : '₹0'}
+                          </div>
+                          <span className="text-[10px] font-semibold text-[var(--on-surface-variant)]">
+                            {m.net > 0 ? 'Gets back' : m.net < 0 ? 'Owes pool' : 'Settled'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 hero-accent-card rounded-2xl p-5 shadow-xl flex flex-col justify-between gap-4 relative overflow-hidden">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-teal-100 text-xs font-bold uppercase tracking-wider">
+                        <span className="material-symbols-outlined text-[16px]">account_balance_wallet</span>
+                        <span>Confirmed Pool</span>
+                      </div>
+                      <span className="bg-white/15 text-white px-2.5 py-0.5 rounded-full text-[10px] font-bold border border-white/25">
+                        {isGroupExpenseApproved ? 'All Approved' : '1 Pending Vote'}
+                      </span>
+                    </div>
+
+                    <div className="pt-4">
+                      <div className="text-[11px] uppercase tracking-wider text-teal-100/85 font-semibold">
+                        Approved Group Spend
+                      </div>
+                      <div className="font-numeric-ticker text-4xl sm:text-5xl font-extrabold text-white tracking-tight mt-1">
+                        ₹{confirmedTotal.toLocaleString()}
+                      </div>
+                      <div className="text-xs text-teal-100/90 mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-numeric-ticker">
+                        <span>
+                          Fair share: <strong className="text-white">₹{fairShare.toLocaleString()}</strong>/ea
+                        </span>
+                        <span>
+                          Pending:{' '}
+                          <strong className="text-white">
+                            {isGroupExpenseApproved ? '₹0' : '₹4,000'}
+                          </strong>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-black/25 rounded-xl p-3 border border-white/15 flex items-center justify-between text-xs gap-2">
+                    <div>
+                      <div className="text-teal-100/80 text-[10px] uppercase font-semibold">
+                        Equalizer Transfers
+                      </div>
+                      <div className="font-numeric-ticker text-white font-bold mt-0.5">
+                        {transfers.length} minimum payments
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-white/15 text-white text-[11px] font-bold shrink-0">
+                      {isGroupExpenseApproved ? '1 saved!' : 'Live preview'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Consensus Expense Feed & Minimum-Transfer Equalizer */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-7 space-y-3">
+                  {/* Interactive Expense Card */}
+                  <div
+                    className={`p-4 sm:p-5 rounded-2xl bg-[var(--surface-container-lowest)] border transition-colors shadow-xs space-y-3.5 ${
+                      isGroupExpenseApproved
+                        ? 'border-emerald-500/40'
+                        : 'border-amber-500/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                          <span className="material-symbols-outlined text-[20px]">restaurant</span>
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                              Beachside Team Dinner
+                            </span>
+                            <Chip
+                              variant={isGroupExpenseApproved ? 'settled' : 'pending'}
+                              label={isGroupExpenseApproved ? 'Approved (2/2)' : 'Pending (1/2)'}
+                              size="sm"
+                            />
+                          </div>
+                          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                            Paid by Priya Sharma &bull; ₹1,000 each &bull; Equal 4-way split
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0">
+                        <div className="font-numeric-ticker font-extrabold text-lg text-[var(--on-surface)]">
+                          ₹4,000
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsGroupReceiptOpen((open) => !open)}
+                          className="mt-1 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--surface-container)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 text-[11px] font-semibold text-[var(--primary)] cursor-pointer transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">photo_library</span>
+                          <span>Receipt photo</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {isGroupReceiptOpen && (
+                      <div className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-dashed border-[var(--outline-variant)]/45 text-xs space-y-2 animate-fadeIn">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">
+                              receipt_long
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-[var(--on-surface)] truncate">
+                              dinner-receipt.jpg
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setIsGroupReceiptOpen(false)}
+                            aria-label="Close receipt preview"
+                            className="text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] cursor-pointer p-0.5"
+                          >
+                            <span className="material-symbols-outlined text-[16px]">close</span>
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] font-mono text-[var(--on-surface-variant)] pt-1 border-t border-[var(--outline-variant)]/20">
+                          <span>Merchant: Coastal Grill</span>
+                          <span className="text-right">Uploaded: Priya</span>
+                          <span>Subtotal: ₹3,810</span>
+                          <span className="text-right font-bold text-[var(--on-surface)]">Total: ₹4,000</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* >50% Consensus Progress Bar */}
+                    <div className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-[var(--on-surface)] flex items-center gap-1.5">
+                          <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
+                            how_to_vote
+                          </span>
+                          <span>2 of 3 teammates (&gt;50%) required</span>
+                        </span>
+                        <span className="font-mono font-bold tabular-nums text-[var(--on-surface)]">
+                          {approvalCount}/2 approved
+                        </span>
+                      </div>
+
+                      <div className="w-full h-2.5 rounded-full bg-[var(--surface-container-high)] overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            isGroupExpenseApproved ? 'bg-emerald-500' : 'bg-amber-500'
+                          }`}
+                          style={{ width: `${(approvalCount / 2) * 100}%` }}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold">
+                          <span className="material-symbols-outlined text-[13px]">check</span>
+                          <span>Rohan Verma</span>
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold transition-colors ${
+                            isGroupExpenseApproved
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-[13px]">
+                            {isGroupExpenseApproved ? 'check' : 'schedule'}
+                          </span>
+                          <span>Aarav Mehta (You)</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] font-medium">
+                          <span>Neha Kapoor &bull; optional</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span className="text-xs text-[var(--on-surface-variant)]">
+                        {isGroupExpenseApproved
+                          ? 'Majority reached — equalizer updated live!'
+                          : 'Click Approve to cast the deciding vote.'}
+                      </span>
+
+                      {isGroupExpenseApproved ? (
+                        <button
+                          type="button"
+                          onClick={() => setIsGroupExpenseApproved(false)}
+                          className="px-4 min-h-[44px] rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-low)] text-[var(--on-surface)] font-bold text-xs hover:bg-[var(--surface-container)] transition-colors flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">restart_alt</span>
+                          <span>Reset</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setIsGroupExpenseApproved(true)}
+                          className="px-5 min-h-[44px] rounded-xl bg-[var(--primary)] text-[var(--on-primary)] font-bold text-xs hover:opacity-90 active:scale-95 transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span className="material-symbols-outlined text-[16px]">done_all</span>
+                          <span>Approve</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Baseline Approved Expense */}
+                  <div className="p-4 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-teal-500/15 text-teal-600 dark:text-teal-400 flex items-center justify-center shrink-0">
+                        <span className="material-symbols-outlined text-[19px]">villa</span>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-heading font-bold text-xs text-[var(--on-surface)]">
+                            Beachfront Villa Booking
+                          </span>
+                          <Chip variant="settled" label="Approved (3/3)" size="sm" />
+                        </div>
+                        <div className="text-[11px] text-[var(--on-surface-variant)] mt-0.5 flex items-center gap-1.5">
+                          <span>Paid by Aarav Mehta</span>
+                          <span>&bull;</span>
+                          <span className="inline-flex items-center gap-0.5 text-[var(--primary)] font-medium">
+                            <span className="material-symbols-outlined text-[13px]">attach_file</span>
+                            <span>villa-invoice.pdf</span>
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="font-numeric-ticker font-bold text-sm text-[var(--on-surface)] shrink-0">
+                      ₹12,000
+                    </div>
+                  </div>
+                </div>
+
+                {/* Who Pays Whom Equalizer */}
+                <div className="lg:col-span-5 rounded-2xl p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-xs flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                          Who Pays Whom Equalizer
+                        </div>
+                        <p className="text-[11px] text-[var(--on-surface-variant)]">
+                          Auto-minimized settlement plan
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold tabular-nums bg-[var(--surface-container)] text-[var(--primary)] border border-[var(--outline-variant)]/30">
+                        {transfers.length} transfers
+                      </span>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {transfers.map((tr) => (
+                        <div
+                          key={`${tr.from}-${tr.to}`}
+                          className="p-3 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/25 flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Avatar name={tr.from} size="xs" />
+                            <div className="min-w-0 text-xs">
+                              <span className="font-bold text-[var(--on-surface)] truncate block sm:inline">
+                                {tr.from.split(' ')[0]}
+                              </span>
+                              <span className="material-symbols-outlined text-[14px] text-[var(--on-surface-variant)] mx-1 align-middle">
+                                arrow_forward
+                              </span>
+                              <span className="font-semibold text-[var(--on-surface-variant)]">
+                                {tr.to.split(' ')[0]}
+                              </span>
+                            </div>
+                          </div>
+                          <span className="font-numeric-ticker font-extrabold text-sm text-[var(--primary)] shrink-0">
+                            ₹{tr.amount.toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+
+                      {isGroupExpenseApproved && (
+                        <div className="p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/30 flex items-center justify-between gap-2 animate-fadeIn">
+                          <div className="flex items-center gap-2 min-w-0 text-xs text-emerald-700 dark:text-emerald-300 font-semibold">
+                            <span className="material-symbols-outlined text-[16px] shrink-0">verified</span>
+                            <span className="truncate">Priya is settled (₹0 owed)</span>
+                          </div>
+                          <span className="font-mono text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300 shrink-0">
+                            Eliminated
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="pt-3 border-t border-[var(--outline-variant)]/20 text-[11px] text-[var(--on-surface-variant)] flex items-start gap-1.5 leading-relaxed">
+                    <span className="material-symbols-outlined text-[15px] text-[var(--primary)] shrink-0 mt-0.5">
+                      auto_fix_high
+                    </span>
+                    <span>
+                      {isGroupExpenseApproved
+                        ? 'Approving Priya’s ₹4,000 dinner cancelled her villa share — cutting 3 transfers down to 2.'
+                        : 'Pending expenses wait outside the equalizer until >50% of teammates approve.'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* TAB 7: ANALYTICS */}
         {activeTab === 'analytics' && (

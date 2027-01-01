@@ -65,6 +65,22 @@ export function TopBar({
         icon: 'shield_person',
       };
     }
+    if (pathname?.startsWith('/groups/detail')) {
+      return {
+        heading: 'Group Details',
+        mobileHeading: 'Group Details',
+        subtitle: 'Shared expenses, consensus approvals & simplified settlements',
+        icon: 'groups',
+      };
+    }
+    if (pathname?.startsWith('/groups')) {
+      return {
+        heading: 'Groups & Projects',
+        mobileHeading: 'Groups',
+        subtitle: 'Collaborative ledgers, consensus voting & settle-up equalizer',
+        icon: 'groups',
+      };
+    }
     if (pathname?.startsWith('/directory/detail')) {
       return {
         heading: 'Friend Ledger & Settle',
@@ -115,6 +131,10 @@ export function TopBar({
 
   const isDashRoute = !pathname || pathname === '/dash';
   const isPersonDetailRoute = Boolean(pathname?.startsWith('/directory/detail'));
+  const isGroupDetailRoute = Boolean(pathname?.startsWith('/groups/detail'));
+  const isGroupsRoute = Boolean(
+    pathname === '/groups' || pathname?.startsWith('/groups/')
+  );
 
   // Close dropdown on outside click or escape, lock scroll for mobile bottom sheet
   useEffect(() => {
@@ -194,6 +214,20 @@ export function TopBar({
                   </span>
                 )}
               </>
+            ) : isGroupDetailRoute ? (
+              <div className="flex items-center gap-1 min-w-0">
+                <Link
+                  href="/groups"
+                  aria-label="Back to Groups"
+                  onClick={() => triggerHaptic('light')}
+                  className="w-11 h-11 -ml-2 rounded-xl flex items-center justify-center text-[var(--on-surface)] hover:bg-[var(--surface-container-high)]/60 active:scale-95 transition-all shrink-0 native-tap"
+                >
+                  <span className="material-symbols-outlined text-[22px]">arrow_back</span>
+                </Link>
+                <span className="font-heading text-base font-bold text-[var(--on-surface)] truncate">
+                  Group Details
+                </span>
+              </div>
             ) : isPersonDetailRoute ? (
               <div className="flex items-center gap-1 min-w-0">
                 <Link
@@ -223,6 +257,27 @@ export function TopBar({
           </div>
 
           <div className="flex items-center shrink-0">
+            {!inAdminMode && (
+              <Link
+                href="/groups"
+                onClick={() => triggerHaptic('light')}
+                aria-label="Groups & Projects"
+                title="Groups & Projects"
+                aria-current={isGroupsRoute ? 'page' : undefined}
+                className={`w-11 h-11 rounded-xl flex items-center justify-center transition-colors shrink-0 active:scale-95 native-tap ${
+                  isGroupsRoute
+                    ? 'text-[var(--primary)] bg-[var(--primary)]/12'
+                    : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] hover:bg-[var(--surface-container-high)]/60'
+                }`}
+              >
+                <span
+                  className="material-symbols-outlined text-[21px]"
+                  style={isGroupsRoute ? { fontVariationSettings: "'FILL' 1" } : undefined}
+                >
+                  groups
+                </span>
+              </Link>
+            )}
             <NotificationCenter />
             <ThemeToggle compact />
             <button

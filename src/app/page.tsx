@@ -74,8 +74,8 @@ export default function LandingPage() {
                 <span>Both Sides Confirm</span>
               </div>
               <div className="flex items-center justify-center gap-2">
-                <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">call_split</span>
-                <span>Group Bill Splitting</span>
+                <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">groups</span>
+                <span>Groups &amp; Bill Splitting</span>
               </div>
               <div className="flex items-center justify-center gap-2">
                 <span className="material-symbols-outlined text-[18px] text-teal-500">qr_code_2</span>
@@ -191,6 +191,43 @@ export default function LandingPage() {
                 </div>
               ))}
             </div>
+
+            {/* Highlighted New Capabilities */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mt-5">
+              <div className="p-6 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--primary)]/35 space-y-3 shadow-xs hover:border-[var(--primary)]/55 transition-colors">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="w-10 h-10 rounded-xl border bg-[var(--primary)]/12 text-[var(--primary)] border-[var(--primary)]/25 flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[22px]">groups</span>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/25">
+                    New
+                  </span>
+                </div>
+                <h3 className="font-heading text-base font-bold text-[var(--on-surface)]">
+                  Collaborative Groups &amp; Projects
+                </h3>
+                <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+                  Run trips, flats, or team projects together. Attach receipt photos, require &gt;50% teammate approval (at least 2 of 3+), and auto-calculate the fewest &ldquo;who pays whom&rdquo; settlements.
+                </p>
+              </div>
+
+              <div className="p-6 rounded-2xl bg-[var(--surface-container-lowest)] border border-emerald-500/35 space-y-3 shadow-xs hover:border-emerald-500/55 transition-colors">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="w-10 h-10 rounded-xl border bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/25 flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[22px]">edit_note</span>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                    New
+                  </span>
+                </div>
+                <h3 className="font-heading text-base font-bold text-[var(--on-surface)]">
+                  Counterparty Edit Suggestions
+                </h3>
+                <p className="text-sm text-[var(--on-surface-variant)] leading-relaxed">
+                  Spot a typo in a pending transaction amount or date? Suggest an edit instead of declining—the owner gets notified and approves with one tap before final acceptance.
+                </p>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -199,21 +236,21 @@ export default function LandingPage() {
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div className="text-center max-w-3xl mx-auto mb-12">
               <p className="text-xs font-bold text-[var(--primary)] uppercase tracking-wider mb-2">
-                Two Ways People Share Money
+                Three Ways People Share Money
               </p>
               <h2 className="font-heading text-2xl sm:text-3xl md:text-4xl font-extrabold text-[var(--on-surface)] tracking-tight">
                 More than splitting the dinner bill.
               </h2>
               <p className="mt-3 text-sm sm:text-base text-[var(--on-surface-variant)]">
-                Handle casual group expenses today and formal personal loans whenever terms, repayments, or interest matter.
+                Handle casual splits, multi-person trips and projects, or personal loans with agreed terms and interest.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 max-w-5xl mx-auto">
-              <div className="p-6 sm:p-8 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 max-w-6xl mx-auto">
+              <div className="p-6 sm:p-7 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 space-y-4">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-700 dark:text-amber-400 border border-amber-500/30">
                   <span className="material-symbols-outlined text-[15px]">call_split</span>
-                  <span>Group Expenses &amp; Trips</span>
+                  <span>Quick Bill Splits</span>
                 </div>
                 <h3 className="font-heading text-xl font-bold text-[var(--on-surface)]">
                   Split dinners, rent, and shared bills
@@ -236,18 +273,44 @@ export default function LandingPage() {
                 </div>
               </div>
 
-              <div className="p-6 sm:p-8 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--primary)]/35 space-y-4 shadow-xs">
+              <div className="p-6 sm:p-7 rounded-2xl bg-[var(--surface-container-low)] border border-emerald-500/35 space-y-4 shadow-xs">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                  <span className="material-symbols-outlined text-[15px]">groups</span>
+                  <span>Groups &amp; Projects</span>
+                </div>
+                <h3 className="font-heading text-xl font-bold text-[var(--on-surface)]">
+                  Shared trips with majority consensus
+                </h3>
+                <ul className="space-y-2.5 text-sm text-[var(--on-surface-variant)]">
+                  <li className="flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[18px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Attach receipt photos and require &gt;50% teammate approval (at least 2 of 3+).</span>
+                  </li>
+                  <li className="flex items-start gap-2.5">
+                    <span className="material-symbols-outlined text-[18px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
+                    <span>Auto-calculate the fewest &ldquo;who pays whom&rdquo; transfers to settle the whole group.</span>
+                  </li>
+                </ul>
+                <div className="pt-2">
+                  <a href="#screenshots-groups" className="text-sm font-bold text-[var(--primary)] hover:underline inline-flex items-center gap-1 min-h-[44px]">
+                    <span>Try the Groups demo</span>
+                    <span className="material-symbols-outlined text-[16px]">arrow_forward</span>
+                  </a>
+                </div>
+              </div>
+
+              <div className="p-6 sm:p-7 rounded-2xl bg-[var(--surface-container-low)] border border-[var(--primary)]/35 space-y-4 shadow-xs">
                 <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-[var(--primary)]/12 text-[var(--primary)] border border-[var(--primary)]/30">
                   <span className="material-symbols-outlined text-[15px]">handshake</span>
                   <span>Personal Loans &amp; Agreements</span>
                 </div>
                 <h3 className="font-heading text-xl font-bold text-[var(--on-surface)]">
-                  Confirm terms, APR, and every repayment
+                  Confirm terms, edits, and every repayment
                 </h3>
                 <ul className="space-y-2.5 text-sm text-[var(--on-surface-variant)]">
                   <li className="flex items-start gap-2.5">
                     <span className="material-symbols-outlined text-[18px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
-                    <span>Both lender and borrower review and confirm terms before a loan becomes active.</span>
+                    <span>Suggest edits to an amount or date—the owner approves with one tap before acceptance.</span>
                   </li>
                   <li className="flex items-start gap-2.5">
                     <span className="material-symbols-outlined text-[18px] text-emerald-500 shrink-0 mt-0.5">check_circle</span>
@@ -276,7 +339,7 @@ export default function LandingPage() {
                 Try DebtSync right in your browser.
               </h2>
               <p className="mt-3 text-sm sm:text-base text-[var(--on-surface-variant)]">
-                Switch tabs, adjust split totals, test reminders, and verify receipts—no signup required.
+                Switch tabs, approve group expenses, adjust split totals, and verify receipts—no signup required.
               </p>
             </div>
 
@@ -305,8 +368,8 @@ export default function LandingPage() {
                 },
                 {
                   step: '02',
-                  title: 'Friends Confirm Terms',
-                  desc: 'They get an instant email or link to review the exact details and accept—so nobody is surprised later.',
+                  title: 'Friends Confirm (or Suggest Edits)',
+                  desc: 'They review the exact amount, date, or receipt—if something looks off, they suggest a quick edit for one-tap owner approval before accepting.',
                 },
                 {
                   step: '03',

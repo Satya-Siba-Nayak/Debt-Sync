@@ -7,6 +7,7 @@ import { BottomNav } from './BottomNav';
 import { RecordDebtModal, type PersonOption } from '../debts/RecordDebtModal';
 import { SplitBillModal } from '../debts/SplitBillModal';
 import { AddPersonModal } from '../directory/AddPersonModal';
+import { CreateGroupModal } from '../groups/CreateGroupModal';
 import { BugReportModal, ReportCategory } from '../feedback/BugReportModal';
 import { PWAInstallPrompt } from '../ui/PWAInstallPrompt';
 import { createClient } from '@/lib/supabase/client';
@@ -53,14 +54,15 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
   const [isSplitModalOpen, setIsSplitModalOpen] = useState(false);
   const [isAddPersonOpen, setIsAddPersonOpen] = useState(false);
+  const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
   const [isBugReportOpen, setIsBugReportOpen] = useState(false);
   const [bugReportParams, setBugReportParams] = useState<{
     error?: string | null;
     category?: ReportCategory;
   } | null>(null);
   const [recordModalParams, setRecordModalParams] = useState<RecordModalParams | null>(null);
-  // Instant frame-0 hydration from local cache
-  const [userProfile, setUserProfile] = useState<CachedProfile | null>(() => getCachedUserProfile());
+  // Hydrate profile after mount to avoid React #418 SSR/client hydration mismatches
+  const [userProfile, setUserProfile] = useState<CachedProfile | null>(null);
   const supabase = createClient();
   const router = useRouter();
 
@@ -168,19 +170,29 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       setRecordModalParams(custom.detail || null);
       setIsSplitModalOpen(false);
       setIsAddPersonOpen(false);
+      setIsCreateGroupOpen(false);
       setIsRecordModalOpen(true);
     };
 
     const handleOpenSplitModal = () => {
       setIsRecordModalOpen(false);
       setIsAddPersonOpen(false);
+      setIsCreateGroupOpen(false);
       setIsSplitModalOpen(true);
     };
 
     const handleOpenAddPerson = () => {
       setIsRecordModalOpen(false);
       setIsSplitModalOpen(false);
+      setIsCreateGroupOpen(false);
       setIsAddPersonOpen(true);
+    };
+
+    const handleOpenCreateGroup = () => {
+      setIsRecordModalOpen(false);
+      setIsSplitModalOpen(false);
+      setIsAddPersonOpen(false);
+      setIsCreateGroupOpen(true);
     };
 
     const handleOpenBugReport = (e: Event) => {
@@ -192,12 +204,14 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     window.addEventListener('debtsync:open_record_modal', handleOpenRecordModal);
     window.addEventListener('debtsync:open_split_modal', handleOpenSplitModal);
     window.addEventListener('debtsync:open_add_person', handleOpenAddPerson);
+    window.addEventListener('debtsync:open_create_group', handleOpenCreateGroup);
     window.addEventListener('debtsync:open_bug_report', handleOpenBugReport);
 
     return () => {
       window.removeEventListener('debtsync:open_record_modal', handleOpenRecordModal);
       window.removeEventListener('debtsync:open_split_modal', handleOpenSplitModal);
       window.removeEventListener('debtsync:open_add_person', handleOpenAddPerson);
+      window.removeEventListener('debtsync:open_create_group', handleOpenCreateGroup);
       window.removeEventListener('debtsync:open_bug_report', handleOpenBugReport);
     };
   }, []);
@@ -219,11 +233,13 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Discard stale profile cache if it belongs to another user on this device
+      // Discard stale profile cache if it belongs to another user on this device; hydrate matching cache immediately
       const cached = getCachedUserProfile();
       if (cached && cached.id !== user.id) {
         clearAuthSessionData();
         setUserProfile({ id: user.id, email: user.email, is_admin: false });
+      } else if (cached && cached.id === user.id) {
+        setUserProfile(cached);
       }
 
       let profile: {
@@ -422,6 +438,16 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         onClose={() => setIsAddPersonOpen(false)}
         onPersonAdded={() => {
           window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+        }}
+      />
+
+      {/* Global Create Group / Project Modal */}
+      <CreateGroupModal
+        isOpen={isCreateGroupOpen}
+        onClose={() => setIsCreateGroupOpen(false)}
+        onCreated={(groupId) => {
+          window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+          router.push(`/groups/detail?id=${encodeURIComponent(groupId)}`);
         }}
       />
 

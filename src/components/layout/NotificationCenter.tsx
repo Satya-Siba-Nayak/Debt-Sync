@@ -27,6 +27,14 @@ import {
   getCleanDebtNotes,
   buildDebtNotesWithMetadata,
 } from '@/lib/utils/split-bills';
+import {
+  fetchPendingSuggestionsForDebts,
+  respondToDebtEditSuggestion,
+  isMissingMigrationError,
+} from '@/lib/utils/debt-edit-suggestions';
+import { getSuggestionDiffsFromRecord } from '@/components/debts/SuggestDebtEditModal';
+import { useViewMode } from '@/lib/hooks/useViewMode';
+import type { Debt, DebtEditSuggestion, GroupCategory } from '@/lib/types/database';
 
 interface IncomingDebtRequest {
   id: string;
@@ -95,6 +103,28 @@ interface GlobalShareAlert {
   };
 }
 
+interface IncomingEditSuggestion {
+  suggestion: DebtEditSuggestion;
+  debt: Debt;
+  suggester: {
+    id: string;
+    full_name: string;
+    email: string;
+    avatar_url: string | null;
+  };
+}
+
+interface PendingGroupVote {
+  expenseId: string;
+  groupId: string;
+  groupName: string;
+  groupCategory: GroupCategory;
+  title: string;
+  amount: number;
+  currency: string;
+  createdAt: string;
+}
+
 interface RawProfileJoin {
   id?: string | null;
   full_name?: string | null;
@@ -155,6 +185,50 @@ interface RawSharedDebtRow {
   borrower?: RawProfileJoin | RawProfileJoin[] | null;
 }
 
+interface RawOwnerPendingDebtRow {
+  id: string;
+  created_by: string | null;
+  lender_id: string;
+  borrower_id: string;
+  principal: number | string;
+  currency: string;
+  interest_type: 'none' | 'simple' | 'compound';
+  interest_rate: number | null;
+  compound_freq: 'daily' | 'weekly' | 'monthly' | 'yearly' | null;
+  status: Debt['status'];
+  notes: string | null;
+  due_date?: string | null;
+  accepted_at: string | null;
+  created_at: string;
+  settled_at: string | null;
+  lender?: RawProfileJoin | RawProfileJoin[] | null;
+  borrower?: RawProfileJoin | RawProfileJoin[] | null;
+}
+
+interface RawGroupMembershipRow {
+  group_id: string;
+}
+
+interface RawGroupMetaRow {
+  id: string;
+  name: string;
+  category: GroupCategory;
+}
+
+interface RawPendingGroupExpenseRow {
+  id: string;
+  group_id: string;
+  paid_by: string;
+  title: string;
+  amount: number | string;
+  currency: string;
+  created_at: string;
+}
+
+interface RawGroupVoteRow {
+  expense_id: string;
+}
+
 interface RealtimeChangePayload {
   eventType?: string;
   new?: Record<string, unknown> | null;
@@ -179,6 +253,8 @@ interface SharedNotificationState {
   contactRequests: IncomingContactRequest[];
   pendingRepayments: PendingRepayment[];
   globalShareAlerts: GlobalShareAlert[];
+  editSuggestions: IncomingEditSuggestion[];
+  pendingGroupVotes: PendingGroupVote[];
   lastFetchedAt: number;
 }
 
@@ -189,6 +265,8 @@ let sharedState: SharedNotificationState = {
   contactRequests: [],
   pendingRepayments: [],
   globalShareAlerts: [],
+  editSuggestions: [],
+  pendingGroupVotes: [],
   lastFetchedAt: 0,
 };
 let inFlightPromise: Promise<SharedNotificationState | null> | null = null;
@@ -204,13 +282,16 @@ function broadcastSharedState(next: SharedNotificationState) {
 
 export function NotificationCenter() {
   const { toast } = useToast();
+  const { inAdminMode } = useViewMode(undefined);
   const [isOpen, setIsOpen] = useState(false);
   const [openAsSheet, setOpenAsSheet] = useState(false);
-  const [activeTab, setActiveTab] = useState<'all' | 'debts' | 'contacts' | 'repayments'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'debts' | 'contacts' | 'repayments' | 'groups'>('all');
   const [debtRequests, setDebtRequests] = useState<IncomingDebtRequest[]>(() => sharedState.debtRequests);
   const [contactRequests, setContactRequests] = useState<IncomingContactRequest[]>(() => sharedState.contactRequests);
   const [pendingRepayments, setPendingRepayments] = useState<PendingRepayment[]>(() => sharedState.pendingRepayments);
   const [globalShareAlerts, setGlobalShareAlerts] = useState<GlobalShareAlert[]>(() => sharedState.globalShareAlerts);
+  const [editSuggestions, setEditSuggestions] = useState<IncomingEditSuggestion[]>(() => sharedState.editSuggestions);
+  const [pendingGroupVotes, setPendingGroupVotes] = useState<PendingGroupVote[]>(() => sharedState.pendingGroupVotes);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const webPermission = useSyncExternalStore<'default' | 'granted' | 'denied' | 'unsupported'>(
     subscribeNotificationPermission,
@@ -268,7 +349,7 @@ export function NotificationCenter() {
         if (!user) return null;
         cachedRealtimeUserId = user.id;
 
-        const [debtsRes, contactReqsRes, myLentDebtsRes, sharedDebtsRes] = await Promise.all([
+        const [debtsRes, contactReqsRes, myLentDebtsRes, sharedDebtsRes, ownerPendingDebtsRes, groupMembershipsRes] = await Promise.all([
           supabase
             .from('debts')
             .select(`
@@ -309,6 +390,29 @@ export function NotificationCenter() {
             .neq('status', 'declined')
             .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
             .like('notes', '%[SHARE:%'),
+
+          supabase
+            .from('debts')
+            .select(`
+              id, created_by, lender_id, borrower_id, principal, currency,
+              interest_type, interest_rate, compound_freq, status, notes, due_date,
+              accepted_at, created_at, settled_at,
+              lender:profiles!debts_lender_id_fkey(id, full_name, email, avatar_url),
+              borrower:profiles!debts_borrower_id_fkey(id, full_name, email, avatar_url)
+            `)
+            .eq('status', 'pending')
+            .eq('created_by', user.id)
+            .order('created_at', { ascending: false })
+            .then((res: { data: unknown[] | null }) => res, () => ({ data: null })),
+
+          supabase
+            .from('group_members')
+            .select('group_id')
+            .eq('user_id', user.id)
+            .then(
+              (res: { data: unknown[] | null; error: unknown }) => res,
+              (err: unknown) => ({ data: null, error: err })
+            ),
         ]);
 
         // 1. Debt requests
@@ -450,11 +554,131 @@ export function NotificationCenter() {
           }
         }
 
+        // 5. Pending counterparty edit suggestions on owner's pending debts (graceful if migration 033 missing)
+        let formattedEditSuggestions: IncomingEditSuggestion[] = [];
+        const ownerPendingRows = (ownerPendingDebtsRes?.data as RawOwnerPendingDebtRow[] | null) || [];
+        if (ownerPendingRows.length > 0) {
+          const ownerDebtMap = new Map<string, RawOwnerPendingDebtRow>();
+          for (const row of ownerPendingRows) {
+            ownerDebtMap.set(row.id, row);
+          }
+          const sugRes = await fetchPendingSuggestionsForDebts(
+            ownerPendingRows.map((r) => r.id),
+            supabase
+          );
+          if (!sugRes.migrationMissing) {
+            formattedEditSuggestions = Object.values(sugRes.suggestionsByDebt)
+              .map((sug) => {
+                const rawDebt = ownerDebtMap.get(sug.debt_id);
+                if (!rawDebt) return null;
+                const lenderProf = unwrapProfile(rawDebt.lender);
+                const borrowerProf = unwrapProfile(rawDebt.borrower);
+                const suggesterProf =
+                  sug.suggested_by === rawDebt.lender_id ? lenderProf : borrowerProf;
+                const debtObj: Debt = {
+                  id: rawDebt.id,
+                  created_by: rawDebt.created_by,
+                  lender_id: rawDebt.lender_id,
+                  borrower_id: rawDebt.borrower_id,
+                  principal: Number(rawDebt.principal) || 0,
+                  currency: (rawDebt.currency || 'inr').toLowerCase(),
+                  interest_type: rawDebt.interest_type || 'none',
+                  interest_rate: rawDebt.interest_rate,
+                  compound_freq: rawDebt.compound_freq,
+                  status: rawDebt.status,
+                  notes: rawDebt.notes,
+                  due_date: rawDebt.due_date || null,
+                  accepted_at: rawDebt.accepted_at,
+                  created_at: rawDebt.created_at,
+                  settled_at: rawDebt.settled_at,
+                };
+                return {
+                  suggestion: sug,
+                  debt: debtObj,
+                  suggester: {
+                    id: suggesterProf?.id || sug.suggested_by,
+                    full_name: suggesterProf?.full_name || suggesterProf?.email || 'Counterparty',
+                    email: suggesterProf?.email || '',
+                    avatar_url: suggesterProf?.avatar_url || null,
+                  },
+                };
+              })
+              .filter((item): item is IncomingEditSuggestion => item !== null)
+              .sort(
+                (a, b) =>
+                  new Date(b.suggestion.created_at).getTime() -
+                  new Date(a.suggestion.created_at).getTime()
+              );
+          }
+        }
+
+        // 6. Pending group expenses needing the current user's vote (graceful if migration 033 missing)
+        let formattedGroupVotes: PendingGroupVote[] = [];
+        const membershipRows =
+          groupMembershipsRes && !groupMembershipsRes.error
+            ? ((groupMembershipsRes.data as RawGroupMembershipRow[] | null) || [])
+            : [];
+        const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
+        if (myGroupIds.length > 0 && (!groupMembershipsRes?.error || !isMissingMigrationError(groupMembershipsRes.error))) {
+          try {
+            const [groupsRes, expensesRes, myVotesRes] = await Promise.all([
+              supabase
+                .from('groups')
+                .select('id, name, category')
+                .in('id', myGroupIds)
+                .eq('is_archived', false),
+              supabase
+                .from('group_expenses')
+                .select('id, group_id, paid_by, title, amount, currency, created_at')
+                .in('group_id', myGroupIds)
+                .eq('status', 'pending')
+                .neq('paid_by', user.id)
+                .order('created_at', { ascending: false }),
+              supabase
+                .from('group_expense_votes')
+                .select('expense_id')
+                .in('group_id', myGroupIds)
+                .eq('voter_id', user.id),
+            ]);
+
+            if (
+              !isMissingMigrationError(groupsRes.error) &&
+              !isMissingMigrationError(expensesRes.error) &&
+              !isMissingMigrationError(myVotesRes.error)
+            ) {
+              const groupMap = new Map<string, RawGroupMetaRow>();
+              for (const g of (groupsRes.data as RawGroupMetaRow[] | null) || []) {
+                groupMap.set(g.id, g);
+              }
+              const votedExpenseIds = new Set(
+                ((myVotesRes.data as RawGroupVoteRow[] | null) || []).map((v) => v.expense_id)
+              );
+              formattedGroupVotes = ((expensesRes.data as RawPendingGroupExpenseRow[] | null) || [])
+                .filter((exp) => groupMap.has(exp.group_id) && !votedExpenseIds.has(exp.id))
+                .map((exp) => {
+                  const groupMeta = groupMap.get(exp.group_id);
+                  return {
+                    expenseId: exp.id,
+                    groupId: exp.group_id,
+                    groupName: groupMeta?.name || 'Group',
+                    groupCategory: groupMeta?.category || 'other',
+                    title: exp.title,
+                    amount: Number(exp.amount) || 0,
+                    currency: (exp.currency || 'inr').toLowerCase(),
+                    createdAt: exp.created_at,
+                  };
+                });
+            }
+          } catch {}
+        }
+
         const nextState: SharedNotificationState = {
           debtRequests: formattedDebts,
           contactRequests: formattedContacts,
           pendingRepayments: formattedPayments,
           globalShareAlerts: alerts,
+          editSuggestions: formattedEditSuggestions,
+          pendingGroupVotes: formattedGroupVotes,
           lastFetchedAt: Date.now(),
         };
         broadcastSharedState(nextState);
@@ -476,6 +700,8 @@ export function NotificationCenter() {
       setContactRequests(next.contactRequests);
       setPendingRepayments(next.pendingRepayments);
       setGlobalShareAlerts(next.globalShareAlerts);
+      setEditSuggestions(next.editSuggestions);
+      setPendingGroupVotes(next.pendingGroupVotes);
     };
     stateSubscribers.add(syncState);
 
@@ -536,6 +762,15 @@ export function NotificationCenter() {
             });
           }
         })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'debt_edit_suggestions' }, () => {
+          void fetchNotifications(true);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'group_expenses' }, () => {
+          void fetchNotifications(true);
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'group_expense_votes' }, () => {
+          void fetchNotifications(true);
+        })
         .subscribe();
     }
 
@@ -593,6 +828,34 @@ export function NotificationCenter() {
     } catch (err) {
       console.error('Error responding to debt:', err);
       toast.error('Could not update agreement status.');
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  const handleRespondEditSuggestion = async (
+    suggestionId: string,
+    decision: 'accepted' | 'rejected'
+  ) => {
+    setActionLoadingId(`sug-${suggestionId}`);
+    try {
+      const res = await respondToDebtEditSuggestion(suggestionId, decision, supabase);
+      if (!res.success) {
+        triggerHaptic('error');
+        toast.error(res.error || 'Could not process edit suggestion.');
+        return;
+      }
+      triggerHaptic(decision === 'accepted' ? 'success' : 'light');
+      toast.success(
+        decision === 'accepted' ? 'Suggested edit applied!' : 'Suggested edit declined.'
+      );
+      invalidateLedgerCache();
+      window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+      await fetchNotifications(true);
+    } catch (err) {
+      triggerHaptic('error');
+      console.error('Error responding to edit suggestion:', err);
+      toast.error('Could not process edit suggestion.');
     } finally {
       setActionLoadingId(null);
     }
@@ -952,11 +1215,16 @@ export function NotificationCenter() {
     }
   };
 
+  const visibleEditSuggestions = inAdminMode ? [] : editSuggestions;
+  const visibleGroupVotes = inAdminMode ? [] : pendingGroupVotes;
+
   const totalNotifications =
     debtRequests.length +
     contactRequests.length +
     groupedPendingRepayments.length +
-    globalShareAlerts.length;
+    globalShareAlerts.length +
+    visibleEditSuggestions.length +
+    visibleGroupVotes.length;
 
   const panelContent = (
     <div
@@ -1010,9 +1278,16 @@ export function NotificationCenter() {
           >
             {[
               { id: 'all' as const, label: 'All', count: totalNotifications },
-              { id: 'debts' as const, label: 'Loans', count: debtRequests.length + globalShareAlerts.length },
+              {
+                id: 'debts' as const,
+                label: 'Loans',
+                count: debtRequests.length + globalShareAlerts.length + visibleEditSuggestions.length,
+              },
               { id: 'contacts' as const, label: 'Friends', count: contactRequests.length },
               { id: 'repayments' as const, label: 'Verify', count: groupedPendingRepayments.length },
+              ...(visibleGroupVotes.length > 0 || activeTab === 'groups'
+                ? [{ id: 'groups' as const, label: 'Groups', count: visibleGroupVotes.length }]
+                : []),
             ].map((tab) => {
               const selected = activeTab === tab.id;
               return (
@@ -1152,6 +1427,143 @@ export function NotificationCenter() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Counterparty Edit Suggestions (Owner Review) */}
+            {(activeTab === 'all' || activeTab === 'debts') && visibleEditSuggestions.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-[var(--primary)] px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px]">edit_note</span>
+                  <span>Edit Suggestions ({visibleEditSuggestions.length})</span>
+                </div>
+
+                {visibleEditSuggestions.map(({ suggestion, debt: sDebt, suggester }) => {
+                  const diffs = getSuggestionDiffsFromRecord(sDebt, suggestion);
+                  const loadingThis = actionLoadingId === `sug-${suggestion.id}`;
+                  return (
+                    <div
+                      key={`sug-${suggestion.id}`}
+                      className="p-3 rounded-xl bg-[var(--primary)]/8 border border-[var(--primary)]/25 space-y-2.5 shadow-2xs"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <Avatar
+                          src={suggester.avatar_url}
+                          name={suggester.full_name}
+                          size="sm"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-bold text-[var(--on-surface)] truncate">
+                              {suggester.full_name}
+                            </p>
+                            <Link
+                              href={`/transactions?debt=${sDebt.id}`}
+                              onClick={() => setIsOpen(false)}
+                              className="text-[11px] font-semibold text-[var(--primary)] hover:underline shrink-0"
+                            >
+                              View
+                            </Link>
+                          </div>
+                          <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                            Suggested term changes on your pending record
+                          </p>
+                          {diffs.length > 0 && (
+                            <div className="mt-1.5 space-y-1 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 p-2 text-[11px]">
+                              {diffs.slice(0, 3).map((diff) => (
+                                <div key={diff.field} className="flex items-baseline gap-1 flex-wrap">
+                                  <span className="font-semibold text-[var(--on-surface-variant)]">
+                                    {diff.label}:
+                                  </span>
+                                  <span className="line-through opacity-70 font-mono tabular-nums">
+                                    {diff.before}
+                                  </span>
+                                  <span className="text-[var(--primary)] font-bold font-mono tabular-nums">
+                                    → {diff.after}
+                                  </span>
+                                </div>
+                              ))}
+                              {diffs.length > 3 && (
+                                <span className="text-[10px] text-[var(--on-surface-variant)]">
+                                  +{diffs.length - 3} more change{diffs.length - 3 === 1 ? '' : 's'}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {suggestion.reason && (
+                            <p className="text-xs text-[var(--on-surface-variant)]/90 italic mt-1 line-clamp-2">
+                              &ldquo;{suggestion.reason}&rdquo;
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--primary)]/15">
+                        <button
+                          type="button"
+                          disabled={loadingThis}
+                          onClick={() => handleRespondEditSuggestion(suggestion.id, 'rejected')}
+                          className="px-3 min-h-[40px] rounded-xl border border-red-500/35 text-red-600 dark:text-red-400 text-xs font-bold hover:bg-red-500/10 transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loadingThis}
+                          onClick={() => handleRespondEditSuggestion(suggestion.id, 'accepted')}
+                          className="px-3.5 min-h-[40px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors shadow-xs disabled:opacity-50 cursor-pointer flex items-center gap-1"
+                        >
+                          <span className="material-symbols-outlined text-[15px]">check</span>
+                          <span>{loadingThis ? 'Applying...' : 'Accept'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Pending Group Expense Votes */}
+            {(activeTab === 'all' || activeTab === 'groups') && visibleGroupVotes.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="text-[11px] font-bold tracking-wide uppercase text-[var(--secondary)] px-1 flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[14px]">groups</span>
+                  <span>Group Votes Needed ({visibleGroupVotes.length})</span>
+                </div>
+
+                {visibleGroupVotes.map((item) => (
+                  <Link
+                    key={`gvote-${item.expenseId}`}
+                    href={`/groups/detail?id=${item.groupId}`}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setIsOpen(false);
+                    }}
+                    className="block p-3 rounded-xl bg-[var(--surface-container-low)] hover:bg-[var(--surface-container)] border border-[var(--secondary)]/25 space-y-2 shadow-2xs transition-colors"
+                  >
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="min-w-0 flex-1">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--secondary)]/12 text-[var(--secondary)] text-[10px] font-bold uppercase mb-1">
+                          <span className="material-symbols-outlined text-[12px]">how_to_vote</span>
+                          <span className="truncate max-w-[160px]">{item.groupName}</span>
+                        </span>
+                        <p className="text-xs font-bold text-[var(--on-surface)] truncate">
+                          {item.title}
+                        </p>
+                        <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                          Approve or reject{' '}
+                          <strong className="font-mono tabular-nums text-[var(--on-surface)]">
+                            {formatCurrency(item.amount, item.currency, { showDecimals: true })}
+                          </strong>
+                        </p>
+                      </div>
+                      <span className="min-h-[36px] px-2.5 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] text-[11px] font-bold flex items-center gap-1 shrink-0 self-center">
+                        <span>Vote</span>
+                        <span className="material-symbols-outlined text-[14px]">chevron_right</span>
+                      </span>
+                    </div>
+                  </Link>
+                ))}
               </div>
             )}
 

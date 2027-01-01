@@ -1548,14 +1548,22 @@ function ShareTransactionContent() {
             <div>
               Created:{' '}
               <strong className="font-mono tabular-nums text-[var(--on-surface)]">
-                {new Date(debt.created_at).toLocaleDateString()}
+                {new Date(debt.created_at).toLocaleDateString('en-IN', {
+                  day: 'numeric',
+                  month: 'short',
+                  year: 'numeric',
+                })}
               </strong>
             </div>
             {debt.due_date && (
               <div>
                 Due:{' '}
                 <strong className="font-mono tabular-nums text-[var(--on-surface)]">
-                  {new Date(debt.due_date).toLocaleDateString()}
+                  {new Date(debt.due_date).toLocaleDateString('en-IN', {
+                    day: 'numeric',
+                    month: 'short',
+                    year: 'numeric',
+                  })}
                 </strong>
               </div>
             )}

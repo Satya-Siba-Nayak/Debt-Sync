@@ -147,3 +147,107 @@ export type ActivityLogEntry = {
   details: Record<string, unknown>;
   created_at: string;
 };
+
+export type DebtEditSuggestionStatus = 'pending' | 'accepted' | 'rejected' | 'superseded';
+
+export type DebtEditSuggestion = {
+  id: string;
+  debt_id: string;
+  suggested_by: string;
+  proposed_principal: number;
+  proposed_currency: string;
+  proposed_interest_type: 'none' | 'simple' | 'compound';
+  proposed_interest_rate: number;
+  proposed_compound_freq: 'daily' | 'weekly' | 'monthly' | 'yearly' | null;
+  proposed_due_date: string | null;
+  proposed_notes: string | null;
+  reason: string | null;
+  status: DebtEditSuggestionStatus;
+  responded_by: string | null;
+  responded_at: string | null;
+  created_at: string;
+  suggester?: Profile;
+  responder?: Profile;
+};
+
+export type GroupCategory = 'project' | 'trip' | 'household' | 'event' | 'other';
+export type GroupMemberRole = 'admin' | 'member';
+export type GroupExpenseStatus = 'pending' | 'approved' | 'rejected';
+export type GroupVoteValue = 'approve' | 'reject';
+export type GroupSplitMode = 'equal_all' | 'equal_selected' | 'exact';
+
+export type Group = {
+  id: string;
+  name: string;
+  description: string | null;
+  category: GroupCategory;
+  currency: string;
+  invite_code: string;
+  created_by: string;
+  is_archived: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type GroupMember = {
+  id: string;
+  group_id: string;
+  user_id: string;
+  role: GroupMemberRole;
+  joined_at: string;
+  profile?: Profile;
+};
+
+export type GroupExpense = {
+  id: string;
+  group_id: string;
+  paid_by: string;
+  title: string;
+  amount: number;
+  currency: string;
+  category: string;
+  split_mode: GroupSplitMode;
+  split_shares: Record<string, number>;
+  expense_date: string;
+  notes: string | null;
+  receipt_urls: string[];
+  status: GroupExpenseStatus;
+  required_approvals: number;
+  approved_at: string | null;
+  rejected_at: string | null;
+  created_at: string;
+  updated_at: string;
+  payer?: Profile;
+  votes?: GroupExpenseVote[];
+};
+
+export type GroupExpenseVote = {
+  id: string;
+  expense_id: string;
+  group_id: string;
+  voter_id: string;
+  vote: GroupVoteValue;
+  comment: string | null;
+  created_at: string;
+  updated_at: string;
+  voter?: Profile;
+};
+
+export type GroupSettlement = {
+  id: string;
+  group_id: string;
+  from_user_id: string;
+  to_user_id: string;
+  amount: number;
+  currency: string;
+  reference_id: string | null;
+  receipt_url: string | null;
+  notes: string | null;
+  is_verified: boolean;
+  verified_by: string | null;
+  verified_at: string | null;
+  created_at: string;
+  from_user?: Profile;
+  to_user?: Profile;
+  verifier?: Profile;
+};

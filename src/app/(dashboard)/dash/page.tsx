@@ -3,7 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
-import { Debt, Payment } from '@/lib/types/database';
+import { Debt, Payment, DebtEditSuggestion, GroupCategory } from '@/lib/types/database';
 import {
   calculateDebtBalance,
   round2,
@@ -29,7 +29,31 @@ import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
 import { DebtDetailModal } from '@/components/debts/DebtDetailModal';
 import { PaymentModal } from '@/components/debts/PaymentModal';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
+import {
+  fetchPendingSuggestionsForDebts,
+  isMissingMigrationError,
+} from '@/lib/utils/debt-edit-suggestions';
+import { getSuggestionDiffsFromRecord } from '@/components/debts/SuggestDebtEditModal';
+import { useViewMode } from '@/lib/hooks/useViewMode';
+import { triggerHaptic } from '@/lib/utils/haptics';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+interface DashboardGroupSummary {
+  id: string;
+  name: string;
+  category: GroupCategory;
+  currency: string;
+  memberCount: number;
+  pendingVotesCount: number;
+}
+
+const GROUP_CATEGORY_META: Record<GroupCategory, { icon: string; label: string }> = {
+  project: { icon: 'work', label: 'Project' },
+  trip: { icon: 'flight', label: 'Trip' },
+  household: { icon: 'home', label: 'Household' },
+  event: { icon: 'celebration', label: 'Event' },
+  other: { icon: 'groups', label: 'Group' },
+};
 
 function handleRowKeyDown(e: React.KeyboardEvent, action: () => void) {
   if (e.key === 'Enter' || e.key === ' ') {
@@ -63,12 +87,16 @@ export default function GlobalDashboardPage() {
   const supabase = useMemo(() => createClient(), []);
   const { toast } = useToast();
   const confirmDialog = useConfirm();
+  const { inAdminMode } = useViewMode(undefined);
 
   const [initialCache] = useState(() => getLedgerCache());
   const [loading, setLoading] = useState(!initialCache);
   const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
   const [debts, setDebts] = useState<Debt[]>(initialCache?.debts || []);
   const [payments, setPayments] = useState<Payment[]>(initialCache?.payments || []);
+  const [pendingSuggestionsByDebt, setPendingSuggestionsByDebt] = useState<Record<string, DebtEditSuggestion>>({});
+  const [userGroups, setUserGroups] = useState<DashboardGroupSummary[]>([]);
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [currentUserId, setCurrentUserId] = useState<string | null>(initialCache?.userId || null);
   const [selectedDebtForEdit, setSelectedDebtForEdit] = useState<Debt | null>(null);
   const [selectedDebtForDetail, setSelectedDebtForDetail] = useState<Debt | null>(null);
@@ -159,6 +187,107 @@ export default function GlobalDashboardPage() {
         setDebts(allDebts);
         setPayments(allPayments);
         setHasCompletedFetch(true);
+
+        // Fetch pending edit suggestions for owner's pending debts + up to 3 active groups (graceful if migration 033 missing)
+        const pendingDebtIds = allDebts
+          .filter((d) => d.status === 'pending' && !isDebtPurgedByAdmin(d))
+          .map((d) => d.id);
+
+        const [suggestionsRes, groupMembershipsRes] = await Promise.all([
+          pendingDebtIds.length > 0
+            ? fetchPendingSuggestionsForDebts(pendingDebtIds, supabase)
+            : Promise.resolve({ suggestionsByDebt: {} as Record<string, DebtEditSuggestion>, migrationMissing: false }),
+          supabase
+            .from('group_members')
+            .select('group_id')
+            .eq('user_id', user.id)
+            .then(
+              (res: { data: unknown[] | null; error: unknown }) => res,
+              (err: unknown) => ({ data: null, error: err })
+            ),
+        ]);
+
+        setPendingSuggestionsByDebt(suggestionsRes.suggestionsByDebt);
+
+        try {
+          const membershipRows =
+            groupMembershipsRes && !groupMembershipsRes.error
+              ? ((groupMembershipsRes.data as Array<{ group_id: string }> | null) || [])
+              : [];
+          const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
+          if (
+            myGroupIds.length === 0 ||
+            (groupMembershipsRes?.error && isMissingMigrationError(groupMembershipsRes.error))
+          ) {
+            setUserGroups([]);
+          } else {
+            const [groupsRes, allMembersRes, pendingExpensesRes, myVotesRes] = await Promise.all([
+              supabase
+                .from('groups')
+                .select('id, name, category, currency, updated_at')
+                .in('id', myGroupIds)
+                .eq('is_archived', false)
+                .order('updated_at', { ascending: false })
+                .limit(3),
+              supabase
+                .from('group_members')
+                .select('group_id')
+                .in('group_id', myGroupIds),
+              supabase
+                .from('group_expenses')
+                .select('id, group_id, paid_by')
+                .in('group_id', myGroupIds)
+                .eq('status', 'pending')
+                .neq('paid_by', user.id),
+              supabase
+                .from('group_expense_votes')
+                .select('expense_id')
+                .in('group_id', myGroupIds)
+                .eq('voter_id', user.id),
+            ]);
+
+            if (isMissingMigrationError(groupsRes.error)) {
+              setUserGroups([]);
+            } else {
+              const memberCounts = new Map<string, number>();
+              for (const row of (allMembersRes.data as Array<{ group_id: string }> | null) || []) {
+                memberCounts.set(row.group_id, (memberCounts.get(row.group_id) || 0) + 1);
+              }
+              const votedIds = new Set(
+                ((myVotesRes.data as Array<{ expense_id: string }> | null) || []).map(
+                  (v) => v.expense_id
+                )
+              );
+              const voteCounts = new Map<string, number>();
+              for (const exp of (pendingExpensesRes.data as Array<{ id: string; group_id: string }> | null) || []) {
+                if (!votedIds.has(exp.id)) {
+                  voteCounts.set(exp.group_id, (voteCounts.get(exp.group_id) || 0) + 1);
+                }
+              }
+
+              const formattedGroups: DashboardGroupSummary[] = (
+                (groupsRes.data as Array<{
+                  id: string;
+                  name: string;
+                  category: GroupCategory;
+                  currency: string;
+                }> | null) || []
+              ).map((g) => ({
+                id: g.id,
+                name: g.name,
+                category: g.category || 'other',
+                currency: (g.currency || activeCurrency).toLowerCase(),
+                memberCount: memberCounts.get(g.id) || 1,
+                pendingVotesCount: voteCounts.get(g.id) || 0,
+              }));
+              setUserGroups(formattedGroups);
+            }
+          }
+        } catch {
+          setUserGroups([]);
+        } finally {
+          setGroupsLoaded(true);
+        }
 
         // Auto-heal: settle any active debts whose verified payments have cleared the balance (<= 0.01)
         autoSettleClearedDebts(supabase, allDebts, allPayments).then(
@@ -383,6 +512,27 @@ export default function GlobalDashboardPage() {
     [visibleDebts, currentUserId]
   );
 
+  const incomingEditSuggestions = useMemo(() => {
+    if (!currentUserId || inAdminMode) return [];
+    return visibleDebts
+      .filter(
+        (d) =>
+          d.status === 'pending' &&
+          d.created_by === currentUserId &&
+          !isDebtPurgedByAdmin(d) &&
+          Boolean(pendingSuggestionsByDebt[d.id])
+      )
+      .map((d) => ({
+        debt: d,
+        suggestion: pendingSuggestionsByDebt[d.id],
+      }))
+      .sort(
+        (a, b) =>
+          new Date(b.suggestion.created_at).getTime() -
+          new Date(a.suggestion.created_at).getTime()
+      );
+  }, [visibleDebts, currentUserId, pendingSuggestionsByDebt, inAdminMode]);
+
   const debtsWithUnverifiedRepayments = useMemo(() => {
     if (!currentUserId) return [];
     return visibleDebts
@@ -560,6 +710,86 @@ export default function GlobalDashboardPage() {
         </section>
       )}
 
+      {/* 2b. Incoming Edit Suggestions on Owner's Pending Agreements */}
+      {!inAdminMode && incomingEditSuggestions.length > 0 && (
+        <section className="bg-[var(--primary)]/8 border border-[var(--primary)]/30 rounded-2xl p-4 sm:p-5 md:p-6 space-y-3 animate-in fade-in duration-300">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[var(--primary)] font-bold text-sm">
+              <span className="material-symbols-outlined text-[20px]">edit_note</span>
+              <span>Suggested Edits to Review</span>
+            </div>
+            <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-[var(--primary)]/15 text-[var(--primary)] shrink-0">
+              <span className="font-mono tabular-nums">{incomingEditSuggestions.length}</span> Pending
+            </span>
+          </div>
+
+          <div className="space-y-2.5">
+            {incomingEditSuggestions.map(({ debt: d, suggestion }) => {
+              const isLender = d.lender_id === currentUserId;
+              const counterparty = isLender ? d.borrower : d.lender;
+              const name = counterparty?.full_name || counterparty?.email || 'Counterparty';
+              const diffs = getSuggestionDiffsFromRecord(d, suggestion);
+
+              return (
+                <div
+                  key={`sug-${suggestion.id}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedDebtForDetail(d)}
+                  onKeyDown={(e) => handleRowKeyDown(e, () => setSelectedDebtForDetail(d))}
+                  className="bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-low)] p-4 rounded-xl border border-[var(--primary)]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--primary)]"
+                >
+                  <div className="flex items-start gap-3 min-w-0">
+                    <Avatar src={counterparty?.avatar_url} name={name} size="md" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-[var(--on-surface)] truncate">
+                        {name} proposed changes
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--on-surface-variant)] mt-1">
+                        {diffs.slice(0, 3).map((diff) => (
+                          <span key={diff.field} className="inline-flex items-baseline gap-1">
+                            <span className="font-semibold">{diff.label}:</span>
+                            <span className="line-through opacity-70 font-mono tabular-nums">
+                              {diff.before}
+                            </span>
+                            <span className="text-[var(--primary)] font-bold font-mono tabular-nums">
+                              → {diff.after}
+                            </span>
+                          </span>
+                        ))}
+                        {diffs.length > 3 && (
+                          <span className="text-[11px] font-medium">
+                            +{diffs.length - 3} more
+                          </span>
+                        )}
+                      </div>
+                      {suggestion.reason && (
+                        <p className="text-xs text-[var(--on-surface-variant)] italic mt-1 line-clamp-1">
+                          &ldquo;{suggestion.reason}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      triggerHaptic('light');
+                      setSelectedDebtForDetail(d);
+                    }}
+                    className="min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity shadow-xs flex items-center justify-center gap-1.5 shrink-0 self-end sm:self-auto cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">rate_review</span>
+                    <span>Review Update</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* 3. Repayments Awaiting Lender Verification */}
       {debtsWithUnverifiedRepayments.length > 0 && (
         <section className="bg-emerald-500/10 border border-emerald-500/30 dark:bg-emerald-950/25 rounded-2xl p-4 sm:p-5 md:p-6 space-y-3.5 animate-in fade-in duration-300">
@@ -631,6 +861,111 @@ export default function GlobalDashboardPage() {
               );
             })}
           </div>
+        </section>
+      )}
+
+      {/* 3b. Groups & Projects Quick-Access Strip */}
+      {!inAdminMode && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2 px-0.5 md:px-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="material-symbols-outlined text-[20px] text-[var(--primary)]">
+                groups
+              </span>
+              <h3 className="font-heading text-base md:text-lg font-bold text-[var(--on-surface)] truncate">
+                Groups &amp; Projects
+              </h3>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                href="/groups"
+                className="min-h-[36px] px-2.5 py-1.5 rounded-xl text-xs font-bold text-[var(--primary)] hover:bg-[var(--primary)]/10 transition-colors flex items-center gap-0.5"
+              >
+                <span>View all</span>
+                <span className="material-symbols-outlined text-[15px]">chevron_right</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light');
+                  window.dispatchEvent(new CustomEvent('debtsync:open_create_group'));
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[var(--primary)]/12 hover:bg-[var(--primary)]/20 text-[var(--primary)] border border-[var(--primary)]/25 text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer active:scale-[0.98]"
+              >
+                <span className="material-symbols-outlined text-[16px]">add</span>
+                <span>New Group</span>
+              </button>
+            </div>
+          </div>
+
+          {userGroups.length > 0 ? (
+            <div className="flex overflow-x-auto snap-x snap-mandatory no-scrollbar gap-3 pb-1 -mx-4 px-4 sm:mx-0 sm:px-0 sm:pb-0 sm:grid sm:grid-cols-3">
+              {userGroups.map((group) => {
+                const meta = GROUP_CATEGORY_META[group.category] || GROUP_CATEGORY_META.other;
+                return (
+                  <Link
+                    key={group.id}
+                    href={`/groups/detail?id=${group.id}`}
+                    className="w-[72vw] max-w-[260px] shrink-0 snap-start sm:w-auto sm:max-w-none p-4 rounded-2xl bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/30 shadow-xs transition-all flex items-center justify-between gap-3 active:scale-[0.985]"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+                        <span className="material-symbols-outlined text-[20px]">{meta.icon}</span>
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-heading font-bold text-sm text-[var(--on-surface)] truncate">
+                          {group.name}
+                        </div>
+                        <div className="text-[11px] text-[var(--on-surface-variant)] truncate">
+                          {meta.label} •{' '}
+                          <span className="font-mono tabular-nums">{group.memberCount}</span>{' '}
+                          {group.memberCount === 1 ? 'member' : 'members'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {group.pendingVotesCount > 0 ? (
+                      <span className="px-2 py-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 text-[10px] font-bold font-mono tabular-nums shrink-0">
+                        {group.pendingVotesCount} vote{group.pendingVotesCount === 1 ? '' : 's'}
+                      </span>
+                    ) : (
+                      <span className="material-symbols-outlined text-[18px] text-[var(--on-surface-variant)] shrink-0">
+                        chevron_right
+                      </span>
+                    )}
+                  </Link>
+                );
+              })}
+            </div>
+          ) : groupsLoaded ? (
+            <div className="p-4 sm:p-5 rounded-2xl bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-2xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[22px]">diversity_3</span>
+                </div>
+                <div className="min-w-0">
+                  <p className="font-heading font-bold text-sm text-[var(--on-surface)]">
+                    Split trips, roommates &amp; projects together
+                  </p>
+                  <p className="text-xs text-[var(--on-surface-variant)] mt-0.5">
+                    Create a shared group with receipt tracking, consensus approvals, and smart settle-ups.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light');
+                  window.dispatchEvent(new CustomEvent('debtsync:open_create_group'));
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold hover:opacity-90 transition-opacity shadow-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[17px]">group_add</span>
+                <span>Create First Group</span>
+              </button>
+            </div>
+          ) : null}
         </section>
       )}
 

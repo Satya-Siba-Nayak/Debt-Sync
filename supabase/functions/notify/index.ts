@@ -159,6 +159,17 @@ interface NotificationDetails {
   borrower_id?: string;
   channel?: string;
   debt_id?: string;
+  proposed_principal?: number | string;
+  proposed_currency?: string;
+  reason?: string;
+  group_id?: string;
+  group_name?: string;
+  expense_id?: string;
+  settlement_id?: string;
+  title?: string;
+  required_approvals?: number;
+  approve_count?: number;
+  reject_count?: number;
   [key: string]: unknown;
 }
 
@@ -188,14 +199,18 @@ function buildMessage(
   recipientIsGhost: boolean,
   actorId?: string | null
 ): Message {
-  const currency = debt?.currency || details.currency || 'inr';
+  const currency = debt?.currency || details.currency || details.proposed_currency || 'inr';
   const debtAmount = formatAmount(debt?.principal ?? details.principal, currency);
+  const proposedAmount = formatAmount(details.proposed_principal ?? details.amount ?? debt?.principal, details.proposed_currency || currency);
   const isBulk = Boolean(details.is_bulk) && Array.isArray(details.breakdown) && details.breakdown.length > 0;
   const totalBulkRaw = details.total_bulk_amount ?? details.amount ?? debt?.principal;
   const eventAmount = formatAmount(isBulk ? totalBulkRaw : (details.amount ?? debt?.principal), currency);
   const debtUrl = debt?.id ? `${APP_URL}/transactions?debt=${debt.id}` : `${APP_URL}/transactions`;
   const ledgerUrl = actorId ? `${APP_URL}/directory/detail?id=${actorId}` : debtUrl;
-  const tagBase = details.batch_id || debt?.id || 'general';
+  const groupUrl = details.group_id ? `${APP_URL}/groups/detail?id=${encodeURIComponent(String(details.group_id))}` : `${APP_URL}/groups`;
+  const groupName = details.group_name ? String(details.group_name) : 'your group';
+  const expenseTitle = details.title ? String(details.title) : 'a group expense';
+  const tagBase = details.batch_id || details.expense_id || details.settlement_id || debt?.id || 'general';
   const strategyLabel = details.strategy ? String(details.strategy).toUpperCase() : 'BULK';
   const count = details.allocations_count || (Array.isArray(details.breakdown) ? details.breakdown.length : 1);
 
@@ -326,6 +341,91 @@ function buildMessage(
         url: debtUrl,
         tag: `debt-${tagBase}-edited`,
         cta: 'Review Updated Terms',
+      };
+    case 'debt_edit_suggested': {
+      const reasonSuffix = details.reason ? ` Reason: "${String(details.reason)}"` : '';
+      return {
+        title: `${actorName} suggested an edit (${proposedAmount})`,
+        body: `${actorName} proposed updated terms of ${proposedAmount} for your pending transaction.${reasonSuffix}`,
+        amountLine: proposedAmount,
+        amountLabel: 'Proposed Terms',
+        url: debtUrl,
+        tag: `debt-${tagBase}-edit-suggested`,
+        cta: 'Review Suggested Edit',
+      };
+    }
+    case 'debt_edit_accepted':
+      return {
+        title: `Suggested edit accepted (${proposedAmount})`,
+        body: `${actorName} accepted your suggested changes. The pending transaction terms have been updated to ${debtAmount}.`,
+        amountLine: debtAmount,
+        amountLabel: 'Updated Transaction Amount',
+        url: debtUrl,
+        tag: `debt-${tagBase}-edit-accepted`,
+        cta: 'Open Shared Ledger',
+      };
+    case 'debt_edit_rejected':
+      return {
+        title: `Suggested edit declined`,
+        body: `${actorName} declined your suggested changes on the pending transaction of ${debtAmount}. The original terms remain unchanged.`,
+        amountLine: debtAmount,
+        url: debtUrl,
+        tag: `debt-${tagBase}-edit-rejected`,
+        cta: 'View Transaction',
+      };
+    case 'group_expense_created': {
+      const reqCount = Number(details.required_approvals) || 1;
+      return {
+        title: `Vote needed in ${groupName}: ${expenseTitle} (${eventAmount})`,
+        body: `${actorName} logged "${expenseTitle}" (${eventAmount}) in ${groupName}. ${reqCount} approval${reqCount === 1 ? '' : 's'} required to confirm it.`,
+        amountLine: eventAmount,
+        amountLabel: `New Group Expense • ${groupName}`,
+        url: groupUrl,
+        tag: `group-${tagBase}-created`,
+        cta: 'Review & Vote',
+      };
+    }
+    case 'group_expense_approved':
+      return {
+        title: `Expense approved in ${groupName}: ${expenseTitle}`,
+        body: `Your expense "${expenseTitle}" (${eventAmount}) in ${groupName} reached consensus approval and is now counted in group balances.`,
+        amountLine: eventAmount,
+        amountLabel: `Approved Expense • ${groupName}`,
+        url: groupUrl,
+        tag: `group-${tagBase}-approved`,
+        cta: 'View Group',
+      };
+    case 'group_expense_rejected':
+      return {
+        title: `Expense rejected in ${groupName}: ${expenseTitle}`,
+        body: `Your expense "${expenseTitle}" (${eventAmount}) in ${groupName} was rejected by group consensus and will not be counted in balances.`,
+        amountLine: eventAmount,
+        amountLabel: `Rejected Expense • ${groupName}`,
+        url: groupUrl,
+        tag: `group-${tagBase}-rejected`,
+        cta: 'View Group',
+      };
+    case 'group_settlement_recorded':
+      return {
+        title: `${actorName} recorded a ${eventAmount} settlement in ${groupName}`,
+        body: `${actorName} marked a settlement payment of ${eventAmount} to you in ${groupName}. Please verify once you receive the funds.`,
+        amountLine: eventAmount,
+        amountLabel: `Pending Settlement • ${groupName}`,
+        transactionRef: details.transaction_ref || undefined,
+        url: groupUrl,
+        tag: `group-${tagBase}-settlement`,
+        cta: 'Verify Settlement',
+      };
+    case 'group_settlement_verified':
+      return {
+        title: `Settlement verified (${eventAmount}) in ${groupName}`,
+        body: `${actorName} confirmed receipt of your ${eventAmount} settlement in ${groupName}. Group balances have been updated.`,
+        amountLine: eventAmount,
+        amountLabel: `Verified Settlement • ${groupName}`,
+        transactionRef: details.transaction_ref || undefined,
+        url: groupUrl,
+        tag: `group-${tagBase}-settlement-verified`,
+        cta: 'View Group Balances',
       };
     case 'debt_cancelled_by_creator':
       return {
@@ -862,16 +962,18 @@ Deno.serve(async (req: Request) => {
     const payload = (await req.json()) as {
       event: string;
       actor_id?: string | null;
+      recipient_ids?: unknown;
       details?: NotificationDetails;
       debt_id?: string | null;
     };
     const event: string = payload.event;
+    const isGroupEvent = typeof event === 'string' && event.startsWith('group_');
     const actorId: string | null = payload.actor_id || null;
     const details: NotificationDetails = payload.details || {};
     const debtId: string | null = payload.debt_id || details.debt_id || null;
 
     let debt: DebtRecord | null = null;
-    if (payload.debt_id) {
+    if (!isGroupEvent && payload.debt_id) {
       const { data } = await supabase
         .from('debts')
         .select('id, lender_id, borrower_id, created_by, principal, currency, status, notes, due_date')
@@ -880,21 +982,37 @@ Deno.serve(async (req: Request) => {
       debt = data;
     }
 
-    const isDebtEvent = event !== 'debt_cancelled_by_creator' && Boolean(payload.debt_id);
+    const isDebtEvent = !isGroupEvent && event !== 'debt_cancelled_by_creator' && Boolean(payload.debt_id);
     if (isDebtEvent && !debt) {
       return Response.json({ ok: true, skipped: 'debt-not-found' });
     }
 
-    const lenderId = debt?.lender_id ?? (event === 'debt_cancelled_by_creator' ? details.lender_id ?? null : null);
-    const borrowerId = debt?.borrower_id ?? (event === 'debt_cancelled_by_creator' ? details.borrower_id ?? null : null);
+    let recipientIds: string[] = [];
+    if (isGroupEvent) {
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const rawRecipients = Array.isArray(payload.recipient_ids) ? payload.recipient_ids : [];
+      recipientIds = Array.from(
+        new Set(
+          rawRecipients
+            .filter((id): id is string => typeof id === 'string' && uuidRegex.test(id))
+        )
+      ).filter((id) => id !== actorId && id !== TOMBSTONE_ID);
 
-    // The counterparty of whoever acted
-    const recipientIds = Array.from(
-      new Set([lenderId, borrowerId].filter((id): id is string => Boolean(id)))
-    ).filter((id) => id !== actorId && id !== TOMBSTONE_ID);
+      if (recipientIds.length === 0) {
+        return Response.json({ ok: true, skipped: 'no-group-recipients' });
+      }
+    } else {
+      const lenderId = debt?.lender_id ?? (event === 'debt_cancelled_by_creator' ? details.lender_id ?? null : null);
+      const borrowerId = debt?.borrower_id ?? (event === 'debt_cancelled_by_creator' ? details.borrower_id ?? null : null);
 
-    if (recipientIds.length === 0 || (!debtId && !lenderId && !borrowerId)) {
-      return Response.json({ ok: true, skipped: 'no-recipients' });
+      // The counterparty of whoever acted
+      recipientIds = Array.from(
+        new Set([lenderId, borrowerId].filter((id): id is string => Boolean(id)))
+      ).filter((id) => id !== actorId && id !== TOMBSTONE_ID);
+
+      if (recipientIds.length === 0 || (!debtId && !lenderId && !borrowerId)) {
+        return Response.json({ ok: true, skipped: 'no-recipients' });
+      }
     }
 
     const profileIds = actorId ? [...recipientIds, actorId] : recipientIds;

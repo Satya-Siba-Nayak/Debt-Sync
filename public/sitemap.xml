@@ -6,7 +6,7 @@
   <!-- 1. Primary Public Landing Page & Product Showcase -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/</loc>
-    <lastmod>2026-12-29</lastmod>
+    <lastmod>2027-01-02</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
     <image:image>
@@ -35,6 +35,11 @@
       <image:caption>Split dinners, trips, and rent equally or by custom shares with mutual confirmation for every person.</image:caption>
     </image:image>
     <image:image>
+      <image:loc>https://debt-sync.satya-nayak.dev/screenshots/groups-desktop.png</image:loc>
+      <image:title>DebtSync — Consensus Groups &amp; Projects</image:title>
+      <image:caption>Track shared trips and team expenses with receipt photos, &gt;50% majority teammate approval, and automatic minimum-transfer settlements.</image:caption>
+    </image:image>
+    <image:image>
       <image:loc>https://debt-sync.satya-nayak.dev/screenshots/share-public-mobile.png</image:loc>
       <image:title>DebtSync — Read-Only Public Share Receipt with Privacy Masking</image:title>
       <image:caption>Shareable read-only receipt link with masked email addresses, hidden private notes, and verified payment history.</image:caption>
@@ -44,7 +49,7 @@
   <!-- 2. Sign Up -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/signup</loc>
-    <lastmod>2026-12-29</lastmod>
+    <lastmod>2027-01-02</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
@@ -52,7 +57,7 @@
   <!-- 3. Support, Feedback & Inquiries -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/contact</loc>
-    <lastmod>2026-12-29</lastmod>
+    <lastmod>2027-01-02</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
@@ -60,7 +65,7 @@
   <!-- 4. Privacy Policy (India DPDP Act Compliance) -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/privacy</loc>
-    <lastmod>2026-12-29</lastmod>
+    <lastmod>2027-01-02</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>
   </url>
@@ -68,7 +73,7 @@
   <!-- 5. Terms of Service -->
   <url>
     <loc>https://debt-sync.satya-nayak.dev/terms</loc>
-    <lastmod>2026-12-29</lastmod>
+    <lastmod>2027-01-02</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.6</priority>
   </url>

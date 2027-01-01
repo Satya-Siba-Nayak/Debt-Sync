@@ -177,6 +177,8 @@ function PeopleDirectoryContent() {
             lentAmount: 0,
             owedAmount: 0,
             historicalVolume: 0,
+            pendingNetBalance: 0,
+            pendingBalancesByCurrency: {},
             balancesByCurrency: {},
             status: otherParty.is_shadow ? 'pending' : 'settled',
             isShadow: otherParty.is_shadow,
@@ -250,6 +252,15 @@ function PeopleDirectoryContent() {
             }
           }
           person.balancesByCurrency = balMap;
+        } else if (d.status === 'pending') {
+          const pendingMap = person.pendingBalancesByCurrency || {};
+          const pendingPrincipal = round2(Number(d.principal) || 0);
+          const signedPending = isLender ? pendingPrincipal : -pendingPrincipal;
+          pendingMap[debtCode] = round2((pendingMap[debtCode] || 0) + signedPending);
+          person.pendingBalancesByCurrency = pendingMap;
+          if (debtCode === activeCurrency) {
+            person.pendingNetBalance = round2((person.pendingNetBalance || 0) + signedPending);
+          }
         }
       }
 

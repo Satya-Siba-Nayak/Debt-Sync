@@ -5,7 +5,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import type { User } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
-import type { Debt } from '@/lib/types/database';
+import type { Debt, DebtEditSuggestion } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import { calculateDebtBalance } from '@/lib/utils/interest';
 import { Avatar } from '@/components/ui/Avatar';
@@ -15,6 +15,9 @@ import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { respondToDebtAgreement } from '@/lib/utils/debt-acceptance';
 import { unsubscribeFromPush } from '@/lib/utils/push-notifications';
 import { parseSplitDetails, getCleanDebtNotes, isUserParticipantInDebt } from '@/lib/utils/split-bills';
+import { SuggestDebtEditModal } from '@/components/debts/SuggestDebtEditModal';
+import { isMissingMigrationError } from '@/lib/utils/debt-edit-suggestions';
+import { triggerHaptic } from '@/lib/utils/haptics';
 
 function extractAcceptDebtId(searchParams: URLSearchParams | null, includeWindow = false): string {
   let id = '';
@@ -114,6 +117,9 @@ function AcceptDebtContent() {
   const [isAdminUser, setIsAdminUser] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [myLatestSuggestion, setMyLatestSuggestion] = useState<DebtEditSuggestion | null>(null);
+  const [isSuggestEditOpen, setIsSuggestEditOpen] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -155,6 +161,8 @@ function AcceptDebtContent() {
           }
         }
 
+        let loadedDebt: Debt | null = null;
+
         // 1. Try secure RPC (supports unauthenticated preview & handles optional p_share_token gracefully)
         try {
           let rpcRes = await supabase.rpc('get_debt_for_acceptance', {
@@ -174,7 +182,7 @@ function AcceptDebtContent() {
 
           if (!rpcRes.error && rpcRes.data && rpcRes.data.length > 0) {
             const d = rpcRes.data[0];
-            setDebt({
+            loadedDebt = {
               ...d,
               lender: {
                 id: d.lender_id,
@@ -188,31 +196,61 @@ function AcceptDebtContent() {
                 email: d.borrower_email,
                 avatar_url: d.borrower_avatar,
               },
-            });
-            setLoading(false);
-            return;
+            };
           }
         } catch {}
 
-        // 2. Direct table query fallback (authenticated)
-        const { data, error: debtError } = await supabase
-          .from('debts')
-          .select(`
-            *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
-          `)
-          .eq('id', debtId)
-          .single();
+        if (!loadedDebt) {
+          // 2. Direct table query fallback (authenticated)
+          const { data, error: debtError } = await supabase
+            .from('debts')
+            .select(`
+              *,
+              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url),
+              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url)
+            `)
+            .eq('id', debtId)
+            .single();
 
-        if (debtError) {
-          if (!user) {
-            setError('');
+          if (debtError) {
+            if (!user) {
+              setError('');
+            } else {
+              throw debtError;
+            }
           } else {
-            throw debtError;
+            loadedDebt = data;
+          }
+        }
+
+        if (loadedDebt) {
+          setDebt(loadedDebt);
+        }
+
+        // Load latest edit suggestion status for logged-in user on pending debt (graceful if migration 033 missing)
+        if (user && loadedDebt && loadedDebt.status === 'pending') {
+          try {
+            const { data: sugRows, error: sugErr } = await supabase
+              .from('debt_edit_suggestions')
+              .select('*')
+              .eq('debt_id', loadedDebt.id)
+              .eq('suggested_by', user.id)
+              .order('created_at', { ascending: false })
+              .limit(1);
+            if (sugErr) {
+              if (isMissingMigrationError(sugErr)) {
+                setMyLatestSuggestion(null);
+              }
+            } else {
+              setMyLatestSuggestion(
+                ((sugRows ?? [])[0] as DebtEditSuggestion | undefined) || null
+              );
+            }
+          } catch {
+            setMyLatestSuggestion(null);
           }
         } else {
-          setDebt(data);
+          setMyLatestSuggestion(null);
         }
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Could not load agreement details.');
@@ -222,7 +260,7 @@ function AcceptDebtContent() {
     }
 
     loadDebt();
-  }, [paramsReady, debtId, supabase]);
+  }, [paramsReady, debtId, supabase, reloadTick]);
 
   const nextParam = encodeURIComponent(`/accept?token=${debtId}`);
 
@@ -575,27 +613,71 @@ function AcceptDebtContent() {
               </Link>
             </div>
           ) : (
-            <div className="flex gap-3">
-              <button
-                type="button"
-                onClick={() => handleDecision('declined')}
-                disabled={actionLoading}
-                className="flex-1 min-h-[44px] py-3 px-4 rounded-xl border border-[var(--error)]/35 text-[var(--error)] text-sm font-bold hover:bg-[var(--error)]/10 transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                Decline
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDecision('active')}
-                disabled={actionLoading}
-                className="flex-1 min-h-[44px] py-3 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-95 shadow-md transition-all disabled:opacity-50 cursor-pointer"
-              >
-                {actionLoading ? 'Saving...' : 'Accept Agreement'}
-              </button>
+            <div className="space-y-3">
+              {myLatestSuggestion?.status === 'pending' && (
+                <div className="p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-900 dark:text-amber-200 text-xs font-medium flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[18px] shrink-0">schedule</span>
+                  <span>Edit suggestion sent — awaiting {creatorName}&apos;s review.</span>
+                </div>
+              )}
+              {myLatestSuggestion?.status === 'accepted' && (
+                <div className="p-3 rounded-xl bg-emerald-500/12 border border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-xs font-medium flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[18px] shrink-0">check_circle</span>
+                  <span>Your suggested edit was accepted — review the updated terms above and accept below.</span>
+                </div>
+              )}
+              {myLatestSuggestion?.status === 'rejected' && (
+                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center gap-2">
+                  <span className="material-symbols-outlined text-[18px] shrink-0">cancel</span>
+                  <span>Your suggested edit was declined. You can revise it or accept/decline as-is.</span>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleDecision('declined')}
+                  disabled={actionLoading}
+                  className="flex-1 min-h-[44px] py-3 px-4 rounded-xl border border-[var(--error)]/35 text-[var(--error)] text-sm font-bold hover:bg-[var(--error)]/10 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setIsSuggestEditOpen(true);
+                  }}
+                  disabled={actionLoading}
+                  className="flex-1 min-h-[44px] py-3 px-4 rounded-xl border border-[var(--primary)]/40 bg-[var(--primary)]/8 text-[var(--primary)] text-sm font-bold hover:bg-[var(--primary)]/15 transition-colors disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <span className="material-symbols-outlined text-[18px]">edit_note</span>
+                  <span>{myLatestSuggestion?.status === 'pending' ? 'Revise Edit' : 'Suggest Edit'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDecision('active')}
+                  disabled={actionLoading}
+                  className="flex-1 min-h-[44px] py-3 px-4 rounded-xl bg-[var(--primary)] text-[var(--on-primary)] text-sm font-bold hover:opacity-95 shadow-md transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {actionLoading ? 'Saving...' : 'Accept Agreement'}
+                </button>
+              </div>
             </div>
           )}
         </div>
       </div>
+
+      {isSuggestEditOpen && (
+        <SuggestDebtEditModal
+          isOpen={isSuggestEditOpen}
+          debt={debt}
+          onClose={() => setIsSuggestEditOpen(false)}
+          onSubmitted={() => {
+            setReloadTick((t) => t + 1);
+          }}
+        />
+      )}
     </div>
   );
 }
