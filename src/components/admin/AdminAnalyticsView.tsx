@@ -1,11 +1,26 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Chart, registerables } from 'chart.js';
+import {
+  Chart,
+  LineController,
+  BarController,
+  DoughnutController,
+  LineElement,
+  BarElement,
+  ArcElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler,
+} from 'chart.js';
 import type { Debt, Payment, Profile } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import {
   calculateDebtBalance,
+  groupPaymentsByDebt,
   isDebtPurgedByAdmin,
   isVerifiedEffectivePayment,
   round2,
@@ -14,7 +29,20 @@ import { calculateTrustScore } from '@/lib/utils/trust-score';
 import { isUPIMethod } from '@/lib/utils/upi-link';
 import { Avatar } from '@/components/ui/Avatar';
 
-Chart.register(...registerables);
+Chart.register(
+  LineController,
+  BarController,
+  DoughnutController,
+  LineElement,
+  BarElement,
+  ArcElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler
+);
 
 const SYSTEM_PURGED_USER_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -50,6 +78,7 @@ export function AdminAnalyticsView({
   const [timeRange, setTimeRange] = useState<'3M' | '6M' | '1Y'>('6M');
   const [statusMetricMode, setStatusMetricMode] = useState<'volume' | 'count'>('volume');
   const [themeKey, setThemeKey] = useState(0);
+  const [nowMs] = useState(() => Date.now());
 
   useEffect(() => {
     const handleThemeChange = () => setThemeKey((k) => k + 1);
@@ -88,6 +117,11 @@ export function AdminAnalyticsView({
     [payments, validDebtIds, activeUserIds]
   );
 
+  const validPaymentsByDebt = useMemo(
+    () => groupPaymentsByDebt(validPayments),
+    [validPayments]
+  );
+
   const metrics = useMemo(() => {
     let totalPrincipalVolume = 0;
     let settledPrincipalVolume = 0;
@@ -102,16 +136,34 @@ export function AdminAnalyticsView({
     let totalOutstandingVolume = 0;
 
     const settlementDaysList: number[] = [];
+    const debtsByUser = new Map<string, Debt[]>();
+    const emptyPayments: Payment[] = [];
 
-    for (const d of validDebts) {
+    for (let i = 0; i < validDebts.length; i++) {
+      const d = validDebts[i];
       const pAmt = Number(d.principal) || 0;
       totalPrincipalVolume += pAmt;
+
+      let lBucket = debtsByUser.get(d.lender_id);
+      if (!lBucket) {
+        lBucket = [];
+        debtsByUser.set(d.lender_id, lBucket);
+      }
+      lBucket.push(d);
+      if (d.borrower_id !== d.lender_id) {
+        let bBucket = debtsByUser.get(d.borrower_id);
+        if (!bBucket) {
+          bBucket = [];
+          debtsByUser.set(d.borrower_id, bBucket);
+        }
+        bBucket.push(d);
+      }
 
       if (d.status === 'settled') {
         settledCount++;
         settledPrincipalVolume += pAmt;
-        const createdDate = new Date(d.created_at).getTime();
-        const settledDate = d.settled_at ? new Date(d.settled_at).getTime() : createdDate;
+        const createdDate = Date.parse(d.created_at);
+        const settledDate = d.settled_at ? Date.parse(d.settled_at) : createdDate;
         settlementDaysList.push(Math.max(0, Math.round((settledDate - createdDate) / (1000 * 60 * 60 * 24))));
       } else if (d.status === 'active') {
         activeCount++;
@@ -125,15 +177,24 @@ export function AdminAnalyticsView({
       }
 
       if (d.status === 'active' || d.status === 'disputed') {
-        const dPayments = validPayments.filter((p) => p.debt_id === d.id);
-        totalOutstandingVolume += calculateDebtBalance(d, dPayments).currentBalance;
+        const dPayments = validPaymentsByDebt.get(d.id) ?? emptyPayments;
+        totalOutstandingVolume += calculateDebtBalance(d, dPayments, nowMs).currentBalance;
       }
     }
 
-    const verifiedPayments = validPayments.filter(isVerifiedEffectivePayment);
-    const pendingPayments = validPayments.filter((p) => !p.is_verified && !isDisputedPayment(p));
-    const totalRepaymentsVolume = verifiedPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    const pendingRepaymentsVolume = pendingPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+    let totalRepaymentsVolume = 0;
+    let pendingRepaymentsVolume = 0;
+    let unverifiedPaymentsCount = 0;
+    for (let i = 0; i < validPayments.length; i++) {
+      const p = validPayments[i];
+      const amt = Number(p.amount) || 0;
+      if (isVerifiedEffectivePayment(p)) {
+        totalRepaymentsVolume += amt;
+      } else if (!p.is_verified && !isDisputedPayment(p)) {
+        pendingRepaymentsVolume += amt;
+        unverifiedPaymentsCount++;
+      }
+    }
 
     const avgSettlementDays =
       settlementDaysList.length > 0
@@ -151,20 +212,30 @@ export function AdminAnalyticsView({
         ? Math.min(100, Math.round((totalRepaymentsVolume / totalPrincipalVolume) * 100))
         : null;
 
-    const scores = activeProfiles.map((p) => {
-      const uDebts = validDebts.filter((d) => d.lender_id === p.id || d.borrower_id === p.id);
-      const uDebtIds = new Set(uDebts.map((d) => d.id));
-      const uPayments = validPayments.filter((pm) => uDebtIds.has(pm.debt_id));
-      return calculateTrustScore(uDebts, uPayments, p.id, {
+    let scoredSum = 0;
+    let scoredCount = 0;
+    let isolatedCount = 0;
+    for (let i = 0; i < activeProfiles.length; i++) {
+      const p = activeProfiles[i];
+      if (p.is_isolated) isolatedCount++;
+      const uDebts = debtsByUser.get(p.id) ?? [];
+      const uPayments: Payment[] = [];
+      for (let j = 0; j < uDebts.length; j++) {
+        const dp = validPaymentsByDebt.get(uDebts[j].id);
+        if (dp) {
+          for (let k = 0; k < dp.length; k++) uPayments.push(dp[k]);
+        }
+      }
+      const score = calculateTrustScore(uDebts, uPayments, p.id, {
         isIsolated: p.is_isolated,
         isVerified: p.is_verified,
       }).score;
-    });
-    const scoredUsers = scores.filter((s) => s > 0);
-    const avgTrustScore =
-      scoredUsers.length > 0
-        ? Math.round(scoredUsers.reduce((a, b) => a + b, 0) / scoredUsers.length)
-        : -1;
+      if (score > 0) {
+        scoredSum += score;
+        scoredCount++;
+      }
+    }
+    const avgTrustScore = scoredCount > 0 ? Math.round(scoredSum / scoredCount) : -1;
 
     const avgLoanSize =
       validDebts.length > 0 ? Math.round(totalPrincipalVolume / validDebts.length) : 0;
@@ -188,46 +259,55 @@ export function AdminAnalyticsView({
       recoveryRatio,
       avgTrustScore,
       avgLoanSize,
-      unverifiedPaymentsCount: pendingPayments.length,
+      unverifiedPaymentsCount,
       activeUsersCount: activeProfiles.length,
-      isolatedCount: activeProfiles.filter((p) => p.is_isolated).length,
+      isolatedCount,
     };
-  }, [validDebts, validPayments, activeProfiles]);
+  }, [validDebts, validPayments, validPaymentsByDebt, activeProfiles, nowMs]);
 
   const monthlyData = useMemo(() => {
     const numMonths = timeRange === '3M' ? 3 : timeRange === '6M' ? 6 : 12;
     const now = new Date();
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const baseMonthIndex = now.getFullYear() * 12 + now.getMonth() - (numMonths - 1);
 
-    const labels: string[] = [];
-    const lendingVolume: number[] = [];
-    const repaymentsVolume: number[] = [];
-    const netVolume: number[] = [];
+    const labels = new Array<string>(numMonths);
+    const lendingBuckets = new Float64Array(numMonths);
+    const repaymentBuckets = new Float64Array(numMonths);
 
-    for (let i = numMonths - 1; i >= 0; i--) {
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const endOfMonth = new Date(now.getFullYear(), now.getMonth() - i + 1, 0, 23, 59, 59, 999);
-      labels.push(`${monthNames[startOfMonth.getMonth()]} ${String(startOfMonth.getFullYear()).slice(-2)}`);
+    for (let i = 0; i < numMonths; i++) {
+      const mDate = new Date(now.getFullYear(), now.getMonth() - (numMonths - 1 - i), 1);
+      labels[i] = `${monthNames[mDate.getMonth()]} ${String(mDate.getFullYear()).slice(-2)}`;
+    }
 
-      let monthLent = 0;
-      for (const d of validDebts) {
-        const dDate = new Date(d.created_at);
-        if (dDate >= startOfMonth && dDate <= endOfMonth) {
-          monthLent += Number(d.principal) || 0;
-        }
+    for (let i = 0; i < validDebts.length; i++) {
+      const d = validDebts[i];
+      const dt = new Date(d.created_at);
+      const idx = dt.getFullYear() * 12 + dt.getMonth() - baseMonthIndex;
+      if (idx >= 0 && idx < numMonths) {
+        lendingBuckets[idx] += Number(d.principal) || 0;
       }
-      lendingVolume.push(Math.round(monthLent));
+    }
 
-      let monthRepaid = 0;
-      for (const p of validPayments) {
-        if (!isVerifiedEffectivePayment(p)) continue;
-        const pDate = new Date(p.created_at);
-        if (pDate >= startOfMonth && pDate <= endOfMonth) {
-          monthRepaid += Number(p.amount) || 0;
-        }
+    for (let i = 0; i < validPayments.length; i++) {
+      const p = validPayments[i];
+      if (!isVerifiedEffectivePayment(p)) continue;
+      const dt = new Date(p.created_at);
+      const idx = dt.getFullYear() * 12 + dt.getMonth() - baseMonthIndex;
+      if (idx >= 0 && idx < numMonths) {
+        repaymentBuckets[idx] += Number(p.amount) || 0;
       }
-      repaymentsVolume.push(Math.round(monthRepaid));
-      netVolume.push(Math.round(monthLent - monthRepaid));
+    }
+
+    const lendingVolume = new Array<number>(numMonths);
+    const repaymentsVolume = new Array<number>(numMonths);
+    const netVolume = new Array<number>(numMonths);
+    for (let i = 0; i < numMonths; i++) {
+      const lent = Math.round(lendingBuckets[i]);
+      const repaid = Math.round(repaymentBuckets[i]);
+      lendingVolume[i] = lent;
+      repaymentsVolume[i] = repaid;
+      netVolume[i] = Math.round(lendingBuckets[i] - repaymentBuckets[i]);
     }
 
     return { labels, lendingVolume, repaymentsVolume, netVolume };

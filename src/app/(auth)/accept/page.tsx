@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo, useSyncExternalStore, Suspense } from 'react';
+import dynamic from 'next/dynamic';
 import { useSearchParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import type { User } from '@supabase/supabase-js';
@@ -15,9 +16,13 @@ import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { respondToDebtAgreement } from '@/lib/utils/debt-acceptance';
 import { unsubscribeFromPush } from '@/lib/utils/push-notifications';
 import { parseSplitDetails, getCleanDebtNotes, isUserParticipantInDebt } from '@/lib/utils/split-bills';
-import { SuggestDebtEditModal } from '@/components/debts/SuggestDebtEditModal';
 import { isMissingMigrationError } from '@/lib/utils/debt-edit-suggestions';
 import { triggerHaptic } from '@/lib/utils/haptics';
+
+const SuggestDebtEditModal = dynamic(
+  () => import('@/components/debts/SuggestDebtEditModal').then((m) => m.SuggestDebtEditModal),
+  { ssr: false }
+);
 
 function extractAcceptDebtId(searchParams: URLSearchParams | null, includeWindow = false): string {
   let id = '';

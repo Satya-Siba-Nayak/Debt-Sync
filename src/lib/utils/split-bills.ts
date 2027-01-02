@@ -168,9 +168,36 @@ export function findShareTagRange(text: string): { startIdx: number; endIdx: num
   return findStructuredTagRange(text, '[SHARE:');
 }
 
+const NOTES_CACHE_MAX_SIZE = 500;
+
+function lruGet<V>(cache: Map<string, V>, key: string): { hit: true; value: V } | { hit: false } {
+  if (!cache.has(key)) return { hit: false };
+  const value = cache.get(key) as V;
+  cache.delete(key);
+  cache.set(key, value);
+  return { hit: true, value };
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= NOTES_CACHE_MAX_SIZE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+const splitDetailsNotesCache = new Map<string, SplitBillDetails | null>();
+const shareMetadataNotesCache = new Map<string, TransactionShareMetadata | null>();
+const cleanNotesCache = new Map<string, string>();
+
 /**
  * Robustly parses SplitBillDetails from either native column (split_details)
  * or structured notes fallback tag ([SPLIT:{...}]).
+ * Returned cached objects should be treated as read-only (shallow-cloned at top level).
  */
 export function parseSplitDetails(debt: Debt | DebtLike | string | null | undefined): SplitBillDetails | null {
   if (!debt || typeof debt !== 'object') return null;
@@ -196,24 +223,35 @@ export function parseSplitDetails(debt: Debt | DebtLike | string | null | undefi
   }
 
   // 3. Structured Note prefix fallback: [SPLIT:{...}]
-  if (typeof debt.notes === 'string' && debt.notes.includes('[SPLIT:')) {
-    try {
-      const range = findSplitTagRange(debt.notes);
-      if (range) {
-        const jsonStr = debt.notes.slice(range.startIdx + 7, range.endIdx);
-        const parsed: unknown = JSON.parse(jsonStr);
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          (('groupId' in parsed && (parsed as { groupId?: unknown }).groupId) ||
-            ('title' in parsed && (parsed as { title?: unknown }).title))
-        ) {
-          return parsed as SplitBillDetails;
-        }
-      }
-    } catch (err) {
-      console.warn('Failed to parse split metadata from debt notes:', err);
+  if (typeof debt.notes === 'string') {
+    const cached = lruGet(splitDetailsNotesCache, debt.notes);
+    if (cached.hit) {
+      return cached.value ? { ...cached.value } : null;
     }
+
+    let result: SplitBillDetails | null = null;
+    if (debt.notes.includes('[SPLIT:')) {
+      try {
+        const range = findSplitTagRange(debt.notes);
+        if (range) {
+          const jsonStr = debt.notes.slice(range.startIdx + 7, range.endIdx);
+          const parsed: unknown = JSON.parse(jsonStr);
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            (('groupId' in parsed && (parsed as { groupId?: unknown }).groupId) ||
+              ('title' in parsed && (parsed as { title?: unknown }).title))
+          ) {
+            result = parsed as SplitBillDetails;
+          }
+        }
+      } catch (err) {
+        console.warn('Failed to parse split metadata from debt notes:', err);
+      }
+    }
+
+    lruSet(splitDetailsNotesCache, debt.notes, result);
+    return result ? { ...result } : null;
   }
 
   return null;
@@ -221,6 +259,7 @@ export function parseSplitDetails(debt: Debt | DebtLike | string | null | undefi
 
 /**
  * Parses TransactionShareMetadata from a debt's notes ([SHARE:{...}]) or native share_details column.
+ * Returned cached objects should be treated as read-only (shallow-cloned at top level).
  */
 export function parseShareMetadata(debt: Debt | DebtLike | string | null | undefined): TransactionShareMetadata | null {
   if (!debt) return null;
@@ -235,19 +274,30 @@ export function parseShareMetadata(debt: Debt | DebtLike | string | null | undef
   }
 
   const notesStr = typeof debt === 'string' ? debt : debt.notes;
-  if (typeof notesStr === 'string' && notesStr.includes('[SHARE:')) {
-    try {
-      const range = findShareTagRange(notesStr);
-      if (range) {
-        const jsonStr = notesStr.slice(range.startIdx + 7, range.endIdx);
-        const parsed: unknown = JSON.parse(jsonStr);
-        if (parsed && typeof parsed === 'object') {
-          return parsed as TransactionShareMetadata;
-        }
-      }
-    } catch (err) {
-      console.warn('Failed to parse share metadata from debt notes:', err);
+  if (typeof notesStr === 'string') {
+    const cached = lruGet(shareMetadataNotesCache, notesStr);
+    if (cached.hit) {
+      return cached.value ? { ...cached.value } : null;
     }
+
+    let result: TransactionShareMetadata | null = null;
+    if (notesStr.includes('[SHARE:')) {
+      try {
+        const range = findShareTagRange(notesStr);
+        if (range) {
+          const jsonStr = notesStr.slice(range.startIdx + 7, range.endIdx);
+          const parsed: unknown = JSON.parse(jsonStr);
+          if (parsed && typeof parsed === 'object') {
+            result = parsed as TransactionShareMetadata;
+          }
+        }
+      } catch (err) {
+        console.warn('Failed to parse share metadata from debt notes:', err);
+      }
+    }
+
+    lruSet(shareMetadataNotesCache, notesStr, result);
+    return result ? { ...result } : null;
   }
 
   return null;
@@ -259,6 +309,11 @@ export function parseShareMetadata(debt: Debt | DebtLike | string | null | undef
  */
 export function getCleanDebtNotes(notes: string | null | undefined): string {
   if (!notes) return '';
+  const cached = lruGet(cleanNotesCache, notes);
+  if (cached.hit) {
+    return cached.value;
+  }
+
   let cleaned = notes;
 
   // 1. Remove all [SPLIT: ... ] and [SHARE: ... ] tags properly with bracket balance matching
@@ -296,7 +351,9 @@ export function getCleanDebtNotes(notes: string | null | undefined): string {
   // 4. Strip auto-generated generic title fallback only (preserve user notes like "Split: Dinner")
   cleaned = cleaned.replace(/^Group Split Bill(\s*-\s*)?/i, '').trim();
 
-  return cleaned.trim();
+  const result = cleaned.trim();
+  lruSet(cleanNotesCache, notes, result);
+  return result;
 }
 
 /**

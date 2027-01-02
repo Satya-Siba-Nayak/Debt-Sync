@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState, useId, useCallback } from 'react';
-import QRCode from 'qrcode';
 import { Modal } from '../ui/Modal';
 import { PhoneInput } from '../ui/PhoneInput';
 import { createClient } from '@/lib/supabase/client';
@@ -111,6 +110,7 @@ function AddPersonModalContent({
       const origin = typeof window !== 'undefined' ? window.location.origin : 'https://debt-sync.satya-nayak.dev';
       const url = `${origin}/directory?invite=${encodeURIComponent(token)}`;
       try {
+        const { default: QRCode } = await import('qrcode');
         const dataUrl = await QRCode.toDataURL(url, {
           width: 220,
           margin: 2,

@@ -1,14 +1,12 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import dynamic from 'next/dynamic';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
 import { BottomNav } from './BottomNav';
-import { RecordDebtModal, type PersonOption } from '../debts/RecordDebtModal';
-import { SplitBillModal } from '../debts/SplitBillModal';
-import { AddPersonModal } from '../directory/AddPersonModal';
-import { CreateGroupModal } from '../groups/CreateGroupModal';
-import { BugReportModal, ReportCategory } from '../feedback/BugReportModal';
+import type { PersonOption } from '../debts/RecordDebtModal';
+import type { ReportCategory } from '../feedback/BugReportModal';
 import { PWAInstallPrompt } from '../ui/PWAInstallPrompt';
 import { createClient } from '@/lib/supabase/client';
 import { useRouter } from 'next/navigation';
@@ -22,6 +20,33 @@ import {
   clearAuthSessionData,
   CachedProfile,
 } from '@/lib/utils/auth-session';
+import {
+  ensureRealtimeManager,
+  setCurrentUserProfileCache,
+  getCurrentUserProfileCache,
+} from '@/lib/stores/ledger-store';
+import type { Profile } from '@/lib/types/database';
+
+const RecordDebtModal = dynamic(
+  () => import('../debts/RecordDebtModal').then((m) => m.RecordDebtModal),
+  { ssr: false }
+);
+const SplitBillModal = dynamic(
+  () => import('../debts/SplitBillModal').then((m) => m.SplitBillModal),
+  { ssr: false }
+);
+const AddPersonModal = dynamic(
+  () => import('../directory/AddPersonModal').then((m) => m.AddPersonModal),
+  { ssr: false }
+);
+const CreateGroupModal = dynamic(
+  () => import('../groups/CreateGroupModal').then((m) => m.CreateGroupModal),
+  { ssr: false }
+);
+const BugReportModal = dynamic(
+  () => import('../feedback/BugReportModal').then((m) => m.BugReportModal),
+  { ssr: false }
+);
 
 interface RecordModalParams {
   contactId?: string;
@@ -63,18 +88,42 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [recordModalParams, setRecordModalParams] = useState<RecordModalParams | null>(null);
   // Hydrate profile after mount to avoid React #418 SSR/client hydration mismatches
   const [userProfile, setUserProfile] = useState<CachedProfile | null>(null);
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const router = useRouter();
 
-  // Lightweight Native Pull-to-Refresh state (mobile)
+  // Lightweight Native Pull-to-Refresh state (mobile) — transform driven via DOM refs to avoid per-pixel re-renders
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const ptrPillRef = useRef<HTMLDivElement>(null);
+  const ptrIconRef = useRef<HTMLSpanElement>(null);
+  const ptrDistanceRef = useRef<number>(0);
   const ptrStartYRef = useRef<number | null>(null);
   const ptrStartXRef = useRef<number>(0);
   const ptrStateRef = useRef<'idle' | 'pending' | 'pulling' | 'ignore'>('idle');
   const ptrThresholdFiredRef = useRef<boolean>(false);
   const ptrTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [ptrDistance, setPtrDistance] = useState(0);
+  const [ptrActive, setPtrActive] = useState(false);
+  const [ptrReady, setPtrReady] = useState(false);
   const [ptrRefreshing, setPtrRefreshing] = useState(false);
+
+  const applyPtrVisuals = (distance: number, refreshing: boolean) => {
+    const pill = ptrPillRef.current;
+    const icon = ptrIconRef.current;
+    const progress = Math.min(1, distance / PTR_THRESHOLD);
+    const visible = distance > 6 || refreshing;
+
+    if (pill) {
+      pill.style.visibility = visible ? 'visible' : 'hidden';
+      pill.style.transform = `translate(-50%, ${Math.round(Math.min(44, distance * 0.55))}px) scale(${0.8 + progress * 0.2})`;
+      pill.style.opacity = visible ? String(Math.min(1, progress * 1.25)) : '0';
+      pill.style.transition =
+        distance === 0 || refreshing
+          ? 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease'
+          : 'none';
+    }
+    if (icon) {
+      icon.style.transform = refreshing ? '' : `rotate(${Math.round(progress * 220)}deg)`;
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -108,7 +157,12 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     const scrollEl = scrollContainerRef.current;
     if (!scrollEl || scrollEl.scrollTop > 0) {
       ptrStateRef.current = 'ignore';
-      if (ptrDistance !== 0) setPtrDistance(0);
+      if (ptrDistanceRef.current !== 0) {
+        ptrDistanceRef.current = 0;
+        applyPtrVisuals(0, false);
+        setPtrActive(false);
+        setPtrReady(false);
+      }
       return;
     }
 
@@ -125,40 +179,61 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     }
 
     if (dy <= 0) {
-      setPtrDistance(0);
+      if (ptrDistanceRef.current !== 0) {
+        ptrDistanceRef.current = 0;
+        applyPtrVisuals(0, false);
+        setPtrActive(false);
+        setPtrReady(false);
+      }
       return;
     }
 
     const pulled = Math.min(PTR_MAX_PULL, dy * 0.48);
-    setPtrDistance(pulled);
+    ptrDistanceRef.current = pulled;
+    applyPtrVisuals(pulled, false);
+
+    if (pulled > 6 && !ptrActive) {
+      setPtrActive(true);
+    }
 
     if (pulled >= PTR_THRESHOLD && !ptrThresholdFiredRef.current) {
       ptrThresholdFiredRef.current = true;
+      setPtrReady(true);
       triggerHaptic('light');
     } else if (pulled < PTR_THRESHOLD && ptrThresholdFiredRef.current) {
       ptrThresholdFiredRef.current = false;
+      setPtrReady(false);
     }
   };
 
   const handlePtrTouchEnd = () => {
     const wasPulling = ptrStateRef.current === 'pulling';
-    const currentPull = ptrDistance;
+    const currentPull = ptrDistanceRef.current;
     ptrStartYRef.current = null;
     ptrStateRef.current = 'idle';
     ptrThresholdFiredRef.current = false;
 
     if (wasPulling && currentPull >= PTR_THRESHOLD && !ptrRefreshing) {
+      ptrDistanceRef.current = 52;
       setPtrRefreshing(true);
-      setPtrDistance(52);
+      setPtrActive(true);
+      setPtrReady(true);
+      applyPtrVisuals(52, true);
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       if (ptrTimeoutRef.current) clearTimeout(ptrTimeoutRef.current);
       ptrTimeoutRef.current = setTimeout(() => {
+        ptrDistanceRef.current = 0;
         setPtrRefreshing(false);
-        setPtrDistance(0);
+        setPtrActive(false);
+        setPtrReady(false);
+        applyPtrVisuals(0, false);
         ptrTimeoutRef.current = null;
       }, 800);
     } else {
-      setPtrDistance(0);
+      ptrDistanceRef.current = 0;
+      setPtrActive(false);
+      setPtrReady(false);
+      applyPtrVisuals(0, false);
     }
   };
 
@@ -233,6 +308,9 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      // Start the single session-wide Realtime manager once authenticated
+      ensureRealtimeManager(supabase, user.id);
+
       // Discard stale profile cache if it belongs to another user on this device; hydrate matching cache immediately
       const cached = getCachedUserProfile();
       if (cached && cached.id !== user.id) {
@@ -242,30 +320,25 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         setUserProfile(cached);
       }
 
-      let profile: {
-        id?: string;
-        full_name?: string | null;
-        email?: string | null;
-        avatar_url?: string | null;
-        recent_custom_avatars?: string[] | null;
-        is_admin?: boolean | null;
-      } | null = null;
+      let profile: Partial<Profile> | null = null;
 
       const { data: p1, error: p1Err } = await supabase
         .from('profiles')
-        .select('id, full_name, email, avatar_url, recent_custom_avatars, is_admin')
+        .select(
+          'id, full_name, email, phone, avatar_url, upi_id, recent_custom_avatars, is_admin, is_super_admin, is_shadow, is_verified, is_isolated, is_purged, claimed_at, secondary_emails, preferred_repayment_method, bank_name, bank_account_number, bank_ifsc, bank_account_holder_name, created_at'
+        )
         .eq('id', user.id)
         .single();
 
       if (!p1Err && p1) {
-        profile = p1;
+        profile = p1 as Partial<Profile>;
       } else {
         const { data: p2 } = await supabase
           .from('profiles')
           .select('id, full_name, email, avatar_url')
           .eq('id', user.id)
           .single();
-        profile = p2;
+        profile = p2 as Partial<Profile> | null;
       }
 
       const recentFromDb = Array.isArray(profile?.recent_custom_avatars)
@@ -281,8 +354,33 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         is_admin: Boolean(profile?.is_admin),
       };
 
+      const fullProfileCache: Profile = {
+        id: user.id,
+        email: profile?.email || user.email || '',
+        full_name: profile?.full_name || user.user_metadata?.full_name || user.email || '',
+        phone: profile?.phone ?? null,
+        avatar_url: profile?.avatar_url ?? null,
+        upi_id: profile?.upi_id ?? null,
+        preferred_repayment_method: profile?.preferred_repayment_method ?? null,
+        bank_name: profile?.bank_name ?? null,
+        bank_account_number: profile?.bank_account_number ?? null,
+        bank_ifsc: profile?.bank_ifsc ?? null,
+        bank_account_holder_name: profile?.bank_account_holder_name ?? null,
+        is_shadow: Boolean(profile?.is_shadow),
+        is_admin: Boolean(profile?.is_admin),
+        is_super_admin: Boolean(profile?.is_super_admin),
+        is_isolated: Boolean(profile?.is_isolated),
+        is_verified: Boolean(profile?.is_verified),
+        is_purged: Boolean(profile?.is_purged),
+        claimed_at: profile?.claimed_at ?? null,
+        secondary_emails: Array.isArray(profile?.secondary_emails) ? profile.secondary_emails : undefined,
+        recent_custom_avatars: recentFromDb,
+        created_at: profile?.created_at || new Date().toISOString(),
+      };
+
       setUserProfile(resolved);
       setCachedUserProfile(resolved);
+      setCurrentUserProfileCache(user.id, fullProfileCache);
     }
     loadUser();
 
@@ -306,6 +404,18 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           is_admin: detail.isAdmin !== undefined ? detail.isAdmin : prev?.is_admin,
         };
         setCachedUserProfile(updated);
+        if (updated.id) {
+          const existing = getCurrentUserProfileCache(updated.id)?.data;
+          if (existing) {
+            setCurrentUserProfileCache(updated.id, {
+              ...existing,
+              full_name: updated.full_name ?? existing.full_name,
+              avatar_url: updated.avatar_url ?? existing.avatar_url,
+              recent_custom_avatars: updated.recent_custom_avatars ?? existing.recent_custom_avatars,
+              is_admin: updated.is_admin ?? existing.is_admin,
+            });
+          }
+        }
         return updated;
       });
     };
@@ -313,8 +423,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('debtsync:user_updated', handleUserUpdated);
   }, [router, supabase]);
 
-  const ptrProgress = Math.min(1, ptrDistance / PTR_THRESHOLD);
-  const showPtrIndicator = ptrDistance > 6 || ptrRefreshing;
+  const showPtrIndicator = ptrActive || ptrRefreshing;
 
   return (
     <div className="flex h-[100dvh] max-h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] text-[var(--on-background)] font-sans">
@@ -350,41 +459,37 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           }}
         />
 
-        {/* Mobile Pull-to-Refresh Floating Pill */}
-        {showPtrIndicator && (
-          <div
-            aria-live="polite"
-            className="md:hidden fixed left-1/2 z-[25] pointer-events-none"
-            style={{
-              top: 'calc(3.75rem + env(safe-area-inset-top, 0px))',
-              transform: `translate(-50%, ${Math.round(Math.min(44, ptrDistance * 0.55))}px) scale(${0.8 + ptrProgress * 0.2})`,
-              opacity: Math.min(1, ptrProgress * 1.25),
-              transition: ptrDistance === 0 || ptrRefreshing ? 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease' : 'none',
-            }}
-          >
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container-lowest)]/95 border border-[var(--outline-variant)]/40 shadow-lg backdrop-blur-md">
-              <span
-                className={`material-symbols-outlined text-[18px] text-[var(--primary)] ${
-                  ptrRefreshing ? 'animate-spin' : ''
-                }`}
-                style={
-                  ptrRefreshing
-                    ? undefined
-                    : { transform: `rotate(${Math.round(ptrProgress * 220)}deg)` }
-                }
-              >
-                {ptrRefreshing ? 'progress_activity' : 'refresh'}
-              </span>
-              <span className="text-[11px] font-bold text-[var(--on-surface)] whitespace-nowrap">
-                {ptrRefreshing
-                  ? 'Refreshing...'
-                  : ptrProgress >= 1
-                  ? 'Release to refresh'
-                  : 'Pull to refresh'}
-              </span>
-            </div>
+        {/* Mobile Pull-to-Refresh Floating Pill (DOM ref-driven transform/opacity) */}
+        <div
+          ref={ptrPillRef}
+          aria-live="polite"
+          aria-hidden={!showPtrIndicator}
+          className="md:hidden fixed left-1/2 z-[25] pointer-events-none"
+          style={{
+            top: 'calc(3.75rem + env(safe-area-inset-top, 0px))',
+            visibility: showPtrIndicator ? 'visible' : 'hidden',
+            opacity: showPtrIndicator ? 1 : 0,
+            transform: 'translate(-50%, 0px) scale(0.8)',
+          }}
+        >
+          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--surface-container-lowest)]/95 border border-[var(--outline-variant)]/40 shadow-lg backdrop-blur-md">
+            <span
+              ref={ptrIconRef}
+              className={`material-symbols-outlined text-[18px] text-[var(--primary)] ${
+                ptrRefreshing ? 'animate-spin' : ''
+              }`}
+            >
+              {ptrRefreshing ? 'progress_activity' : 'refresh'}
+            </span>
+            <span className="text-[11px] font-bold text-[var(--on-surface)] whitespace-nowrap">
+              {ptrRefreshing
+                ? 'Refreshing...'
+                : ptrReady
+                ? 'Release to refresh'
+                : 'Pull to refresh'}
+            </span>
           </div>
-        )}
+        </div>
 
         <main className="flex-1 p-3.5 sm:p-4 md:px-6 lg:px-8 md:py-6 pb-[calc(6.25rem+env(safe-area-inset-bottom,0px))] md:pb-10 max-w-[1360px] mx-auto w-full min-w-0">
           {children}
@@ -401,66 +506,76 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
       />
 
       {/* Global Record New Debt Modal */}
-      <RecordDebtModal
-        isOpen={isRecordModalOpen}
-        preselectedContactId={recordModalParams?.contactId}
-        preselectedPerson={recordModalParams?.person}
-        onClose={() => {
-          setIsRecordModalOpen(false);
-          setRecordModalParams(null);
-        }}
-        onSwitchToSplit={() => {
-          setIsRecordModalOpen(false);
-          setIsSplitModalOpen(true);
-        }}
-        onDebtCreated={() => {
-          window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-        }}
-      />
+      {isRecordModalOpen && (
+        <RecordDebtModal
+          isOpen={isRecordModalOpen}
+          preselectedContactId={recordModalParams?.contactId}
+          preselectedPerson={recordModalParams?.person}
+          onClose={() => {
+            setIsRecordModalOpen(false);
+            setRecordModalParams(null);
+          }}
+          onSwitchToSplit={() => {
+            setIsRecordModalOpen(false);
+            setIsSplitModalOpen(true);
+          }}
+          onDebtCreated={() => {
+            window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+          }}
+        />
+      )}
 
       {/* Global Split Bill & Group Expenses Modal */}
-      <SplitBillModal
-        isOpen={isSplitModalOpen}
-        onClose={() => setIsSplitModalOpen(false)}
-        onSwitchToSingle={() => {
-          setIsSplitModalOpen(false);
-          setRecordModalParams(null);
-          setIsRecordModalOpen(true);
-        }}
-        onSplitCreated={() => {
-          window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-        }}
-      />
+      {isSplitModalOpen && (
+        <SplitBillModal
+          isOpen={isSplitModalOpen}
+          onClose={() => setIsSplitModalOpen(false)}
+          onSwitchToSingle={() => {
+            setIsSplitModalOpen(false);
+            setRecordModalParams(null);
+            setIsRecordModalOpen(true);
+          }}
+          onSplitCreated={() => {
+            window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+          }}
+        />
+      )}
 
       {/* Global Add Person Modal */}
-      <AddPersonModal
-        isOpen={isAddPersonOpen}
-        onClose={() => setIsAddPersonOpen(false)}
-        onPersonAdded={() => {
-          window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-        }}
-      />
+      {isAddPersonOpen && (
+        <AddPersonModal
+          isOpen={isAddPersonOpen}
+          onClose={() => setIsAddPersonOpen(false)}
+          onPersonAdded={() => {
+            window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+          }}
+        />
+      )}
 
       {/* Global Create Group / Project Modal */}
-      <CreateGroupModal
-        isOpen={isCreateGroupOpen}
-        onClose={() => setIsCreateGroupOpen(false)}
-        onCreated={(groupId) => {
-          window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-          router.push(`/groups/detail?id=${encodeURIComponent(groupId)}`);
-        }}
-      />
+      {isCreateGroupOpen && (
+        <CreateGroupModal
+          isOpen={isCreateGroupOpen}
+          onClose={() => setIsCreateGroupOpen(false)}
+          onCreated={(groupId) => {
+            window.dispatchEvent(new CustomEvent('debtsync:refresh'));
+            router.push(`/groups/detail?id=${encodeURIComponent(groupId)}`);
+          }}
+        />
+      )}
 
       {/* Global Bug & Feedback Modal */}
-      <BugReportModal
-        isOpen={isBugReportOpen}
-        onClose={() => {
-          setIsBugReportOpen(false);
-          setBugReportParams(null);
-        }}
-        initialError={bugReportParams?.error}
-        initialCategory={bugReportParams?.category}
-      />
+      {isBugReportOpen && (
+        <BugReportModal
+          isOpen={isBugReportOpen}
+          onClose={() => {
+            setIsBugReportOpen(false);
+            setBugReportParams(null);
+          }}
+          initialError={bugReportParams?.error}
+          initialCategory={bugReportParams?.category}
+        />
+      )}
 
       {/* PWA Install Prompt */}
       <PWAInstallPrompt />

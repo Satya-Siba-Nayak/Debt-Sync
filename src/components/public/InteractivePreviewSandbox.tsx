@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useId } from 'react';
+import React, { useState, useEffect, useId, useRef } from 'react';
 import { Avatar } from '@/components/ui/Avatar';
 import { BrandIcon } from '@/components/ui/BrandLogo';
 import { Chip } from '@/components/ui/Chip';
@@ -240,6 +240,85 @@ const INITIAL_PEOPLE: Array<{
 
 const SAMPLE_DEBT_ID = '81d9115e-d237-49eb-8be5-16bb3a9ea408';
 
+function DemoLiveTicker({ resetKey }: { resetKey: number }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const wholeRef = useRef<HTMLSpanElement | null>(null);
+  const fracRef = useRef<HTMLSpanElement | null>(null);
+  const valRef = useRef(26903);
+
+  useEffect(() => {
+    valRef.current = 26903;
+    if (wholeRef.current) wholeRef.current.textContent = '2';
+    if (fracRef.current) fracRef.current.textContent = '.6903';
+  }, [resetKey]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    let isVisible = false;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+
+    const updateDom = () => {
+      const val = valRef.current;
+      if (wholeRef.current) wholeRef.current.textContent = String(Math.floor(val / 10000));
+      if (fracRef.current) fracRef.current.textContent = `.${String(val % 10000).padStart(4, '0')}`;
+    };
+
+    const start = () => {
+      if (intervalId || !isVisible || document.hidden) return;
+      intervalId = setInterval(() => {
+        valRef.current += 7;
+        updateDom();
+      }, 180);
+    };
+
+    const stop = () => {
+      if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined' && container) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          isVisible = Boolean(entries[0]?.isIntersecting);
+          if (isVisible && !document.hidden) start();
+          else stop();
+        },
+        { threshold: 0 }
+      );
+      observer.observe(container);
+    } else {
+      isVisible = true;
+      start();
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stop();
+      observer?.disconnect();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={containerRef}
+      className="font-numeric-ticker font-extrabold tracking-tight mt-2 flex items-baseline justify-center"
+    >
+      <span className="text-3xl text-teal-200 mr-1">₹</span>
+      <span ref={wholeRef} className="text-6xl text-white">2</span>
+      <span ref={fracRef} className="text-2xl text-teal-200 ml-0.5">.6903</span>
+    </div>
+  );
+}
+
 export function InteractivePreviewSandbox({
   activeTab,
   fallbackScreenshotUrl,
@@ -252,17 +331,7 @@ export function InteractivePreviewSandbox({
   const [isFullSizeOpen, setIsFullSizeOpen] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
 
-  const [tickerVal, setTickerVal] = useState(26903);
-  useEffect(() => {
-    if (activeTab !== 'dashboard') return;
-    const interval = setInterval(() => {
-      setTickerVal((prev) => prev + 7);
-    }, 180);
-    return () => clearInterval(interval);
-  }, [activeTab]);
-
-  const tickerWhole = Math.floor(tickerVal / 10000);
-  const tickerFrac = String(tickerVal % 10000).padStart(4, '0');
+  const [tickerResetKey, setTickerResetKey] = useState(0);
 
   const [chartMode, setChartMode] = useState<'growth' | 'cashflow'>('growth');
   const [chartDays, setChartDays] = useState<'30D' | '90D' | '1Y'>('30D');
@@ -294,7 +363,7 @@ export function InteractivePreviewSandbox({
 
   const resetDemoState = () => {
     setViewMode('interactive');
-    setTickerVal(26903);
+    setTickerResetKey((k) => k + 1);
     setChartMode('growth');
     setChartDays('30D');
     setActiveLedgersCount(31);
@@ -843,11 +912,7 @@ export function InteractivePreviewSandbox({
                     <div className="text-[11px] uppercase tracking-wider text-teal-100/90 font-semibold">
                       Accrued Interest Earned
                     </div>
-                    <div className="font-numeric-ticker font-extrabold tracking-tight mt-2 flex items-baseline justify-center">
-                      <span className="text-3xl text-teal-200 mr-1">₹</span>
-                      <span className="text-6xl text-white">{tickerWhole}</span>
-                      <span className="text-2xl text-teal-200 ml-0.5">.{tickerFrac}</span>
-                    </div>
+                    <DemoLiveTicker resetKey={tickerResetKey} />
                     <div className="text-xs text-teal-100/90 mt-2 flex items-center justify-center gap-3 font-numeric-ticker">
                       <span>
                         Earned: <strong className="text-white">+₹2.69</strong>
@@ -2049,6 +2114,10 @@ export function InteractivePreviewSandbox({
             <img
               src={fallbackScreenshotUrl}
               alt="DebtSync application screenshot"
+              width={1440}
+              height={900}
+              loading="lazy"
+              decoding="async"
               className="w-full h-auto rounded-xl object-contain max-h-[560px] mx-auto shadow-lg"
             />
           </div>

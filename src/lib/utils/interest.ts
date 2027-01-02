@@ -67,6 +67,36 @@ export function isDebtPurgedByAdmin(debt: Partial<Debt> | null | undefined): boo
   );
 }
 
+const EMPTY_PAYMENTS: Payment[] = [];
+
+/**
+ * Groups payments by `debt_id` in a single O(P) pass.
+ */
+export function groupPaymentsByDebt(payments: Payment[] = []): Map<string, Payment[]> {
+  const map = new Map<string, Payment[]>();
+  if (!payments || payments.length === 0) return map;
+  for (let i = 0; i < payments.length; i++) {
+    const p = payments[i];
+    if (!p || !p.debt_id) continue;
+    let bucket = map.get(p.debt_id);
+    if (!bucket) {
+      bucket = [];
+      map.set(p.debt_id, bucket);
+    }
+    bucket.push(p);
+  }
+  return map;
+}
+
+function getTodayLocalMidnightMs(): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+}
+
+function toTimestampMs(value: Date | number): number {
+  return typeof value === 'number' ? value : value.getTime();
+}
+
 /**
  * Calculates current outstanding balance using unified declining-balance accrual.
  * Parity with SQL `public.calculate_debt_obligation(debt_id, as_of)`:
@@ -78,29 +108,53 @@ export function isDebtPurgedByAdmin(debt: Partial<Debt> | null | undefined): boo
  */
 export function calculateDebtBalance(
   debt: Debt,
-  payments: Payment[] = [],
-  asOfDate: Date = new Date()
+  payments: Payment[] = EMPTY_PAYMENTS,
+  asOfDate: Date | number = Date.now()
 ): DebtBalanceCalculation {
   const principal = round2(Number(debt.principal) || 0);
-
-  const verifiedPayments = payments
-    .filter(isVerifiedEffectivePayment)
-    .sort((a, b) => {
-      const diff = new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
-      if (diff !== 0) return diff;
-      return String(a.id || '').localeCompare(String(b.id || ''));
-    });
-
-  const pendingPayments = payments.filter(
-    (p) => p.is_verified === false && !isDisputedPayment(p)
-  );
-  const disputedPayments = payments.filter(isDisputedPayment);
-
-  const totalPaid = round2(verifiedPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
-  const pendingVerificationPaid = round2(pendingPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
-  const disputedPaid = round2(disputedPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0));
-
   const isPurged = isDebtPurgedByAdmin(debt);
+  const rate = Number(debt.interest_rate) || 0;
+  const needsAccrual =
+    debt.status !== 'declined' &&
+    !isPurged &&
+    debt.status !== 'settled' &&
+    debt.status !== 'pending' &&
+    debt.interest_type !== 'none' &&
+    rate > 0;
+
+  let totalPaidRaw = 0;
+  let pendingPaidRaw = 0;
+  let disputedPaidRaw = 0;
+  const verifiedEntries: Array<{ time: number; amount: number; idStr: string }> | null =
+    needsAccrual && payments.length > 0 ? [] : null;
+
+  for (let i = 0; i < payments.length; i++) {
+    const p = payments[i];
+    if (!p) continue;
+    const amt = Number(p.amount) || 0;
+    const disputed = isDisputedPayment(p);
+
+    if (isVerifiedEffectivePayment(p)) {
+      totalPaidRaw += amt;
+      if (verifiedEntries) {
+        verifiedEntries.push({
+          time: Date.parse(p.created_at),
+          amount: amt,
+          idStr: String(p.id || ''),
+        });
+      }
+    } else if (p.is_verified === false && !disputed) {
+      pendingPaidRaw += amt;
+    }
+
+    if (disputed) {
+      disputedPaidRaw += amt;
+    }
+  }
+
+  const totalPaid = round2(totalPaidRaw);
+  const pendingVerificationPaid = round2(pendingPaidRaw);
+  const disputedPaid = round2(disputedPaidRaw);
 
   // Declined or purged agreements are void: balance is 0 and no interest accrues
   if (debt.status === 'declined' || isPurged) {
@@ -130,8 +184,7 @@ export function calculateDebtBalance(
   }
 
   // Pending or interest-free agreements accrue 0 interest
-  const rate = Number(debt.interest_rate) || 0;
-  if (debt.status === 'pending' || debt.interest_type === 'none' || rate <= 0) {
+  if (!needsAccrual) {
     let currentBalance = Math.max(0, round2(principal - totalPaid));
     if (currentBalance <= SETTLEMENT_TOLERANCE) currentBalance = 0;
 
@@ -146,13 +199,21 @@ export function calculateDebtBalance(
     };
   }
 
+  if (verifiedEntries && verifiedEntries.length > 1) {
+    verifiedEntries.sort((a, b) => {
+      const diff = a.time - b.time;
+      if (diff !== 0) return diff;
+      return a.idStr.localeCompare(b.idStr);
+    });
+  }
+
   // Declining-balance segment accrual from created_at to asOfDate
   const annualRate = rate / 100;
   const freq = debt.compound_freq || 'monthly';
   const n = freq === 'daily' ? 365.0 : freq === 'weekly' ? 52.0 : freq === 'yearly' ? 1.0 : 12.0;
 
-  const asOfMs = asOfDate.getTime();
-  let cursorMs = new Date(debt.created_at).getTime();
+  const asOfMs = toTimestampMs(asOfDate);
+  let cursorMs = Date.parse(debt.created_at);
   let balance = principal;
   let rawAccruedInterest = 0;
 
@@ -168,14 +229,16 @@ export function calculateDebtBalance(
     rawAccruedInterest += Math.max(0, balance - prev);
   };
 
-  for (const p of verifiedPayments) {
-    const pTime = new Date(p.created_at).getTime();
-    if (pTime > asOfMs) break;
-    const segMs = Math.max(cursorMs, pTime);
-    const diffDays = (segMs - cursorMs) / (1000 * 60 * 60 * 24);
-    accrueSegment(diffDays);
-    cursorMs = segMs;
-    balance = Math.max(0, balance - (Number(p.amount) || 0));
+  if (verifiedEntries) {
+    for (let i = 0; i < verifiedEntries.length; i++) {
+      const entry = verifiedEntries[i];
+      if (entry.time > asOfMs) break;
+      const segMs = Math.max(cursorMs, entry.time);
+      const diffDays = (segMs - cursorMs) / (1000 * 60 * 60 * 24);
+      accrueSegment(diffDays);
+      cursorMs = segMs;
+      balance = Math.max(0, balance - entry.amount);
+    }
   }
 
   // Final segment to asOfDate
@@ -211,20 +274,26 @@ export function calculateDebtBalance(
  */
 export function calculatePortfolioAccrualRates(
   debts: Debt[],
-  payments: Payment[] = [],
-  userId?: string
+  paymentsOrMap: Payment[] | Map<string, Payment[]> = EMPTY_PAYMENTS,
+  userId?: string,
+  nowInput?: Date | number
 ) {
   let dailyInterestGrowth = 0;
   let monthlyInterestGrowth = 0;
   let borrowingDailyInterestGrowth = 0;
   let borrowingMonthlyInterestGrowth = 0;
 
-  for (const debt of debts) {
+  const paymentsMap =
+    paymentsOrMap instanceof Map ? paymentsOrMap : groupPaymentsByDebt(paymentsOrMap);
+  const asOfMs = nowInput === undefined ? Date.now() : toTimestampMs(nowInput);
+
+  for (let i = 0; i < debts.length; i++) {
+    const debt = debts[i];
     if (debt.status !== 'active' || isDebtPurgedByAdmin(debt)) continue;
     if (debt.interest_type === 'none' || !debt.interest_rate || debt.interest_rate <= 0) continue;
 
-    const debtPayments = payments.filter((p) => p.debt_id === debt.id);
-    const calc = calculateDebtBalance(debt, debtPayments);
+    const debtPayments = paymentsMap.get(debt.id) ?? EMPTY_PAYMENTS;
+    const calc = calculateDebtBalance(debt, debtPayments, asOfMs);
     if (calc.currentBalance <= SETTLEMENT_TOLERANCE) continue;
 
     const rate = Number(debt.interest_rate) / 100;
@@ -298,7 +367,8 @@ export function projectDebtGrowth(
 export function isDebtOverdue(
   dueDate?: string | null,
   status?: string,
-  currentBalance?: number
+  currentBalance?: number,
+  todayMidnightMs?: number
 ): boolean {
   if (!dueDate || status === 'settled' || status === 'declined' || status === 'purged' || status === 'pending') {
     return false;
@@ -306,8 +376,7 @@ export function isDebtOverdue(
   if (currentBalance !== undefined && currentBalance <= SETTLEMENT_TOLERANCE) return false;
   const dueDay = parseLocalCalendarDay(dueDate);
   if (dueDay === null) return false;
-  const now = new Date();
-  const nowDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const nowDay = todayMidnightMs !== undefined ? todayMidnightMs : getTodayLocalMidnightMs();
   return dueDay < nowDay;
 }
 
@@ -315,17 +384,19 @@ export function isDebtOverdue(
  * Returns the effective status of a debt.
  * If a debt has status === 'active' (or disputed) but its remaining balance
  * is <= 0.01, its effective status is 'settled'.
+ * Pass `precomputedBalance` to avoid recomputing `calculateDebtBalance`.
  */
 export function getEffectiveDebtStatus(
   debt: Pick<Debt, 'id' | 'status' | 'principal' | 'interest_type' | 'interest_rate' | 'compound_freq' | 'created_at'> & { notes?: string | null },
-  payments: Payment[] = []
+  payments: Payment[] = EMPTY_PAYMENTS,
+  precomputedBalance?: DebtBalanceCalculation
 ): 'pending' | 'active' | 'settled' | 'declined' | 'purged' | 'disputed' {
   if (debt.status === 'purged' || isDebtPurgedByAdmin(debt)) return 'purged';
   if (debt.status === 'declined') return 'declined';
   if (debt.status === 'pending') return 'pending';
   if (debt.status === 'settled') return 'settled';
 
-  const calc = calculateDebtBalance(debt as Debt, payments);
+  const calc = precomputedBalance ?? calculateDebtBalance(debt as Debt, payments);
   if (calc.currentBalance <= SETTLEMENT_TOLERANCE) {
     return 'settled';
   }
@@ -344,33 +415,69 @@ export const DEBT_STATUS_PRIORITY: Record<string, number> = {
 
 export function sortDebtsActiveFirst<
   T extends Pick<Debt, 'id' | 'status' | 'created_at'> & { due_date?: string | null; settled_at?: string | null }
->(debtsList: T[], allPayments?: Payment[]): T[] {
-  return [...debtsList].sort((a, b) => {
-    const aPayments = allPayments ? allPayments.filter((p) => p.debt_id === a.id) : [];
-    const bPayments = allPayments ? allPayments.filter((p) => p.debt_id === b.id) : [];
-    const aStatus = allPayments ? getEffectiveDebtStatus(a as unknown as Debt, aPayments) : a.status;
-    const bStatus = allPayments ? getEffectiveDebtStatus(b as unknown as Debt, bPayments) : b.status;
+>(
+  debtsList: T[],
+  allPaymentsOrMap?: Payment[] | Map<string, Payment[]>,
+  precomputedBalances?: Map<string, DebtBalanceCalculation>
+): T[] {
+  if (debtsList.length <= 1) return [...debtsList];
 
-    const aCalc = allPayments ? calculateDebtBalance(a as unknown as Debt, aPayments) : undefined;
-    const bCalc = allPayments ? calculateDebtBalance(b as unknown as Debt, bPayments) : undefined;
+  const hasPaymentsInput = allPaymentsOrMap !== undefined || precomputedBalances !== undefined;
+  const paymentsMap =
+    allPaymentsOrMap instanceof Map
+      ? allPaymentsOrMap
+      : allPaymentsOrMap
+      ? groupPaymentsByDebt(allPaymentsOrMap)
+      : null;
 
-    const aOverdue = aStatus === 'active' && isDebtOverdue(a.due_date, aStatus, aCalc?.currentBalance);
-    const bOverdue = bStatus === 'active' && isDebtOverdue(b.due_date, bStatus, bCalc?.currentBalance);
+  const nowMs = Date.now();
+  const todayMidnightMs = getTodayLocalMidnightMs();
 
-    if (aOverdue && !bOverdue) return -1;
-    if (!aOverdue && bOverdue) return 1;
-    if (aOverdue && bOverdue) {
-      const dateA = a.due_date ? new Date(a.due_date).getTime() : 0;
-      const dateB = b.due_date ? new Date(b.due_date).getTime() : 0;
-      if (dateA !== dateB) return dateA - dateB;
+  const decorated = new Array<{
+    debt: T;
+    isOverdue: boolean;
+    dueTime: number;
+    priority: number;
+    createdTime: number;
+  }>(debtsList.length);
+
+  for (let i = 0; i < debtsList.length; i++) {
+    const d = debtsList[i];
+    let effectiveStatus: string = d.status;
+    let calc: DebtBalanceCalculation | undefined;
+
+    if (hasPaymentsInput) {
+      const dPayments = paymentsMap?.get(d.id) ?? EMPTY_PAYMENTS;
+      calc = precomputedBalances?.get(d.id) ?? calculateDebtBalance(d as unknown as Debt, dPayments, nowMs);
+      effectiveStatus = getEffectiveDebtStatus(d as unknown as Debt, dPayments, calc);
     }
 
-    const pA = DEBT_STATUS_PRIORITY[aStatus] ?? 99;
-    const pB = DEBT_STATUS_PRIORITY[bStatus] ?? 99;
-    if (pA !== pB) return pA - pB;
+    const overdue =
+      effectiveStatus === 'active' &&
+      isDebtOverdue(d.due_date, effectiveStatus, calc?.currentBalance, todayMidnightMs);
 
-    return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    decorated[i] = {
+      debt: d,
+      isOverdue: overdue,
+      dueTime: overdue && d.due_date ? Date.parse(d.due_date) : 0,
+      priority: DEBT_STATUS_PRIORITY[effectiveStatus] ?? 99,
+      createdTime: Date.parse(d.created_at),
+    };
+  }
+
+  decorated.sort((a, b) => {
+    if (a.isOverdue && !b.isOverdue) return -1;
+    if (!a.isOverdue && b.isOverdue) return 1;
+    if (a.isOverdue && b.isOverdue && a.dueTime !== b.dueTime) {
+      return a.dueTime - b.dueTime;
+    }
+
+    if (a.priority !== b.priority) return a.priority - b.priority;
+
+    return b.createdTime - a.createdTime;
   });
+
+  return decorated.map((item) => item.debt);
 }
 
 export function sortPaymentsPendingFirst<

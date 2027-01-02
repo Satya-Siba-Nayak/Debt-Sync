@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import QRCode from 'qrcode';
 import { Modal } from '@/components/ui/Modal';
 import { Avatar } from '@/components/ui/Avatar';
 import { useToast } from '@/components/ui/ToastProvider';
@@ -131,12 +130,15 @@ export function RecordGroupSettlementModal({
     }
 
     let cancelled = false;
-    QRCode.toDataURL(upiLink, {
-      width: 220,
-      margin: 1.5,
-      color: { dark: '#000000', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
-    })
+    import('qrcode')
+      .then(({ default: QRCode }) =>
+        QRCode.toDataURL(upiLink, {
+          width: 220,
+          margin: 1.5,
+          color: { dark: '#000000', light: '#FFFFFF' },
+          errorCorrectionLevel: 'M',
+        })
+      )
       .then((url) => {
         if (!cancelled) setQrDataUrl(url);
       })

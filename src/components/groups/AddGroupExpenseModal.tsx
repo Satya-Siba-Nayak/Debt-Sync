@@ -61,7 +61,12 @@ function toCents(val: number): number {
   return Math.round((val + (val >= 0 ? Number.EPSILON : -Number.EPSILON)) * 100);
 }
 
-export function AddGroupExpenseModal({
+export function AddGroupExpenseModal(props: AddGroupExpenseModalProps) {
+  if (!props.isOpen) return null;
+  return <AddGroupExpenseModalInner {...props} />;
+}
+
+function AddGroupExpenseModalInner({
   isOpen,
   onClose,
   group,

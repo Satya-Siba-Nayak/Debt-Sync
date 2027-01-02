@@ -1,12 +1,31 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Chart, registerables } from 'chart.js';
+import {
+  Chart,
+  LineController,
+  LineElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler,
+} from 'chart.js';
 import { Debt, Payment } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import { generatePersonGrowthData } from '@/lib/utils/chart-data';
 
-Chart.register(...registerables);
+Chart.register(
+  LineController,
+  LineElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler
+);
 
 interface PersonAnalyticsChartProps {
   debts: Debt[];
@@ -16,7 +35,7 @@ interface PersonAnalyticsChartProps {
   personName?: string;
 }
 
-export function PersonAnalyticsChart({
+export const PersonAnalyticsChart = React.memo(function PersonAnalyticsChart({
   debts,
   payments,
   currentUserId,
@@ -46,14 +65,18 @@ export function PersonAnalyticsChart({
   );
 
   useEffect(() => {
+    return () => {
+      if (chartInstanceRef.current) {
+        chartInstanceRef.current.destroy();
+        chartInstanceRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!canvasRef.current) return;
     const ctx = canvasRef.current.getContext('2d');
     if (!ctx) return;
-
-    if (chartInstanceRef.current) {
-      chartInstanceRef.current.destroy();
-      chartInstanceRef.current = null;
-    }
 
     const isDark = document.documentElement.classList.contains('dark');
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.06)';
@@ -66,108 +89,113 @@ export function PersonAnalyticsChart({
     gradBalance.addColorStop(0, isDark ? 'rgba(45, 212, 191, 0.30)' : 'rgba(15, 118, 110, 0.22)');
     gradBalance.addColorStop(1, 'rgba(45, 212, 191, 0.0)');
 
+    const datasets = [
+      {
+        label: 'Net Balance (Historical)',
+        data: chartData.historicalBalance,
+        borderColor: isDark ? '#2dd4bf' : '#0f766e',
+        backgroundColor: gradBalance,
+        fill: true,
+        borderWidth: 2.5,
+        tension: 0.3,
+        pointRadius: 0,
+        pointHoverRadius: 5,
+        pointHoverBackgroundColor: isDark ? '#2dd4bf' : '#0f766e',
+        spanGaps: false,
+      },
+      {
+        label: 'Net Balance (Projected)',
+        data: chartData.projectedBalance,
+        borderColor: isDark ? '#2dd4bf' : '#0f766e',
+        borderDash: [5, 4],
+        borderWidth: 2,
+        fill: false,
+        tension: 0.3,
+        pointRadius: 0,
+        pointHoverRadius: 5,
+        spanGaps: false,
+      },
+      {
+        label: 'Total Repaid',
+        data: chartData.cumulativeRepayments,
+        borderColor: isDark ? '#34d399' : '#059669',
+        borderWidth: 2,
+        fill: false,
+        tension: 0.2,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+        spanGaps: true,
+      },
+    ];
+
+    const options = {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: {
+        mode: 'index' as const,
+        intersect: false,
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: tooltipBg,
+          titleColor: tooltipText,
+          bodyColor: tooltipText,
+          borderColor: tooltipBorder,
+          borderWidth: 1,
+          padding: 10,
+          boxPadding: 4,
+          bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+          titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold' as const, size: 13 },
+          callbacks: {
+            label: (context: { parsed: { y: number | null }; dataset: { label?: string } }) => {
+              const val = context.parsed.y;
+              if (val === null || val === undefined) return '';
+              const dsLabel = context.dataset.label || '';
+              return `${dsLabel}: ${formatCurrency(val, currency, { showDecimals: true })}`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          grid: { color: gridColor },
+          ticks: {
+            color: textColor,
+            font: { family: 'JetBrains Mono, monospace', size: 10 },
+            maxRotation: 0,
+            autoSkip: true,
+            maxTicksLimit: 6,
+            autoSkipPadding: 16,
+          },
+        },
+        y: {
+          grid: { color: gridColor },
+          ticks: {
+            color: textColor,
+            font: { family: 'JetBrains Mono, monospace', size: 11 },
+            callback: (v: string | number) => formatCurrency(Number(v), currency),
+          },
+        },
+      },
+    };
+
+    if (chartInstanceRef.current) {
+      chartInstanceRef.current.data.labels = chartData.labels;
+      chartInstanceRef.current.data.datasets = datasets;
+      chartInstanceRef.current.options = options;
+      chartInstanceRef.current.update('none');
+      return;
+    }
+
     chartInstanceRef.current = new Chart(ctx, {
       type: 'line',
       data: {
         labels: chartData.labels,
-        datasets: [
-          {
-            label: 'Net Balance (Historical)',
-            data: chartData.historicalBalance,
-            borderColor: isDark ? '#2dd4bf' : '#0f766e',
-            backgroundColor: gradBalance,
-            fill: true,
-            borderWidth: 2.5,
-            tension: 0.3,
-            pointRadius: 0,
-            pointHoverRadius: 5,
-            pointHoverBackgroundColor: isDark ? '#2dd4bf' : '#0f766e',
-            spanGaps: false,
-          },
-          {
-            label: 'Net Balance (Projected)',
-            data: chartData.projectedBalance,
-            borderColor: isDark ? '#2dd4bf' : '#0f766e',
-            borderDash: [5, 4],
-            borderWidth: 2,
-            fill: false,
-            tension: 0.3,
-            pointRadius: 0,
-            pointHoverRadius: 5,
-            spanGaps: false,
-          },
-          {
-            label: 'Total Repaid',
-            data: chartData.cumulativeRepayments,
-            borderColor: isDark ? '#34d399' : '#059669',
-            borderWidth: 2,
-            fill: false,
-            tension: 0.2,
-            pointRadius: 0,
-            pointHoverRadius: 4,
-            spanGaps: true,
-          },
-        ],
+        datasets,
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: {
-          mode: 'index',
-          intersect: false,
-        },
-        plugins: {
-          legend: { display: false },
-          tooltip: {
-            backgroundColor: tooltipBg,
-            titleColor: tooltipText,
-            bodyColor: tooltipText,
-            borderColor: tooltipBorder,
-            borderWidth: 1,
-            padding: 10,
-            boxPadding: 4,
-            bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
-            titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
-            callbacks: {
-              label: (context) => {
-                const val = context.parsed.y;
-                if (val === null || val === undefined) return '';
-                const dsLabel = context.dataset.label || '';
-                return `${dsLabel}: ${formatCurrency(val, currency, { showDecimals: true })}`;
-              },
-            },
-          },
-        },
-        scales: {
-          x: {
-            grid: { color: gridColor },
-            ticks: {
-              color: textColor,
-              font: { family: 'JetBrains Mono, monospace', size: 10 },
-              maxRotation: 0,
-              autoSkip: true,
-              maxTicksLimit: 6,
-              autoSkipPadding: 16,
-            },
-          },
-          y: {
-            grid: { color: gridColor },
-            ticks: {
-              color: textColor,
-              font: { family: 'JetBrains Mono, monospace', size: 11 },
-              callback: (v) => formatCurrency(Number(v), currency),
-            },
-          },
-        },
-      },
+      options,
     });
-
-    return () => {
-      if (chartInstanceRef.current) {
-        chartInstanceRef.current.destroy();
-        chartInstanceRef.current = null;
-      }
-    };
   }, [chartData, currency, themeKey]);
 
   return (
@@ -223,4 +251,4 @@ export function PersonAnalyticsChart({
       </div>
     </div>
   );
-}
+});

@@ -2,7 +2,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Debt, Payment } from '@/lib/types/database';
-import { isDebtPurgedByAdmin, round2 } from '@/lib/utils/interest';
+import { groupPaymentsByDebt, isDebtPurgedByAdmin, round2 } from '@/lib/utils/interest';
 
 export interface TrustFactor {
   name: string;
@@ -121,8 +121,7 @@ export function calculateTrustScore(
     return getUnratedBreakdown();
   }
 
-  const confirmedDebtIds = new Set(confirmedDebts.map((d) => d.id));
-  const relevantPayments = payments.filter((p) => p && confirmedDebtIds.has(p.debt_id));
+  const paymentsByDebt = groupPaymentsByDebt(payments);
 
   // --- 1. Base Starting Score ---
   factors.push({
@@ -167,7 +166,7 @@ export function calculateTrustScore(
       }
     }
 
-    const debtPayments = relevantPayments.filter((p) => p.debt_id === d.id);
+    const debtPayments = paymentsByDebt.get(d.id) ?? [];
     const verifiedPaidOnDebt = debtPayments
       .filter((p) => p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]')))
       .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
@@ -569,7 +568,7 @@ export function getTrustRating(score: number): string {
 // ============================================================================
 
 const TRUST_CACHE_STORAGE_KEY = 'debtsync_server_trust_cache_v1';
-const TRUST_CACHE_TTL_MS = 45 * 1000; // 45s fresh TTL
+const TRUST_CACHE_TTL_MS = 120_000; // 120s fresh TTL
 
 interface CachedTrustEntry {
   breakdown: TrustScoreBreakdown;
@@ -577,9 +576,24 @@ interface CachedTrustEntry {
 }
 
 const memoryTrustCache = new Map<string, CachedTrustEntry>();
+const inflightSingleTrust = new Map<string, Promise<TrustScoreBreakdown | null>>();
+const inflightBatchTrustByUser = new Map<string, Promise<TrustScoreBreakdown | null>>();
+let sessionTrustHydrated = false;
+let trustCacheGeneration = 0;
+let trustClearListenerAttached = false;
+
+function ensureTrustClearListener(): void {
+  if (typeof window === 'undefined' || trustClearListenerAttached) return;
+  trustClearListenerAttached = true;
+  window.addEventListener('debtsync:clear_memory_caches', () => {
+    clearTrustScoreCache();
+  });
+}
 
 function loadSessionTrustCache(): void {
-  if (typeof window === 'undefined' || memoryTrustCache.size > 0) return;
+  ensureTrustClearListener();
+  if (typeof window === 'undefined' || sessionTrustHydrated) return;
+  sessionTrustHydrated = true;
   try {
     const raw = sessionStorage.getItem(TRUST_CACHE_STORAGE_KEY);
     if (!raw) return;
@@ -612,7 +626,11 @@ export function getCachedServerTrustScore(userId?: string | null): TrustScoreBre
 }
 
 export function invalidateServerTrustCache(): void {
+  trustCacheGeneration++;
+  sessionTrustHydrated = false;
   memoryTrustCache.clear();
+  inflightSingleTrust.clear();
+  inflightBatchTrustByUser.clear();
   if (typeof window === 'undefined') return;
   try {
     sessionStorage.removeItem(TRUST_CACHE_STORAGE_KEY);
@@ -629,7 +647,8 @@ export function clearTrustScoreCache(): void {
 
 /**
  * Fetches the authoritative, server-computed Network Trust Score breakdown for a single user.
- * Falls back to local calculation only if the RPC is unreachable.
+ * Short-circuits with fresh cached scores (120s TTL), deduplicates in-flight RPCs,
+ * and falls back to stale cache or local calculation only if the RPC is unreachable.
  */
 export async function fetchServerTrustScore(
   supabase: SupabaseClient,
@@ -643,27 +662,59 @@ export async function fetchServerTrustScore(
   }
 
   loadSessionTrustCache();
-  try {
-    const { data, error } = await supabase.rpc('calculate_user_trust_score', {
-      p_user_id: userId,
-    });
-    if (!error && data && typeof data.score === 'number') {
-      const breakdown = data as TrustScoreBreakdown;
-      memoryTrustCache.set(userId, { breakdown, timestamp: Date.now() });
-      persistSessionTrustCache();
-      return breakdown;
-    }
-  } catch {}
 
   const cached = memoryTrustCache.get(userId);
-  if (cached) return cached.breakdown;
+  if (cached && Date.now() - cached.timestamp < TRUST_CACHE_TTL_MS) {
+    return cached.breakdown;
+  }
+
+  const existingPromise = inflightSingleTrust.get(userId) ?? inflightBatchTrustByUser.get(userId);
+  if (existingPromise) {
+    const shared = await existingPromise;
+    if (shared) return shared;
+    const afterWait = memoryTrustCache.get(userId);
+    if (afterWait) return afterWait.breakdown;
+    return calculateTrustScore(fallbackDebts, fallbackPayments, userId, extraOptions);
+  }
+
+  const genAtStart = trustCacheGeneration;
+  const rpcPromise = (async (): Promise<TrustScoreBreakdown | null> => {
+    try {
+      const { data, error } = await supabase.rpc('calculate_user_trust_score', {
+        p_user_id: userId,
+      });
+      if (!error && data && typeof data.score === 'number') {
+        const breakdown = data as TrustScoreBreakdown;
+        if (trustCacheGeneration === genAtStart) {
+          memoryTrustCache.set(userId, { breakdown, timestamp: Date.now() });
+          persistSessionTrustCache();
+        }
+        return breakdown;
+      }
+    } catch {}
+    return null;
+  })();
+
+  inflightSingleTrust.set(userId, rpcPromise);
+  try {
+    const fresh = await rpcPromise;
+    if (fresh) return fresh;
+  } finally {
+    if (inflightSingleTrust.get(userId) === rpcPromise) {
+      inflightSingleTrust.delete(userId);
+    }
+  }
+
+  const stale = memoryTrustCache.get(userId);
+  if (stale) return stale.breakdown;
 
   return calculateTrustScore(fallbackDebts, fallbackPayments, userId, extraOptions);
 }
 
 /**
  * Batch-fetches authoritative, server-computed Network Trust Scores for multiple users in 1 RPC call.
- * Ensures Directory, RecordDebtModal, and Admin views display identical global scores across all devices.
+ * Returns fresh cached entries immediately, deduplicates in-flight requests per user ID,
+ * and only queries Supabase for missing/stale IDs.
  */
 export async function fetchBatchServerTrustScores(
   supabase: SupabaseClient,
@@ -679,34 +730,98 @@ export async function fetchBatchServerTrustScores(
 
   loadSessionTrustCache();
 
-  try {
-    const { data, error } = await supabase.rpc('get_batch_trust_scores', {
-      p_user_ids: uniqueIds,
-    });
-    if (!error && data && typeof data === 'object') {
-      const now = Date.now();
-      for (const uid of uniqueIds) {
-        const entry = (data as Record<string, TrustScoreBreakdown>)[uid];
-        if (entry && typeof entry.score === 'number') {
-          result[uid] = entry;
-          memoryTrustCache.set(uid, { breakdown: entry, timestamp: now });
-        }
-      }
-      persistSessionTrustCache();
-      if (Object.keys(result).length > 0) {
-        return result;
-      }
-    }
-  } catch {}
+  const now = Date.now();
+  const missingIds: string[] = [];
 
-  // Fallback to cached or local calculation if offline
   for (const uid of uniqueIds) {
-    const cached = memoryTrustCache.get(uid);
-    if (cached) {
-      result[uid] = cached.breakdown;
+    const entry = memoryTrustCache.get(uid);
+    if (entry && now - entry.timestamp < TRUST_CACHE_TTL_MS) {
+      result[uid] = entry.breakdown;
     } else {
-      result[uid] = calculateTrustScore(fallbackDebts, fallbackPayments, uid);
+      missingIds.push(uid);
     }
   }
+
+  if (missingIds.length === 0) {
+    return result;
+  }
+
+  const pendingPromises = new Map<string, Promise<TrustScoreBreakdown | null>>();
+  const toFetchIds: string[] = [];
+
+  for (const uid of missingIds) {
+    const existing = inflightBatchTrustByUser.get(uid) ?? inflightSingleTrust.get(uid);
+    if (existing) {
+      pendingPromises.set(uid, existing);
+    } else {
+      toFetchIds.push(uid);
+    }
+  }
+
+  if (toFetchIds.length > 0) {
+    const genAtStart = trustCacheGeneration;
+    const batchPromise = (async (): Promise<Record<string, TrustScoreBreakdown> | null> => {
+      try {
+        const { data, error } = await supabase.rpc('get_batch_trust_scores', {
+          p_user_ids: toFetchIds,
+        });
+        if (!error && data && typeof data === 'object') {
+          const batchData = data as Record<string, TrustScoreBreakdown>;
+          const writeTime = Date.now();
+          let updatedAny = false;
+          if (trustCacheGeneration === genAtStart) {
+            for (const uid of toFetchIds) {
+              const entry = batchData[uid];
+              if (entry && typeof entry.score === 'number') {
+                memoryTrustCache.set(uid, { breakdown: entry, timestamp: writeTime });
+                updatedAny = true;
+              }
+            }
+            if (updatedAny) {
+              persistSessionTrustCache();
+            }
+          }
+          return batchData;
+        }
+      } catch {}
+      return null;
+    })();
+
+    for (const uid of toFetchIds) {
+      const perUserPromise = batchPromise.then((batchData) => {
+        const entry = batchData?.[uid];
+        return entry && typeof entry.score === 'number' ? entry : null;
+      });
+      inflightBatchTrustByUser.set(uid, perUserPromise);
+      pendingPromises.set(uid, perUserPromise);
+      void perUserPromise.finally(() => {
+        if (inflightBatchTrustByUser.get(uid) === perUserPromise) {
+          inflightBatchTrustByUser.delete(uid);
+        }
+      });
+    }
+  }
+
+  await Promise.all(
+    missingIds.map(async (uid) => {
+      const promise = pendingPromises.get(uid);
+      if (promise) {
+        try {
+          const fetched = await promise;
+          if (fetched) {
+            result[uid] = fetched;
+            return;
+          }
+        } catch {}
+      }
+      const cached = memoryTrustCache.get(uid);
+      if (cached) {
+        result[uid] = cached.breakdown;
+      } else {
+        result[uid] = calculateTrustScore(fallbackDebts, fallbackPayments, uid);
+      }
+    })
+  );
+
   return result;
 }

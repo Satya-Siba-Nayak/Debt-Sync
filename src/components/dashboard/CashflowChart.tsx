@@ -1,13 +1,40 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Chart, registerables } from 'chart.js';
+import {
+  Chart,
+  LineController,
+  BarController,
+  LineElement,
+  BarElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler,
+  type ChartConfiguration,
+  type ChartDataset,
+  type ChartOptions,
+  type ChartType,
+} from 'chart.js';
 import { Debt, Payment } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import { generateCashflowData, generatePortfolioGrowthData } from '@/lib/utils/chart-data';
 import { calculatePortfolioAccrualRates } from '@/lib/utils/interest';
 
-Chart.register(...registerables);
+Chart.register(
+  LineController,
+  BarController,
+  LineElement,
+  BarElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Tooltip,
+  Legend,
+  Filler
+);
 
 interface CashflowChartProps {
   debts?: Debt[];
@@ -16,7 +43,7 @@ interface CashflowChartProps {
   currency?: string;
 }
 
-export function CashflowChart({
+export const CashflowChart = React.memo(function CashflowChart({
   debts = [],
   payments = [],
   currentUserId = '',
@@ -24,6 +51,7 @@ export function CashflowChart({
 }: CashflowChartProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const chartInstanceRef = useRef<Chart | null>(null);
+  const chartTypeRef = useRef<'line' | 'bar' | null>(null);
 
   const [viewMode, setViewMode] = useState<'growth' | 'cashflow'>('growth');
   const [projDays, setProjDays] = useState<30 | 90 | 365>(30);
@@ -49,14 +77,21 @@ export function CashflowChart({
   const hasLiveAccrual =
     accrualRates.dailyInterestGrowth > 0 || accrualRates.borrowingDailyInterestGrowth > 0;
 
+  // Compute ONLY the active viewMode dataset
   const growthData = useMemo(
-    () => generatePortfolioGrowthData(activeDebts, payments, currentUserId || '', projDays),
-    [activeDebts, payments, currentUserId, projDays]
+    () =>
+      viewMode === 'growth'
+        ? generatePortfolioGrowthData(activeDebts, payments, currentUserId || '', projDays)
+        : null,
+    [viewMode, activeDebts, payments, currentUserId, projDays]
   );
 
   const cashflowData = useMemo(
-    () => generateCashflowData(activeDebts, payments, currentUserId || '', cashflowPeriod),
-    [activeDebts, payments, currentUserId, cashflowPeriod]
+    () =>
+      viewMode === 'cashflow'
+        ? generateCashflowData(activeDebts, payments, currentUserId || '', cashflowPeriod)
+        : null,
+    [viewMode, activeDebts, payments, currentUserId, cashflowPeriod]
   );
 
   const chartAriaLabel = useMemo(() => {
@@ -67,14 +102,19 @@ export function CashflowChart({
   }, [viewMode, projDays, cashflowPeriod, currency]);
 
   useEffect(() => {
+    return () => {
+      if (chartInstanceRef.current) {
+        chartInstanceRef.current.destroy();
+        chartInstanceRef.current = null;
+        chartTypeRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!canvasRef.current) return;
     const ctx = canvasRef.current.getContext('2d');
     if (!ctx) return;
-
-    if (chartInstanceRef.current) {
-      chartInstanceRef.current.destroy();
-      chartInstanceRef.current = null;
-    }
 
     const isDark = document.documentElement.classList.contains('dark');
     const gridColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(15, 23, 42, 0.06)';
@@ -83,7 +123,12 @@ export function CashflowChart({
     const tooltipText = isDark ? '#f1f5f9' : '#0f172a';
     const tooltipBorder = isDark ? '#2c384a' : '#cbd5e1';
 
-    if (viewMode === 'growth') {
+    const nextType: 'line' | 'bar' = viewMode === 'growth' ? 'line' : 'bar';
+    let labels: string[] = [];
+    let datasets: ChartDataset<ChartType, (number | null)[]>[] = [];
+    let options: ChartOptions<'line' | 'bar'>;
+
+    if (viewMode === 'growth' && growthData) {
       const gradLent = ctx.createLinearGradient(0, 0, 0, 300);
       gradLent.addColorStop(0, isDark ? 'rgba(52, 211, 153, 0.30)' : 'rgba(5, 150, 105, 0.22)');
       gradLent.addColorStop(1, 'rgba(52, 211, 153, 0.0)');
@@ -92,193 +137,200 @@ export function CashflowChart({
       gradOwed.addColorStop(0, isDark ? 'rgba(248, 113, 113, 0.28)' : 'rgba(220, 38, 38, 0.18)');
       gradOwed.addColorStop(1, 'rgba(248, 113, 113, 0.0)');
 
-      chartInstanceRef.current = new Chart(ctx, {
-        type: 'line',
-        data: {
-          labels: growthData.labels,
-          datasets: [
-            {
-              label: 'Owed to You (Historical)',
-              data: growthData.historicalOwedToYou,
-              borderColor: isDark ? '#34d399' : '#059669',
-              backgroundColor: gradLent,
-              fill: true,
-              borderWidth: 2.5,
-              tension: 0.3,
-              pointRadius: 0,
-              pointHoverRadius: 5,
-              pointHoverBackgroundColor: isDark ? '#34d399' : '#059669',
-              spanGaps: false,
-            },
-            {
-              label: 'Owed to You (Projected)',
-              data: growthData.projectedOwedToYou,
-              borderColor: isDark ? '#34d399' : '#059669',
-              borderDash: [6, 4],
-              borderWidth: 2,
-              fill: false,
-              tension: 0.3,
-              pointRadius: 0,
-              pointHoverRadius: 5,
-              spanGaps: false,
-            },
-            {
-              label: 'You Owe (Historical)',
-              data: growthData.historicalYouOwe,
-              borderColor: isDark ? '#f87171' : '#dc2626',
-              backgroundColor: gradOwed,
-              fill: true,
-              borderWidth: 2.5,
-              tension: 0.3,
-              pointRadius: 0,
-              pointHoverRadius: 5,
-              pointHoverBackgroundColor: isDark ? '#f87171' : '#dc2626',
-              spanGaps: false,
-            },
-            {
-              label: 'You Owe (Projected)',
-              data: growthData.projectedYouOwe,
-              borderColor: isDark ? '#f87171' : '#dc2626',
-              borderDash: [6, 4],
-              borderWidth: 2,
-              fill: false,
-              tension: 0.3,
-              pointRadius: 0,
-              pointHoverRadius: 5,
-              spanGaps: false,
-            },
-          ],
+      labels = growthData.labels;
+      datasets = [
+        {
+          label: 'Owed to You (Historical)',
+          data: growthData.historicalOwedToYou,
+          borderColor: isDark ? '#34d399' : '#059669',
+          backgroundColor: gradLent,
+          fill: true,
+          borderWidth: 2.5,
+          tension: 0.3,
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          pointHoverBackgroundColor: isDark ? '#34d399' : '#059669',
+          spanGaps: false,
         },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          interaction: {
-            mode: 'index',
-            intersect: false,
-          },
-          plugins: {
-            legend: { display: false },
-            tooltip: {
-              backgroundColor: tooltipBg,
-              titleColor: tooltipText,
-              bodyColor: tooltipText,
-              borderColor: tooltipBorder,
-              borderWidth: 1,
-              padding: 10,
-              boxPadding: 4,
-              bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
-              titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
-              callbacks: {
-                label: (context) => {
-                  const val = context.parsed.y;
-                  if (val === null || val === undefined) return '';
-                  const dsLabel = context.dataset.label || '';
-                  const cleanLabel = dsLabel.replace(' (Historical)', '').replace(' (Projected)', '');
-                  const isProj = dsLabel.includes('(Projected)');
-                  return `${cleanLabel}: ${formatCurrency(val, currency, { showDecimals: true })}${isProj ? ' (Proj)' : ''}`;
-                },
-              },
-            },
-          },
-          scales: {
-            x: {
-              grid: { color: gridColor },
-              ticks: {
-                color: textColor,
-                font: { family: 'JetBrains Mono, monospace', size: 10 },
-                maxRotation: 0,
-                autoSkip: true,
-                maxTicksLimit: 7,
-                autoSkipPadding: 16,
-              },
-            },
-            y: {
-              grid: { color: gridColor },
-              ticks: {
-                color: textColor,
-                font: { family: 'JetBrains Mono, monospace', size: 11 },
-                callback: (v) => formatCurrency(Number(v), currency),
+        {
+          label: 'Owed to You (Projected)',
+          data: growthData.projectedOwedToYou,
+          borderColor: isDark ? '#34d399' : '#059669',
+          borderDash: [6, 4],
+          borderWidth: 2,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          spanGaps: false,
+        },
+        {
+          label: 'You Owe (Historical)',
+          data: growthData.historicalYouOwe,
+          borderColor: isDark ? '#f87171' : '#dc2626',
+          backgroundColor: gradOwed,
+          fill: true,
+          borderWidth: 2.5,
+          tension: 0.3,
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          pointHoverBackgroundColor: isDark ? '#f87171' : '#dc2626',
+          spanGaps: false,
+        },
+        {
+          label: 'You Owe (Projected)',
+          data: growthData.projectedYouOwe,
+          borderColor: isDark ? '#f87171' : '#dc2626',
+          borderDash: [6, 4],
+          borderWidth: 2,
+          fill: false,
+          tension: 0.3,
+          pointRadius: 0,
+          pointHoverRadius: 5,
+          spanGaps: false,
+        },
+      ] as ChartDataset<ChartType, (number | null)[]>[];
+      options = {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: {
+          mode: 'index',
+          intersect: false,
+        },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: tooltipBg,
+            titleColor: tooltipText,
+            bodyColor: tooltipText,
+            borderColor: tooltipBorder,
+            borderWidth: 1,
+            padding: 10,
+            boxPadding: 4,
+            bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+            titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
+            callbacks: {
+              label: (context) => {
+                const val = context.parsed.y;
+                if (val === null || val === undefined) return '';
+                const dsLabel = context.dataset.label || '';
+                const cleanLabel = dsLabel.replace(' (Historical)', '').replace(' (Projected)', '');
+                const isProj = dsLabel.includes('(Projected)');
+                return `${cleanLabel}: ${formatCurrency(val, currency, { showDecimals: true })}${isProj ? ' (Proj)' : ''}`;
               },
             },
           },
         },
-      });
+        scales: {
+          x: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { family: 'JetBrains Mono, monospace', size: 10 },
+              maxRotation: 0,
+              autoSkip: true,
+              maxTicksLimit: 7,
+              autoSkipPadding: 16,
+            },
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { family: 'JetBrains Mono, monospace', size: 11 },
+              callback: (v) => formatCurrency(Number(v), currency),
+            },
+          },
+        },
+      };
+    } else if (cashflowData) {
+      labels = cashflowData.map((d) => d.label);
+      datasets = [
+        {
+          label: 'Money In (Repayments)',
+          data: cashflowData.map((d) => d.moneyIn),
+          backgroundColor: isDark ? 'rgba(52, 211, 153, 0.85)' : 'rgba(5, 150, 105, 0.85)',
+          borderRadius: 6,
+          borderSkipped: false,
+        },
+        {
+          label: 'Money Out (Loans)',
+          data: cashflowData.map((d) => d.moneyOut),
+          backgroundColor: isDark ? 'rgba(45, 212, 191, 0.75)' : 'rgba(15, 118, 110, 0.8)',
+          borderRadius: 6,
+          borderSkipped: false,
+        },
+      ] as ChartDataset<ChartType, (number | null)[]>[];
+      options = {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: tooltipBg,
+            titleColor: tooltipText,
+            bodyColor: tooltipText,
+            borderColor: tooltipBorder,
+            borderWidth: 1,
+            padding: 10,
+            boxPadding: 4,
+            bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
+            titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
+            callbacks: {
+              label: (context) => {
+                const val = context.parsed.y;
+                return `${context.dataset.label}: ${formatCurrency(Number(val), currency)}`;
+              },
+            },
+          },
+        },
+        scales: {
+          x: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { family: 'JetBrains Mono, monospace', size: 10 },
+              maxRotation: 0,
+              autoSkip: true,
+              maxTicksLimit: 7,
+              autoSkipPadding: 16,
+            },
+          },
+          y: {
+            grid: { color: gridColor },
+            ticks: {
+              color: textColor,
+              font: { family: 'JetBrains Mono, monospace', size: 11 },
+              callback: (v) => formatCurrency(Number(v), currency),
+            },
+          },
+        },
+      };
     } else {
-      chartInstanceRef.current = new Chart(ctx, {
-        type: 'bar',
-        data: {
-          labels: cashflowData.map((d) => d.label),
-          datasets: [
-            {
-              label: 'Money In (Repayments)',
-              data: cashflowData.map((d) => d.moneyIn),
-              backgroundColor: isDark ? 'rgba(52, 211, 153, 0.85)' : 'rgba(5, 150, 105, 0.85)',
-              borderRadius: 6,
-              borderSkipped: false,
-            },
-            {
-              label: 'Money Out (Loans)',
-              data: cashflowData.map((d) => d.moneyOut),
-              backgroundColor: isDark ? 'rgba(45, 212, 191, 0.75)' : 'rgba(15, 118, 110, 0.8)',
-              borderRadius: 6,
-              borderSkipped: false,
-            },
-          ],
-        },
-        options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          plugins: {
-            legend: { display: false },
-            tooltip: {
-              backgroundColor: tooltipBg,
-              titleColor: tooltipText,
-              bodyColor: tooltipText,
-              borderColor: tooltipBorder,
-              borderWidth: 1,
-              padding: 10,
-              boxPadding: 4,
-              bodyFont: { family: 'JetBrains Mono, monospace', size: 12 },
-              titleFont: { family: 'Plus Jakarta Sans, system-ui, sans-serif', weight: 'bold', size: 13 },
-              callbacks: {
-                label: (context) => {
-                  const val = context.parsed.y;
-                  return `${context.dataset.label}: ${formatCurrency(Number(val), currency)}`;
-                },
-              },
-            },
-          },
-          scales: {
-            x: {
-              grid: { color: gridColor },
-              ticks: {
-                color: textColor,
-                font: { family: 'JetBrains Mono, monospace', size: 10 },
-                maxRotation: 0,
-                autoSkip: true,
-                maxTicksLimit: 7,
-                autoSkipPadding: 16,
-              },
-            },
-            y: {
-              grid: { color: gridColor },
-              ticks: {
-                color: textColor,
-                font: { family: 'JetBrains Mono, monospace', size: 11 },
-                callback: (v) => formatCurrency(Number(v), currency),
-              },
-            },
-          },
-        },
-      });
+      return;
     }
 
-    return () => {
-      if (chartInstanceRef.current) {
-        chartInstanceRef.current.destroy();
-        chartInstanceRef.current = null;
-      }
-    };
+    if (chartInstanceRef.current && chartTypeRef.current === nextType) {
+      const existing = chartInstanceRef.current;
+      existing.data.labels = labels;
+      existing.data.datasets = datasets;
+      existing.options = options;
+      existing.update('none');
+      return;
+    }
+
+    if (chartInstanceRef.current) {
+      chartInstanceRef.current.destroy();
+      chartInstanceRef.current = null;
+      chartTypeRef.current = null;
+    }
+
+    chartInstanceRef.current = new Chart(ctx, {
+      type: nextType,
+      data: { labels, datasets },
+      options,
+    } as ChartConfiguration);
+    chartTypeRef.current = nextType;
   }, [viewMode, growthData, cashflowData, currency, themeKey]);
 
   return (
@@ -290,7 +342,7 @@ export function CashflowChart({
             <h3 className="font-heading text-lg md:text-xl font-bold text-[var(--on-surface)]">
               {viewMode === 'growth' ? 'Portfolio Growth & Projection' : 'Cashflow Movement'}
             </h3>
-            {viewMode === 'growth' && (growthData.hasActiveInterest || hasLiveAccrual) && (
+            {viewMode === 'growth' && (growthData?.hasActiveInterest || hasLiveAccrual) && (
               <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-bold uppercase tracking-wider flex items-center gap-1 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 Live Interest
@@ -409,4 +461,4 @@ export function CashflowChart({
       </div>
     </div>
   );
-}
+});

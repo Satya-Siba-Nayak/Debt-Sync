@@ -1,12 +1,15 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useDeferredValue } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import type { Debt, Payment, Profile, ActivityLogEntry } from '@/lib/types/database';
 import { formatCurrency } from '@/lib/utils/currency';
 import {
   calculateDebtBalance,
+  type DebtBalanceCalculation,
+  groupPaymentsByDebt,
   isDebtPurgedByAdmin,
   isVerifiedEffectivePayment,
   round2,
@@ -23,7 +26,11 @@ import { Modal } from '@/components/ui/Modal';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
 import { useViewMode } from '@/lib/hooks/useViewMode';
 import { useToast } from '@/components/ui/ToastProvider';
-import { AdminAnalyticsView } from '@/components/admin/AdminAnalyticsView';
+
+const AdminAnalyticsView = dynamic(
+  () => import('@/components/admin/AdminAnalyticsView').then((m) => m.AdminAnalyticsView),
+  { ssr: false }
+);
 
 const SYSTEM_PURGED_USER_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -326,6 +333,7 @@ export default function AdminDashboardPage() {
 
   // Users tab
   const [userSearch, setUserSearch] = useState('');
+  const deferredUserSearch = useDeferredValue(userSearch);
   const [userFilter, setUserFilter] = useState<
     'all' | 'registered' | 'ghost' | 'isolated' | 'active_debts' | 'email_on' | 'email_off'
   >('all');
@@ -343,9 +351,12 @@ export default function AdminDashboardPage() {
 
   // Transactions tab
   const [txnSearch, setTxnSearch] = useState('');
+  const deferredTxnSearch = useDeferredValue(txnSearch);
   const [txnStatusFilter, setTxnStatusFilter] = useState<'all' | 'active' | 'settled' | 'pending' | 'disputed'>('all');
   const [txnMethodFilter, setTxnMethodFilter] = useState<string>('all');
   const [selectedDebtDetail, setSelectedDebtDetail] = useState<Debt | null>(null);
+
+  const adminRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 1. Sync URL tab param on mount via queueMicrotask and listen to cross-component tab events
   useEffect(() => {
@@ -526,6 +537,19 @@ export default function AdminDashboardPage() {
     return () => clearTimeout(timer);
   }, [authChecked, isAdminAuthorized, fetchAdminData]);
 
+  const scheduleAdminRefresh = useCallback(() => {
+    if (livePausedRef.current) return;
+    if (adminRefreshTimerRef.current !== null) {
+      clearTimeout(adminRefreshTimerRef.current);
+    }
+    adminRefreshTimerRef.current = setTimeout(() => {
+      adminRefreshTimerRef.current = null;
+      if (!livePausedRef.current) {
+        void fetchAdminData(true);
+      }
+    }, 500);
+  }, [fetchAdminData]);
+
   // Only subscribe to Realtime channels once admin authorization is verified
   useEffect(() => {
     if (!authChecked || !isAdminAuthorized) return;
@@ -557,7 +581,7 @@ export default function AdminDashboardPage() {
           icon: 'payments',
           payload,
         });
-        if (!livePausedRef.current) fetchAdminData(true);
+        scheduleAdminRefresh();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, (payload: RealtimeChangePayload) => {
         const rec = (payload.new || payload.old || {}) as Record<string, unknown>;
@@ -586,7 +610,7 @@ export default function AdminDashboardPage() {
           icon: 'receipt_long',
           payload,
         });
-        if (!livePausedRef.current) fetchAdminData(true);
+        scheduleAdminRefresh();
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, (payload: RealtimeChangePayload) => {
         const rec = (payload.new || payload.old || {}) as Record<string, unknown>;
@@ -607,7 +631,7 @@ export default function AdminDashboardPage() {
           icon: 'person',
           payload,
         });
-        if (!livePausedRef.current) fetchAdminData(true);
+        scheduleAdminRefresh();
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_log' }, (payload: RealtimeChangePayload) => {
         const rec = (payload.new || {}) as unknown as ActivityLogEntry;
@@ -629,9 +653,13 @@ export default function AdminDashboardPage() {
       });
 
     return () => {
+      if (adminRefreshTimerRef.current !== null) {
+        clearTimeout(adminRefreshTimerRef.current);
+        adminRefreshTimerRef.current = null;
+      }
       supabase.removeChannel(channel);
     };
-  }, [authChecked, isAdminAuthorized, supabase, addTelemetryEvent, fetchAdminData]);
+  }, [authChecked, isAdminAuthorized, supabase, addTelemetryEvent, scheduleAdminRefresh]);
 
   // Scoped datasets
   const regularProfiles = useMemo(
@@ -668,6 +696,68 @@ export default function AdminDashboardPage() {
     [allPayments, validDebtIds, existingUserIds]
   );
 
+  const paymentsByDebt = useMemo(
+    () => groupPaymentsByDebt(validPayments),
+    [validPayments]
+  );
+
+  const debtBalancesById = useMemo(() => {
+    const map = new Map<string, DebtBalanceCalculation>();
+    const empty: Payment[] = [];
+    for (const d of validDebts) {
+      map.set(d.id, calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? empty));
+    }
+    return map;
+  }, [validDebts, paymentsByDebt]);
+
+  const debtsByUser = useMemo(() => {
+    const map = new Map<
+      string,
+      { all: Debt[]; lent: Debt[]; borrowed: Debt[]; payments: Payment[] }
+    >();
+    const ensure = (id: string) => {
+      let bucket = map.get(id);
+      if (!bucket) {
+        bucket = { all: [], lent: [], borrowed: [], payments: [] };
+        map.set(id, bucket);
+      }
+      return bucket;
+    };
+    for (const d of validDebts) {
+      const dPayments = paymentsByDebt.get(d.id) ?? [];
+      const lenderBucket = ensure(d.lender_id);
+      lenderBucket.all.push(d);
+      lenderBucket.lent.push(d);
+      for (const p of dPayments) lenderBucket.payments.push(p);
+
+      if (d.borrower_id !== d.lender_id) {
+        const borrowerBucket = ensure(d.borrower_id);
+        borrowerBucket.all.push(d);
+        borrowerBucket.borrowed.push(d);
+        for (const p of dPayments) borrowerBucket.payments.push(p);
+      } else {
+        lenderBucket.borrowed.push(d);
+      }
+    }
+    return map;
+  }, [validDebts, paymentsByDebt]);
+
+  // Compute trust scores ONCE per regular profile and share between KPI metrics and Users table
+  const trustByUserId = useMemo(() => {
+    const map = new Map<string, TrustScoreBreakdown>();
+    for (const p of regularProfiles) {
+      const bucket = debtsByUser.get(p.id);
+      map.set(
+        p.id,
+        calculateTrustScore(bucket?.all ?? [], bucket?.payments ?? [], p.id, {
+          isIsolated: p.is_isolated,
+          isVerified: p.is_verified,
+        })
+      );
+    }
+    return map;
+  }, [regularProfiles, debtsByUser]);
+
   const metrics = useMemo(() => {
     const totalUsers = regularProfiles.length;
     const registeredUsers = regularProfiles.filter((p) => !p.is_shadow).length;
@@ -689,33 +779,33 @@ export default function AdminDashboardPage() {
       else if (d.status === 'disputed') disputedCount++;
 
       if (d.status === 'active' || d.status === 'disputed') {
-        const debtPayments = validPayments.filter((p) => p.debt_id === d.id);
-        totalOutstandingVolume += calculateDebtBalance(d, debtPayments).currentBalance;
+        totalOutstandingVolume += debtBalancesById.get(d.id)?.currentBalance ?? 0;
       }
     }
 
-    const verifiedPayments = validPayments.filter(isVerifiedEffectivePayment);
-    const totalRepaymentsVolume = verifiedPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-    // Exclude disputed payments from pending count
-    const pendingPaymentsCount = validPayments.filter(
-      (p) => !p.is_verified && !isDisputedPayment(p)
-    ).length;
-    const disputedPaymentsCount = validPayments.filter(isDisputedPayment).length;
+    let totalRepaymentsVolume = 0;
+    let pendingPaymentsCount = 0;
+    let disputedPaymentsCount = 0;
+    for (const p of validPayments) {
+      if (isVerifiedEffectivePayment(p)) {
+        totalRepaymentsVolume += Number(p.amount) || 0;
+      }
+      if (isDisputedPayment(p)) {
+        disputedPaymentsCount++;
+      } else if (!p.is_verified) {
+        pendingPaymentsCount++;
+      }
+    }
 
-    const userScores = regularProfiles.map((p) => {
-      const uDebts = validDebts.filter((d) => d.lender_id === p.id || d.borrower_id === p.id);
-      const uDebtIds = new Set(uDebts.map((d) => d.id));
-      const uPayments = validPayments.filter((pm) => uDebtIds.has(pm.debt_id));
-      return calculateTrustScore(uDebts, uPayments, p.id, {
-        isIsolated: p.is_isolated,
-        isVerified: p.is_verified,
-      }).score;
-    });
-    const scoredUsers = userScores.filter((s) => s > 0);
-    const avgTrustScore =
-      scoredUsers.length > 0
-        ? Math.round(scoredUsers.reduce((a, b) => a + b, 0) / scoredUsers.length)
-        : -1;
+    let scoreSum = 0;
+    let scoredCount = 0;
+    for (const trust of trustByUserId.values()) {
+      if (trust.score > 0) {
+        scoreSum += trust.score;
+        scoredCount++;
+      }
+    }
+    const avgTrustScore = scoredCount > 0 ? Math.round(scoreSum / scoredCount) : -1;
 
     return {
       totalUsers,
@@ -733,38 +823,35 @@ export default function AdminDashboardPage() {
       pendingPaymentsCount,
       avgTrustScore,
     };
-  }, [regularProfiles, validDebts, validPayments]);
+  }, [regularProfiles, validDebts, validPayments, debtBalancesById, trustByUserId]);
 
+  // Lazily build usersWithMetrics ONLY when Users tab or User Controls modal is active
   const usersWithMetrics = useMemo<UserWithMetrics[]>(() => {
+    if (activeTab !== 'users' && !selectedUserId) return [];
     return allProfiles.map((profile) => {
-      const userDebts = validDebts.filter((d) => d.lender_id === profile.id || d.borrower_id === profile.id);
-      const userDebtIds = new Set(userDebts.map((d) => d.id));
-      const userLentDebts = validDebts.filter((d) => d.lender_id === profile.id);
-      const userBorrowDebts = validDebts.filter((d) => d.borrower_id === profile.id);
-      const userPayments = validPayments.filter((p) => userDebtIds.has(p.debt_id));
+      const bucket = debtsByUser.get(profile.id);
+      const userDebts = bucket?.all ?? [];
+      const userLentDebts = bucket?.lent ?? [];
+      const userBorrowDebts = bucket?.borrowed ?? [];
 
       let totalLentBalance = 0;
       for (const d of userLentDebts) {
         if (d.status !== 'active' && d.status !== 'disputed') continue;
-        totalLentBalance += calculateDebtBalance(
-          d,
-          validPayments.filter((p) => p.debt_id === d.id)
-        ).currentBalance;
+        totalLentBalance += debtBalancesById.get(d.id)?.currentBalance ?? 0;
       }
 
       let totalOwedBalance = 0;
       for (const d of userBorrowDebts) {
         if (d.status !== 'active' && d.status !== 'disputed') continue;
-        totalOwedBalance += calculateDebtBalance(
-          d,
-          validPayments.filter((p) => p.debt_id === d.id)
-        ).currentBalance;
+        totalOwedBalance += debtBalancesById.get(d.id)?.currentBalance ?? 0;
       }
 
-      const trust = calculateTrustScore(userDebts, userPayments, profile.id, {
-        isIsolated: profile.is_isolated,
-        isVerified: profile.is_verified,
-      });
+      const trust =
+        trustByUserId.get(profile.id) ??
+        calculateTrustScore(userDebts, bucket?.payments ?? [], profile.id, {
+          isIsolated: profile.is_isolated,
+          isVerified: profile.is_verified,
+        });
 
       return {
         ...profile,
@@ -778,7 +865,7 @@ export default function AdminDashboardPage() {
         trustBreakdown: trust,
       };
     });
-  }, [allProfiles, validDebts, validPayments]);
+  }, [activeTab, selectedUserId, allProfiles, debtsByUser, debtBalancesById, trustByUserId]);
 
   const selectedUser = useMemo<UserWithMetrics | null>(
     () => (selectedUserId ? usersWithMetrics.find((u) => u.id === selectedUserId) || null : null),
@@ -827,6 +914,8 @@ export default function AdminDashboardPage() {
   }, [isAdminAuthorized, selectedUser, supabase]);
 
   const filteredUsers = useMemo(() => {
+    if (activeTab !== 'users') return [];
+    const q = deferredUserSearch.toLowerCase().trim();
     return usersWithMetrics.filter((u) => {
       const isTombstone = u.id === SYSTEM_PURGED_USER_ID || Boolean(u.is_purged);
       if (userFilter === 'registered' && (u.is_shadow || isTombstone)) return false;
@@ -835,10 +924,9 @@ export default function AdminDashboardPage() {
       if (userFilter === 'active_debts' && (u.debtsCount === 0 || isTombstone)) return false;
       if (userFilter === 'email_on' && (!u.notify_email || isTombstone || u.is_shadow)) return false;
       if (userFilter === 'email_off' && (u.notify_email || isTombstone || u.is_shadow)) return false;
-      if (userFilter === 'all' && isTombstone && !userSearch.trim()) return false;
+      if (userFilter === 'all' && isTombstone && !q) return false;
 
-      if (!userSearch.trim()) return true;
-      const q = userSearch.toLowerCase().trim();
+      if (!q) return true;
       return (
         Boolean(u.full_name?.toLowerCase().includes(q)) ||
         Boolean(u.email?.toLowerCase().includes(q)) ||
@@ -847,7 +935,7 @@ export default function AdminDashboardPage() {
         u.id.includes(q)
       );
     });
-  }, [usersWithMetrics, userSearch, userFilter]);
+  }, [activeTab, usersWithMetrics, deferredUserSearch, userFilter]);
 
   const filteredLiveEvents = useMemo(() => {
     if (liveFilter === 'all') return liveEvents;
@@ -858,37 +946,72 @@ export default function AdminDashboardPage() {
     return liveEvents;
   }, [liveEvents, liveFilter]);
 
-  const filteredDebts = useMemo(() => {
-    return validDebts.filter((d) => {
-      if (txnStatusFilter !== 'all' && d.status !== txnStatusFilter) return false;
+  const filteredDebtRows = useMemo(() => {
+    if (activeTab !== 'transactions') return [];
+    const q = deferredTxnSearch.toLowerCase().trim();
+    const empty: Payment[] = [];
+    const rows: Array<{
+      debt: Debt;
+      balance: number;
+      totalPaid: number;
+      latestPayment: Payment | undefined;
+      methodLabel: string | null;
+    }> = [];
+
+    for (const d of validDebts) {
+      if (txnStatusFilter !== 'all' && d.status !== txnStatusFilter) continue;
+
+      const debtPayments = paymentsByDebt.get(d.id) ?? empty;
 
       if (txnMethodFilter !== 'all') {
-        const hasMethod = validPayments.some((p) => {
-          if (p.debt_id !== d.id) return false;
+        const hasMethod = debtPayments.some((p) => {
           if (txnMethodFilter === 'upi') return isUPIMethod(p.payment_method);
           return (p.payment_method || 'other') === txnMethodFilter;
         });
-        if (!hasMethod) return false;
+        if (!hasMethod) continue;
       }
 
-      if (!txnSearch.trim()) return true;
-      const q = txnSearch.toLowerCase().trim();
-      const lenderName = d.lender?.full_name?.toLowerCase() || d.lender?.email?.toLowerCase() || '';
-      const borrowerName = d.borrower?.full_name?.toLowerCase() || d.borrower?.email?.toLowerCase() || '';
-      const notes = getCleanDebtNotes(d.notes).toLowerCase();
-      const matchesUtr = validPayments.some(
-        (p) => p.debt_id === d.id && p.transaction_ref?.toLowerCase().includes(q)
-      );
+      if (q) {
+        const lenderName = d.lender?.full_name?.toLowerCase() || d.lender?.email?.toLowerCase() || '';
+        const borrowerName = d.borrower?.full_name?.toLowerCase() || d.borrower?.email?.toLowerCase() || '';
+        const notes = getCleanDebtNotes(d.notes).toLowerCase();
+        const matchesUtr = debtPayments.some(
+          (p) => p.transaction_ref?.toLowerCase().includes(q)
+        );
 
-      return (
-        lenderName.includes(q) ||
-        borrowerName.includes(q) ||
-        notes.includes(q) ||
-        d.id.toLowerCase().includes(q) ||
-        matchesUtr
-      );
-    });
-  }, [validDebts, validPayments, txnSearch, txnStatusFilter, txnMethodFilter]);
+        if (
+          !lenderName.includes(q) &&
+          !borrowerName.includes(q) &&
+          !notes.includes(q) &&
+          !d.id.toLowerCase().includes(q) &&
+          !matchesUtr
+        ) {
+          continue;
+        }
+      }
+
+      const calc = debtBalancesById.get(d.id) ?? calculateDebtBalance(d, debtPayments);
+      const latestPayment = debtPayments[0];
+      const methodDisp = latestPayment
+        ? formatPaymentMethodDisplay(latestPayment.payment_method, latestPayment.transaction_ref)
+        : null;
+
+      rows.push({
+        debt: d,
+        balance: calc.currentBalance,
+        totalPaid: calc.totalPaid,
+        latestPayment,
+        methodLabel: methodDisp?.fullLabel ?? null,
+      });
+    }
+
+    return rows;
+  }, [activeTab, validDebts, paymentsByDebt, debtBalancesById, deferredTxnSearch, txnStatusFilter, txnMethodFilter]);
+
+  const selectedDebtPayments = useMemo(
+    () => (selectedDebtDetail ? paymentsByDebt.get(selectedDebtDetail.id) ?? [] : []),
+    [selectedDebtDetail, paymentsByDebt]
+  );
 
   // --- Moderation handlers (no duplicate activity_log inserts when RPC succeeds!) ---
   const handleToggleIsolation = async (targetUser: Profile, isolate: boolean, reason?: string) => {
@@ -1797,21 +1920,14 @@ export default function AdminDashboardPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--outline-variant)]/10">
-                  {filteredDebts.length === 0 ? (
+                  {filteredDebtRows.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-[var(--on-surface-variant)]">
                         No agreements found.
                       </td>
                     </tr>
                   ) : (
-                    filteredDebts.map((d) => {
-                      const debtPayments = validPayments.filter((p) => p.debt_id === d.id);
-                      const calc = calculateDebtBalance(d, debtPayments);
-                      const latestPayment = debtPayments[0];
-                      const methodDisp = latestPayment
-                        ? formatPaymentMethodDisplay(latestPayment.payment_method, latestPayment.transaction_ref)
-                        : null;
-
+                    filteredDebtRows.map(({ debt: d, balance, latestPayment, methodLabel }) => {
                       return (
                         <tr key={d.id} className="hover:bg-[var(--surface-container-low)] transition-colors">
                           <td className="py-3 px-4">
@@ -1838,7 +1954,7 @@ export default function AdminDashboardPage() {
                                   : 'text-[var(--on-surface)]'
                               }
                             >
-                              {formatCurrency(calc.currentBalance, d.currency)}
+                              {formatCurrency(balance, d.currency)}
                             </span>
                           </td>
                           <td className="py-3 px-4">
@@ -1848,7 +1964,7 @@ export default function AdminDashboardPage() {
                                   {latestPayment.transaction_ref}
                                 </span>
                                 <span className="text-[10px] text-[var(--on-surface-variant)] block">
-                                  {methodDisp?.fullLabel}
+                                  {methodLabel}
                                 </span>
                               </div>
                             ) : (
@@ -2285,12 +2401,10 @@ export default function AdminDashboardPage() {
             <div>
               <span className="font-semibold text-[var(--on-surface)] block mb-1.5">Payments</span>
               <div className="max-h-44 overflow-y-auto space-y-1.5">
-                {validPayments.filter((p) => p.debt_id === selectedDebtDetail.id).length === 0 ? (
+                {selectedDebtPayments.length === 0 ? (
                   <p className="text-[var(--on-surface-variant)] text-xs">No repayments recorded.</p>
                 ) : (
-                  validPayments
-                    .filter((p) => p.debt_id === selectedDebtDetail.id)
-                    .map((p) => {
+                  selectedDebtPayments.map((p) => {
                       const disp = formatPaymentMethodDisplay(p.payment_method, p.transaction_ref);
                       return (
                         <div

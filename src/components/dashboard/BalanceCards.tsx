@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useSyncExternalStore } from 'react';
+import React, { useMemo, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 
@@ -41,7 +41,7 @@ interface BalanceCardsProps {
   owedByCurrency?: Record<string, number>;
 }
 
-export function BalanceCards({
+export const BalanceCards = React.memo(function BalanceCards({
   netPosition,
   totalLent,
   totalOwed,
@@ -71,15 +71,27 @@ export function BalanceCards({
 
   const primaryCode = (currency || 'inr').toLowerCase();
 
-  const netSummary = netByCurrency
-    ? formatMultiCurrencySummary(netByCurrency, primaryCode)
-    : { primary: formatCurrency(netPosition, primaryCode), secondary: [] };
-  const lentSummary = lentByCurrency
-    ? formatMultiCurrencySummary(lentByCurrency, primaryCode)
-    : { primary: formatCurrency(totalLent, primaryCode), secondary: [] };
-  const owedSummary = owedByCurrency
-    ? formatMultiCurrencySummary(owedByCurrency, primaryCode)
-    : { primary: formatCurrency(totalOwed, primaryCode), secondary: [] };
+  const netSummary = useMemo(
+    () =>
+      netByCurrency
+        ? formatMultiCurrencySummary(netByCurrency, primaryCode)
+        : { primary: formatCurrency(netPosition, primaryCode), secondary: [] },
+    [netByCurrency, netPosition, primaryCode]
+  );
+  const lentSummary = useMemo(
+    () =>
+      lentByCurrency
+        ? formatMultiCurrencySummary(lentByCurrency, primaryCode)
+        : { primary: formatCurrency(totalLent, primaryCode), secondary: [] },
+    [lentByCurrency, totalLent, primaryCode]
+  );
+  const owedSummary = useMemo(
+    () =>
+      owedByCurrency
+        ? formatMultiCurrencySummary(owedByCurrency, primaryCode)
+        : { primary: formatCurrency(totalOwed, primaryCode), secondary: [] },
+    [owedByCurrency, totalOwed, primaryCode]
+  );
 
   const primaryNetVal = netByCurrency ? (netByCurrency[primaryCode] ?? 0) : netPosition;
   const primaryLentVal = lentByCurrency ? (lentByCurrency[primaryCode] ?? 0) : totalLent;
@@ -462,4 +474,4 @@ export function BalanceCards({
       </div>
     </section>
   );
-}
+});

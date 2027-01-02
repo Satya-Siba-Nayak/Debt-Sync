@@ -1,9 +1,23 @@
 'use client';
 
-import React, { useEffect, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import dynamic from 'next/dynamic';
 import type { PreviewTabId } from '@/components/public/InteractivePreviewSandbox';
 import { LandingAuthCtas } from '@/components/public/LandingAuthCtas';
+
+function SandboxSkeleton() {
+  return (
+    <div className="w-full rounded-2xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] p-6 space-y-4 animate-pulse">
+      <div className="h-8 w-48 rounded-lg bg-[var(--surface-container-high)]" />
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
+        <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
+        <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
+      </div>
+      <div className="h-56 rounded-2xl bg-[var(--surface-container-high)]" />
+    </div>
+  );
+}
 
 const InteractivePreviewSandbox = dynamic(
   () =>
@@ -12,17 +26,7 @@ const InteractivePreviewSandbox = dynamic(
     ),
   {
     ssr: false,
-    loading: () => (
-      <div className="w-full rounded-2xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-lowest)] p-6 space-y-4 animate-pulse">
-        <div className="h-8 w-48 rounded-lg bg-[var(--surface-container-high)]" />
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
-          <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
-          <div className="h-36 rounded-2xl bg-[var(--surface-container-high)]" />
-        </div>
-        <div className="h-56 rounded-2xl bg-[var(--surface-container-high)]" />
-      </div>
-    ),
+    loading: () => <SandboxSkeleton />,
   }
 );
 
@@ -87,6 +91,8 @@ function getHashTabSnapshot(): PreviewTabId | null {
 
 export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewShowcaseProps) {
   const [selectedTab, setSelectedTab] = useState<PreviewTabId | null>(null);
+  const [shouldMountSandbox, setShouldMountSandbox] = useState(false);
+  const sandboxSlotRef = useRef<HTMLDivElement | null>(null);
   const hashTab = useSyncExternalStore(subscribeToHash, getHashTabSnapshot, () => null);
   const isThemeDark = useSyncExternalStore(
     subscribeToTheme,
@@ -95,6 +101,31 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
   );
 
   const activeScreenshotTab: PreviewTabId = selectedTab ?? hashTab ?? 'dashboard';
+
+  useEffect(() => {
+    if (shouldMountSandbox) return;
+    if (typeof window === 'undefined') return;
+    if (window.location.hash.toLowerCase().startsWith('#screenshots')) {
+      const id = requestAnimationFrame(() => setShouldMountSandbox(true));
+      return () => cancelAnimationFrame(id);
+    }
+    const slot = sandboxSlotRef.current;
+    if (!slot || typeof IntersectionObserver === 'undefined') {
+      const id = requestAnimationFrame(() => setShouldMountSandbox(true));
+      return () => cancelAnimationFrame(id);
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShouldMountSandbox(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '400px' }
+    );
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, [shouldMountSandbox]);
 
   useEffect(() => {
     const scrollToShowcaseIfMatched = (tab: PreviewTabId | null) => {
@@ -108,8 +139,11 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
     const handleHashChange = () => {
       const tab = parseShowcaseTabFromHash(window.location.hash);
       if (tab) {
+        setShouldMountSandbox(true);
         setSelectedTab(tab);
         scrollToShowcaseIfMatched(tab);
+      } else if (window.location.hash.toLowerCase().startsWith('#screenshots')) {
+        setShouldMountSandbox(true);
       }
     };
 
@@ -123,6 +157,7 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
           : '';
       const tab = rawTab.toLowerCase() as PreviewTabId;
       if (VALID_TABS.includes(tab)) {
+        setShouldMountSandbox(true);
         setSelectedTab(tab);
       }
     };
@@ -130,6 +165,7 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
     const handleAnchorClick = (e: MouseEvent) => {
       const target = e.target instanceof Element ? e.target.closest('a[href^="#screenshots"]') : null;
       if (!target) return;
+      setShouldMountSandbox(true);
       const href = target.getAttribute('href') || '';
       const tab = parseShowcaseTabFromHash(href);
       if (tab) {
@@ -157,49 +193,49 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
     { desktop: string; title: string; desc: string; tag: string }
   > = {
     dashboard: {
-      desktop: isThemeDark ? '/screenshots/dashboard-desktop.png' : '/screenshots/dashboard-light.png',
+      desktop: isThemeDark ? '/screenshots/dashboard-desktop.webp' : '/screenshots/dashboard-light.webp',
       title: 'Live Balances & Interest',
       desc: 'See what friends owe you, what you owe, and live daily interest accruals in one clean view.',
       tag: 'Desktop & Mobile App',
     },
     split: {
-      desktop: '/screenshots/split-bill-mobile.png',
+      desktop: '/screenshots/split-bill-mobile.webp',
       title: 'Group Expense Splitting',
       desc: 'Divide dinners, trips, and rent equally or with custom shares—each person confirms their part.',
       tag: 'Dinners & Trips',
     },
     groups: {
-      desktop: '/screenshots/groups-desktop.png',
+      desktop: '/screenshots/groups-desktop.webp',
       title: 'Consensus Groups & Projects',
       desc: 'Track shared trips or team expenses with receipt photos, >50% member approval, and automatic minimum-transfer settlements.',
       tag: 'Majority Verified',
     },
     directory: {
-      desktop: isThemeDark ? '/screenshots/directory-desktop.png' : '/screenshots/directory-desktop-light.png',
+      desktop: isThemeDark ? '/screenshots/directory-desktop.webp' : '/screenshots/directory-desktop-light.webp',
       title: 'People & Net Balances',
       desc: 'Automatically offset mutual IOUs with each friend into a single net balance you can settle in 1 tap.',
       tag: 'Net Offsetting',
     },
     detail: {
-      desktop: '/screenshots/debt-detail-upscroll-desktop.png',
+      desktop: '/screenshots/debt-detail-upscroll-desktop.webp',
       title: 'Repayment Receipts & Notes',
       desc: 'Every repayment is confirmed by both sides, with payment references and personal notes side by side.',
       tag: 'Mutual Proof',
     },
     reminders: {
-      desktop: '/screenshots/reminders-mobile.png',
+      desktop: '/screenshots/reminders-mobile.webp',
       title: 'Friendly Payment Reminders',
       desc: 'Send gentle email or push nudges with strict weekly limits so nobody ever gets spammed.',
       tag: 'Zero Spam',
     },
     share: {
-      desktop: '/screenshots/share-public-mobile.png',
+      desktop: '/screenshots/share-public-mobile.webp',
       title: 'Public & Private Share Links',
       desc: 'Send a read-only receipt with masked emails to anyone, or keep a link private to members only.',
       tag: 'Privacy First',
     },
     analytics: {
-      desktop: '/screenshots/analytics-desktop-scrollup.png',
+      desktop: '/screenshots/analytics-desktop-scrollup.webp',
       title: 'Repayment Trends & Insights',
       desc: 'Track how quickly balances get settled, total recovered, and interest earned across any timeframe.',
       tag: 'Clear Insights',
@@ -209,6 +245,7 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
   const currentShot = screenshots[activeScreenshotTab];
 
   const handleSelectTab = (tab: PreviewTabId) => {
+    setShouldMountSandbox(true);
     setSelectedTab(tab);
   };
 
@@ -261,11 +298,17 @@ export function LandingPreviewShowcase({ samplePublicShareUrl }: LandingPreviewS
           </div>
         </div>
 
-        <InteractivePreviewSandbox
-          activeTab={activeScreenshotTab}
-          fallbackScreenshotUrl={currentShot.desktop}
-          onTabChange={handleSelectTab}
-        />
+        <div ref={sandboxSlotRef}>
+          {shouldMountSandbox ? (
+            <InteractivePreviewSandbox
+              activeTab={activeScreenshotTab}
+              fallbackScreenshotUrl={currentShot.desktop}
+              onTabChange={handleSelectTab}
+            />
+          ) : (
+            <SandboxSkeleton />
+          )}
+        </div>
       </div>
     </>
   );

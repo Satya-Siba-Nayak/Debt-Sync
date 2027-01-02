@@ -1,5 +1,5 @@
-const CACHE_NAME = 'debtsync-cache-v11';
-const FONT_CACHE_NAME = 'debtsync-static-assets-fonts-v1';
+const STATIC_IMMUTABLE_CACHE = 'debtsync-static-v12';
+const PAGE_CACHE = 'debtsync-pages-v12';
 
 const PRECACHE_ASSETS = [
   '/manifest.json',
@@ -37,7 +37,7 @@ const OFFLINE_HTML = `<!DOCTYPE html>
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
-      .open(CACHE_NAME)
+      .open(STATIC_IMMUTABLE_CACHE)
       .then((cache) => cache.addAll(PRECACHE_ASSETS))
       .then(() => self.skipWaiting())
   );
@@ -50,10 +50,10 @@ self.addEventListener('activate', (event) => {
       .then((cacheNames) =>
         Promise.all(
           cacheNames.map((name) => {
-            if (name !== CACHE_NAME && name !== FONT_CACHE_NAME) {
+            if (name !== STATIC_IMMUTABLE_CACHE && name !== PAGE_CACHE) {
               return caches.delete(name);
             }
-            if (name === CACHE_NAME) {
+            if (name === PAGE_CACHE) {
               return caches.open(name).then((cache) =>
                 cache.keys().then((requests) =>
                   Promise.all(
@@ -83,7 +83,7 @@ self.addEventListener('message', (event) => {
       caches.keys().then((names) =>
         Promise.all(
           names
-            .filter((name) => name !== FONT_CACHE_NAME)
+            .filter((name) => name !== STATIC_IMMUTABLE_CACHE)
             .map((name) => caches.delete(name))
         )
       )
@@ -96,13 +96,13 @@ self.addEventListener('fetch', (event) => {
 
   if (event.request.method !== 'GET') return;
 
-  // Cache Google Fonts stylesheets & font files cleanly (cache-first for static immutable fonts)
+  // Fallback cache-first for any external Google Fonts requests
   if (
     url.hostname === 'fonts.googleapis.com' ||
     url.hostname === 'fonts.gstatic.com'
   ) {
     event.respondWith(
-      caches.open(FONT_CACHE_NAME).then(async (cache) => {
+      caches.open(STATIC_IMMUTABLE_CACHE).then(async (cache) => {
         const cached = await cache.match(event.request);
         if (cached) return cached;
         try {
@@ -133,14 +133,79 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for same-origin requests with crisp offline HTML fallback for navigations
+  // Cache-First for immutable/versioned static assets
+  const isImmutableStatic =
+    url.pathname.startsWith('/_next/static/') ||
+    url.pathname.startsWith('/fonts/') ||
+    url.pathname.startsWith('/icons/') ||
+    url.pathname.startsWith('/favicon');
+
+  if (isImmutableStatic) {
+    event.respondWith(
+      caches.open(STATIC_IMMUTABLE_CACHE).then(async (cache) => {
+        const cached = await cache.match(event.request);
+        if (cached) return cached;
+        try {
+          const networkResponse = await fetch(event.request);
+          if (networkResponse && networkResponse.status === 200) {
+            cache.put(event.request, networkResponse.clone()).catch(() => {});
+          }
+          return networkResponse;
+        } catch {
+          return new Response('Offline mode — asset unavailable', {
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          });
+        }
+      })
+    );
+    return;
+  }
+
+  // Stale-While-Revalidate for screenshots and manifest
+  const isSwrAsset =
+    url.pathname.startsWith('/screenshots/') ||
+    url.pathname === '/manifest.json';
+
+  if (isSwrAsset) {
+    event.respondWith(
+      caches.open(STATIC_IMMUTABLE_CACHE).then(async (cache) => {
+        const cached = await cache.match(event.request);
+        const networkPromise = fetch(event.request)
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.status === 200) {
+              cache.put(event.request, networkResponse.clone()).catch(() => {});
+            }
+            return networkResponse;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(networkPromise);
+          return cached;
+        }
+
+        const networkResponse = await networkPromise;
+        if (networkResponse) return networkResponse;
+        return new Response('Offline mode — resource unavailable', {
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      })
+    );
+    return;
+  }
+
+  // Network-first for same-origin HTML navigations and other requests with offline HTML fallback
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
         if (networkResponse && networkResponse.status === 200) {
           const responseClone = networkResponse.clone();
           caches
-            .open(CACHE_NAME)
+            .open(PAGE_CACHE)
             .then((cache) => cache.put(event.request, responseClone).catch(() => {}))
             .catch(() => {});
         }

@@ -1,16 +1,24 @@
 'use client';
 
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
+import {
+  ensureRealtimeManager,
+  fetchUserSettingsShared,
+  getGroupsListCache,
+  getUserSettingsCache,
+  isGroupsListCacheFresh,
+  setGroupsListCache,
+} from '@/lib/stores/ledger-store';
 import { useViewMode } from '@/lib/hooks/useViewMode';
 import { useToast } from '@/components/ui/ToastProvider';
 import { Avatar } from '@/components/ui/Avatar';
 import { Modal } from '@/components/ui/Modal';
 import { Skeleton, SkeletonDirectoryGrid } from '@/components/ui/Skeleton';
-import { CreateGroupModal } from '@/components/groups/CreateGroupModal';
 import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { computeGroupMemberBalances } from '@/lib/utils/group-settlement';
 import { isMissingMigrationError } from '@/lib/utils/debt-edit-suggestions';
@@ -19,15 +27,26 @@ import type {
   Group,
   GroupCategory,
   GroupExpense,
-  GroupExpenseVote,
   GroupMember,
   GroupSettlement,
   Profile,
 } from '@/lib/types/database';
 
+const CreateGroupModal = dynamic(
+  () => import('@/components/groups/CreateGroupModal').then((m) => m.CreateGroupModal),
+  { ssr: false }
+);
+
+type GroupCardSummary = Pick<Group, 'id' | 'name' | 'description' | 'category' | 'currency'>;
+type GroupMemberRow = Pick<GroupMember, 'id' | 'group_id' | 'user_id' | 'role'> & {
+  profile?: Pick<Profile, 'id' | 'full_name' | 'avatar_url'>;
+};
+type GroupExpenseRow = Pick<GroupExpense, 'id' | 'group_id' | 'paid_by' | 'amount' | 'status' | 'split_shares'>;
+type GroupSettlementRow = Pick<GroupSettlement, 'group_id' | 'from_user_id' | 'to_user_id' | 'amount' | 'is_verified'>;
+
 interface GroupCardData {
-  group: Group;
-  members: GroupMember[];
+  group: GroupCardSummary;
+  members: GroupMemberRow[];
   totalApprovedSpend: number;
   userNetBalance: number;
   pendingVotesNeeded: number;
@@ -73,10 +92,14 @@ function GroupsPageContent() {
   const { toast } = useToast();
   const { inAdminMode, toggleViewMode } = useViewMode(undefined);
 
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [defaultCurrency, setDefaultCurrency] = useState('inr');
-  const [groupsData, setGroupsData] = useState<GroupCardData[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [initialCache] = useState(() => getGroupsListCache<GroupCardData>());
+  const [currentUserId, setCurrentUserId] = useState<string | null>(() => initialCache?.userId ?? null);
+  const [defaultCurrency, setDefaultCurrency] = useState(() => {
+    const cachedSettings = initialCache?.userId ? getUserSettingsCache(initialCache.userId) : null;
+    return cachedSettings?.data.default_currency || 'inr';
+  });
+  const [groupsData, setGroupsData] = useState<GroupCardData[]>(() => initialCache?.data ?? []);
+  const [loading, setLoading] = useState(() => !initialCache);
   const [migrationMissing, setMigrationMissing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -89,199 +112,269 @@ function GroupsPageContent() {
   const [autoJoiningCode, setAutoJoiningCode] = useState<string | null>(null);
 
   const joinHandledRef = useRef<string | null>(null);
+  const loadInFlightRef = useRef(false);
+  const queuedLoadRef = useRef<{ needed: boolean; force: boolean }>({ needed: false, force: false });
+  const rtDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadGroups = useCallback(async () => {
-    setLoadError(null);
+  const loadGroups = useCallback(async (force = false) => {
+    if (loadInFlightRef.current) {
+      queuedLoadRef.current = {
+        needed: true,
+        force: queuedLoadRef.current.force || force,
+      };
+      return;
+    }
+
+    loadInFlightRef.current = true;
+    let currentForce = force;
     try {
-      const user = await getCurrentUserFast(supabase);
-      if (!user) {
-        setLoading(false);
-        return;
-      }
-      setCurrentUserId(user.id);
-
-      try {
-        const { data: settings } = await supabase
-          .from('user_settings')
-          .select('default_currency')
-          .eq('user_id', user.id)
-          .maybeSingle();
-        if (settings?.default_currency) {
-          setDefaultCurrency(String(settings.default_currency).toLowerCase());
-        }
-      } catch {}
-
-      const { data: myMemberships, error: memErr } = await supabase
-        .from('group_members')
-        .select('group_id')
-        .eq('user_id', user.id);
-
-      if (memErr) {
-        if (isMissingMigrationError(memErr)) {
-          setMigrationMissing(true);
-          setGroupsData([]);
-          return;
-        }
-        throw memErr;
-      }
-
-      setMigrationMissing(false);
-
-      const groupIds = Array.from(
-        new Set(
-          ((myMemberships || []) as Array<{ group_id: string }>)
-            .map((m) => String(m.group_id || ''))
-            .filter(Boolean)
-        )
-      );
-
-      if (groupIds.length === 0) {
-        setGroupsData([]);
-        return;
-      }
-
-      const [
-        { data: groupRows, error: grpErr },
-        { data: allMemberRows, error: allMemErr },
-        { data: expenseRows, error: expErr },
-        { data: voteRows, error: voteErr },
-        { data: settlementRows, error: settleErr },
-      ] = await Promise.all([
-        supabase
-          .from('groups')
-          .select('*')
-          .in('id', groupIds)
-          .eq('is_archived', false)
-          .order('updated_at', { ascending: false }),
-        supabase.from('group_members').select('*').in('group_id', groupIds),
-        supabase.from('group_expenses').select('*').in('group_id', groupIds),
-        supabase.from('group_expense_votes').select('*').in('group_id', groupIds),
-        supabase.from('group_settlements').select('*').in('group_id', groupIds),
-      ]);
-
-      const firstErr = grpErr || allMemErr || expErr || voteErr || settleErr;
-      if (firstErr) {
-        if (isMissingMigrationError(firstErr)) {
-          setMigrationMissing(true);
-          setGroupsData([]);
-          return;
-        }
-        throw firstErr;
-      }
-
-      const memberList = (allMemberRows || []) as GroupMember[];
-      const expenseList = (expenseRows || []) as GroupExpense[];
-      const voteList = (voteRows || []) as GroupExpenseVote[];
-      const settlementList = (settlementRows || []) as GroupSettlement[];
-
-      // Batch fetch member profiles safely using verified column names (full_name, NOT display_name)
-      const uniqueProfileIds = Array.from(
-        new Set(memberList.map((m) => m.user_id).filter(Boolean))
-      );
-      const profileMap = new Map<string, Profile>();
-      if (uniqueProfileIds.length > 0) {
-        const { data: profilesData } = await supabase
-          .from('profiles')
-          .select('id, full_name, email, avatar_url, upi_id, is_shadow, is_verified')
-          .in('id', uniqueProfileIds);
-
-        if (Array.isArray(profilesData)) {
-          for (const p of profilesData) {
-            profileMap.set(p.id, p as Profile);
+      while (true) {
+        setLoadError(null);
+        try {
+          const user = await getCurrentUserFast(supabase);
+          if (!user) {
+            setLoading(false);
+            break;
           }
-        }
-      }
+          setCurrentUserId(user.id);
+          ensureRealtimeManager(supabase, user.id);
 
-      const membersByGroup = new Map<string, GroupMember[]>();
-      for (const m of memberList) {
-        const hydrated: GroupMember = { ...m, profile: profileMap.get(m.user_id) };
-        const arr = membersByGroup.get(m.group_id) || [];
-        arr.push(hydrated);
-        membersByGroup.set(m.group_id, arr);
-      }
+          const cachedForUser = getGroupsListCache<GroupCardData>(user.id);
+          if (cachedForUser) {
+            setGroupsData(cachedForUser.data);
+            setLoading(false);
+            if (!currentForce && isGroupsListCacheFresh(user.id)) {
+              const settingsCached = getUserSettingsCache(user.id);
+              if (settingsCached?.data.default_currency) {
+                setDefaultCurrency(String(settingsCached.data.default_currency).toLowerCase());
+              } else {
+                fetchUserSettingsShared(supabase, user.id)
+                  .then((s) => {
+                    if (s?.default_currency) setDefaultCurrency(String(s.default_currency).toLowerCase());
+                  })
+                  .catch(() => {});
+              }
+              break;
+            }
+          } else {
+            setGroupsData([]);
+            setLoading(true);
+          }
 
-      const expensesByGroup = new Map<string, GroupExpense[]>();
-      for (const exp of expenseList) {
-        const arr = expensesByGroup.get(exp.group_id) || [];
-        arr.push(exp);
-        expensesByGroup.set(exp.group_id, arr);
-      }
+          // Parallelize user settings (shared SWR) and group memberships (eliminates serial waterfall)
+          const [settings, membershipsRes] = await Promise.all([
+            fetchUserSettingsShared(supabase, user.id).catch(() => null),
+            supabase
+              .from('group_members')
+              .select('group_id')
+              .eq('user_id', user.id),
+          ]);
 
-      const votesByExpense = new Map<string, GroupExpenseVote[]>();
-      for (const v of voteList) {
-        const arr = votesByExpense.get(v.expense_id) || [];
-        arr.push(v);
-        votesByExpense.set(v.expense_id, arr);
-      }
+          if (settings?.default_currency) {
+            setDefaultCurrency(String(settings.default_currency).toLowerCase());
+          }
 
-      const settlementsByGroup = new Map<string, GroupSettlement[]>();
-      for (const s of settlementList) {
-        const arr = settlementsByGroup.get(s.group_id) || [];
-        arr.push(s);
-        settlementsByGroup.set(s.group_id, arr);
-      }
+          const { data: myMemberships, error: memErr } = membershipsRes;
+          if (memErr) {
+            if (isMissingMigrationError(memErr)) {
+              setMigrationMissing(true);
+              setGroupsData([]);
+              break;
+            }
+            throw memErr;
+          }
 
-      const cards: GroupCardData[] = ((groupRows || []) as Group[]).map((g) => {
-        const gMembers = membersByGroup.get(g.id) || [];
-        const gExpenses = expensesByGroup.get(g.id) || [];
-        const gSettlements = settlementsByGroup.get(g.id) || [];
+          setMigrationMissing(false);
 
-        const balances = computeGroupMemberBalances(
-          gMembers.map((m) => m.user_id),
-          gExpenses,
-          gSettlements
-        );
-        const myBal = balances.find((b) => b.userId === user.id)?.netBalance ?? 0;
+          const groupIds = Array.from(
+            new Set(
+              ((myMemberships || []) as Array<{ group_id: string }>)
+                .map((m) => String(m.group_id || ''))
+                .filter(Boolean)
+            )
+          );
 
-        let totalApprovedSpend = 0;
-        let pendingVotesNeeded = 0;
-        let pendingExpensesCount = 0;
+          if (groupIds.length === 0) {
+            setGroupsData([]);
+            setGroupsListCache(user.id, []);
+            break;
+          }
 
-        for (const exp of gExpenses) {
-          if (exp.status === 'approved') {
-            totalApprovedSpend += Number(exp.amount) || 0;
-          } else if (exp.status === 'pending') {
-            pendingExpensesCount++;
-            if (exp.paid_by !== user.id) {
-              const expVotes = votesByExpense.get(exp.id) || [];
-              const hasVoted = expVotes.some((v) => v.voter_id === user.id);
-              if (!hasVoted) pendingVotesNeeded++;
+          const [
+            { data: groupRows, error: grpErr },
+            { data: allMemberRows, error: allMemErr },
+            { data: expenseRows, error: expErr },
+            { data: voteRows, error: voteErr },
+            { data: settlementRows, error: settleErr },
+          ] = await Promise.all([
+            supabase
+              .from('groups')
+              .select('id, name, description, category, currency')
+              .in('id', groupIds)
+              .eq('is_archived', false)
+              .order('updated_at', { ascending: false }),
+            supabase
+              .from('group_members')
+              .select('id, group_id, user_id, role')
+              .in('group_id', groupIds),
+            supabase
+              .from('group_expenses')
+              .select('id, group_id, paid_by, amount, status, split_shares')
+              .in('group_id', groupIds),
+            supabase
+              .from('group_expense_votes')
+              .select('expense_id')
+              .in('group_id', groupIds)
+              .eq('voter_id', user.id),
+            supabase
+              .from('group_settlements')
+              .select('group_id, from_user_id, to_user_id, amount, is_verified')
+              .in('group_id', groupIds),
+          ]);
+
+          const firstErr = grpErr || allMemErr || expErr || voteErr || settleErr;
+          if (firstErr) {
+            if (isMissingMigrationError(firstErr)) {
+              setMigrationMissing(true);
+              setGroupsData([]);
+              break;
+            }
+            throw firstErr;
+          }
+
+          const memberList = (allMemberRows || []) as GroupMemberRow[];
+          const expenseList = (expenseRows || []) as GroupExpenseRow[];
+          const myVotedExpenseIds = new Set(
+            ((voteRows || []) as Array<{ expense_id: string }>).map((v) => v.expense_id)
+          );
+          const settlementList = (settlementRows || []) as GroupSettlementRow[];
+
+          // Batch fetch member profiles safely using verified column names (full_name, NOT display_name)
+          const uniqueProfileIds = Array.from(
+            new Set(memberList.map((m) => m.user_id).filter(Boolean))
+          );
+          const profileMap = new Map<string, Pick<Profile, 'id' | 'full_name' | 'avatar_url'>>();
+          if (uniqueProfileIds.length > 0) {
+            const { data: profilesData } = await supabase
+              .from('profiles')
+              .select('id, full_name, avatar_url')
+              .in('id', uniqueProfileIds);
+
+            if (Array.isArray(profilesData)) {
+              for (const p of profilesData) {
+                profileMap.set(p.id, p as Pick<Profile, 'id' | 'full_name' | 'avatar_url'>);
+              }
             }
           }
+
+          const membersByGroup = new Map<string, GroupMemberRow[]>();
+          for (const m of memberList) {
+            const hydrated: GroupMemberRow = { ...m, profile: profileMap.get(m.user_id) };
+            const arr = membersByGroup.get(m.group_id) || [];
+            arr.push(hydrated);
+            membersByGroup.set(m.group_id, arr);
+          }
+
+          const expensesByGroup = new Map<string, GroupExpenseRow[]>();
+          for (const exp of expenseList) {
+            const arr = expensesByGroup.get(exp.group_id) || [];
+            arr.push(exp);
+            expensesByGroup.set(exp.group_id, arr);
+          }
+
+          const settlementsByGroup = new Map<string, GroupSettlementRow[]>();
+          for (const s of settlementList) {
+            const arr = settlementsByGroup.get(s.group_id) || [];
+            arr.push(s);
+            settlementsByGroup.set(s.group_id, arr);
+          }
+
+          const cards: GroupCardData[] = ((groupRows || []) as GroupCardSummary[]).map((g) => {
+            const gMembers = membersByGroup.get(g.id) || [];
+            const gExpenses = expensesByGroup.get(g.id) || [];
+            const gSettlements = settlementsByGroup.get(g.id) || [];
+
+            const balances = computeGroupMemberBalances(
+              gMembers.map((m) => m.user_id),
+              gExpenses,
+              gSettlements
+            );
+            const myBal = balances.find((b) => b.userId === user.id)?.netBalance ?? 0;
+
+            let totalApprovedSpend = 0;
+            let pendingVotesNeeded = 0;
+            let pendingExpensesCount = 0;
+
+            for (const exp of gExpenses) {
+              if (exp.status === 'approved') {
+                totalApprovedSpend += Number(exp.amount) || 0;
+              } else if (exp.status === 'pending') {
+                pendingExpensesCount++;
+                if (exp.paid_by !== user.id && !myVotedExpenseIds.has(exp.id)) {
+                  pendingVotesNeeded++;
+                }
+              }
+            }
+
+            return {
+              group: g,
+              members: gMembers,
+              totalApprovedSpend,
+              userNetBalance: myBal,
+              pendingVotesNeeded,
+              pendingExpensesCount,
+            };
+          });
+
+          setGroupsData(cards);
+          setGroupsListCache(user.id, cards);
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : 'Unable to load groups right now.';
+          setLoadError(msg);
+        } finally {
+          setLoading(false);
         }
 
-        return {
-          group: g,
-          members: gMembers,
-          totalApprovedSpend,
-          userNetBalance: myBal,
-          pendingVotesNeeded,
-          pendingExpensesCount,
-        };
-      });
-
-      setGroupsData(cards);
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Unable to load groups right now.';
-      setLoadError(msg);
+        if (queuedLoadRef.current.needed) {
+          currentForce = queuedLoadRef.current.force;
+          queuedLoadRef.current = { needed: false, force: false };
+          continue;
+        }
+        break;
+      }
     } finally {
-      setLoading(false);
+      loadInFlightRef.current = false;
     }
   }, [supabase]);
 
   useEffect(() => {
     let cancelled = false;
     queueMicrotask(() => {
-      if (!cancelled) void loadGroups();
+      if (!cancelled) void loadGroups(false);
     });
     const handleRefresh = () => {
-      void loadGroups();
+      void loadGroups(true);
+    };
+    const handleRealtimeGroups = () => {
+      if (rtDebounceRef.current !== null) {
+        clearTimeout(rtDebounceRef.current);
+      }
+      rtDebounceRef.current = setTimeout(() => {
+        rtDebounceRef.current = null;
+        void loadGroups(true);
+      }, 200);
     };
     window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_groups', handleRealtimeGroups);
     return () => {
       cancelled = true;
+      if (rtDebounceRef.current !== null) {
+        clearTimeout(rtDebounceRef.current);
+        rtDebounceRef.current = null;
+      }
       window.removeEventListener('debtsync:refresh', handleRefresh);
+      window.removeEventListener('debtsync:rt_groups', handleRealtimeGroups);
     };
   }, [loadGroups]);
 
@@ -649,7 +742,7 @@ function GroupsPageContent() {
               </span>
               <button
                 type="button"
-                onClick={() => void loadGroups()}
+                onClick={() => void loadGroups(true)}
                 className="px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-bold cursor-pointer shrink-0"
               >
                 Retry
@@ -839,14 +932,16 @@ function GroupsPageContent() {
       )}
 
       {/* Create Group Modal */}
-      <CreateGroupModal
-        isOpen={isCreateOpen}
-        onClose={() => setIsCreateOpen(false)}
-        onCreated={(groupId) => {
-          void loadGroups();
-          router.push(`/groups/detail?id=${encodeURIComponent(groupId)}`);
-        }}
-      />
+      {isCreateOpen && (
+        <CreateGroupModal
+          isOpen={isCreateOpen}
+          onClose={() => setIsCreateOpen(false)}
+          onCreated={(groupId) => {
+            void loadGroups(true);
+            router.push(`/groups/detail?id=${encodeURIComponent(groupId)}`);
+          }}
+        />
+      )}
 
       {/* Join by Invite Code Modal */}
       <Modal

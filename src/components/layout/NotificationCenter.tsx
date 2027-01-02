@@ -20,7 +20,7 @@ import { subscribeToPush, syncPushSubscription } from '@/lib/utils/push-notifica
 import { formatPaymentMethodDisplay } from '@/lib/utils/upi-link';
 import { respondToDebtAgreement } from '@/lib/utils/debt-acceptance';
 import { invalidateCooldownCache } from '@/lib/utils/debt-cooldown';
-import { invalidateLedgerCache } from '@/lib/stores/ledger-store';
+import { invalidateLedgerCache, fetchLedgerShared } from '@/lib/stores/ledger-store';
 import {
   parseSplitDetails,
   parseShareMetadata,
@@ -31,10 +31,10 @@ import {
   fetchPendingSuggestionsForDebts,
   respondToDebtEditSuggestion,
   isMissingMigrationError,
+  getSuggestionDiffsFromRecord,
 } from '@/lib/utils/debt-edit-suggestions';
-import { getSuggestionDiffsFromRecord } from '@/components/debts/SuggestDebtEditModal';
 import { useViewMode } from '@/lib/hooks/useViewMode';
-import type { Debt, DebtEditSuggestion, GroupCategory } from '@/lib/types/database';
+import type { Debt, DebtEditSuggestion, GroupCategory, Payment } from '@/lib/types/database';
 
 interface IncomingDebtRequest {
   id: string;
@@ -132,77 +132,10 @@ interface RawProfileJoin {
   avatar_url?: string | null;
 }
 
-interface RawDebtRequestRow {
-  id: string;
-  principal: number | string;
-  currency?: string | null;
-  interest_type: string;
-  interest_rate: number | null;
-  notes: string | null;
-  created_at: string;
-  lender_id: string;
-  borrower_id: string;
-  lender?: RawProfileJoin | RawProfileJoin[] | null;
-  borrower?: RawProfileJoin | RawProfileJoin[] | null;
-}
-
 interface RawContactRequestRow {
   id: string;
   created_at: string;
   sender?: RawProfileJoin | RawProfileJoin[] | null;
-}
-
-interface RawLentDebtMeta {
-  id: string;
-  principal: number | string;
-  notes: string | null;
-  interest_rate: number | null;
-  created_at: string;
-}
-
-interface RawPaymentRow {
-  id: string;
-  debt_id: string;
-  amount: number | string;
-  currency?: string | null;
-  note: string | null;
-  payment_method?: string | null;
-  transaction_ref?: string | null;
-  created_at: string;
-  status?: string | null;
-  verified_at?: string | null;
-  payer?: RawProfileJoin | RawProfileJoin[] | null;
-}
-
-interface RawSharedDebtRow {
-  id: string;
-  principal: number | string;
-  currency?: string | null;
-  notes: string | null;
-  lender_id: string;
-  borrower_id: string;
-  lender?: RawProfileJoin | RawProfileJoin[] | null;
-  borrower?: RawProfileJoin | RawProfileJoin[] | null;
-}
-
-interface RawOwnerPendingDebtRow {
-  id: string;
-  created_by: string | null;
-  lender_id: string;
-  borrower_id: string;
-  principal: number | string;
-  currency: string;
-  interest_type: 'none' | 'simple' | 'compound';
-  interest_rate: number | null;
-  compound_freq: 'daily' | 'weekly' | 'monthly' | 'yearly' | null;
-  status: Debt['status'];
-  notes: string | null;
-  due_date?: string | null;
-  accepted_at: string | null;
-  created_at: string;
-  settled_at: string | null;
-  lender?: RawProfileJoin | RawProfileJoin[] | null;
-  borrower?: RawProfileJoin | RawProfileJoin[] | null;
 }
 
 interface RawGroupMembershipRow {
@@ -229,12 +162,6 @@ interface RawGroupVoteRow {
   expense_id: string;
 }
 
-interface RealtimeChangePayload {
-  eventType?: string;
-  new?: Record<string, unknown> | null;
-  old?: Record<string, unknown> | null;
-}
-
 function unwrapProfile(p: RawProfileJoin | RawProfileJoin[] | null | undefined): RawProfileJoin | null {
   if (!p) return null;
   return Array.isArray(p) ? p[0] || null : p;
@@ -258,9 +185,7 @@ interface SharedNotificationState {
   lastFetchedAt: number;
 }
 
-// Module-level singleton state & in-flight deduplication so mobile + desktop TopBar mounts
-// share 1 fetch and 1 Realtime WebSocket channel instead of duplicating traffic.
-let sharedState: SharedNotificationState = {
+const EMPTY_NOTIFICATION_STATE: SharedNotificationState = {
   debtRequests: [],
   contactRequests: [],
   pendingRepayments: [],
@@ -269,15 +194,59 @@ let sharedState: SharedNotificationState = {
   pendingGroupVotes: [],
   lastFetchedAt: 0,
 };
+
+// Module-level singleton controller so simultaneously mounted mobile + desktop
+// <NotificationCenter /> instances share 1 fetch, 1 push sync, and 1 event listener set.
+let sharedState: SharedNotificationState = EMPTY_NOTIFICATION_STATE;
 let inFlightPromise: Promise<SharedNotificationState | null> | null = null;
+let notifGeneration = 0;
+let activeMountCount = 0;
+let pushSyncedForUserId: string | null = null;
+let singletonListenersAttached = false;
+let singletonClearAttached = false;
+let singletonFetchRef: ((force?: boolean) => Promise<void>) | null = null;
 const stateSubscribers = new Set<(state: SharedNotificationState) => void>();
-let activeRealtimeRefCount = 0;
-let sharedRealtimeChannel: ReturnType<ReturnType<typeof createClient>['channel']> | null = null;
-let cachedRealtimeUserId: string | null = null;
 
 function broadcastSharedState(next: SharedNotificationState) {
   sharedState = next;
   stateSubscribers.forEach((cb) => cb(next));
+}
+
+function resetNotificationCenterState() {
+  notifGeneration += 1;
+  inFlightPromise = null;
+  pushSyncedForUserId = null;
+  broadcastSharedState(EMPTY_NOTIFICATION_STATE);
+}
+
+function ensureNotificationClearListener() {
+  if (typeof window === 'undefined' || singletonClearAttached) return;
+  singletonClearAttached = true;
+  window.addEventListener('debtsync:clear_memory_caches', resetNotificationCenterState);
+}
+
+function handleSingletonRefreshEvent() {
+  void singletonFetchRef?.(true);
+}
+
+function attachSingletonEventListeners() {
+  if (typeof window === 'undefined' || singletonListenersAttached) return;
+  singletonListenersAttached = true;
+  window.addEventListener('debtsync:refresh', handleSingletonRefreshEvent);
+  window.addEventListener('debtsync:rt_ledger', handleSingletonRefreshEvent);
+  window.addEventListener('debtsync:rt_groups', handleSingletonRefreshEvent);
+  window.addEventListener('debtsync:rt_contacts', handleSingletonRefreshEvent);
+  window.addEventListener('debtsync:rt_suggestions', handleSingletonRefreshEvent);
+}
+
+function detachSingletonEventListeners() {
+  if (typeof window === 'undefined' || !singletonListenersAttached) return;
+  singletonListenersAttached = false;
+  window.removeEventListener('debtsync:refresh', handleSingletonRefreshEvent);
+  window.removeEventListener('debtsync:rt_ledger', handleSingletonRefreshEvent);
+  window.removeEventListener('debtsync:rt_groups', handleSingletonRefreshEvent);
+  window.removeEventListener('debtsync:rt_contacts', handleSingletonRefreshEvent);
+  window.removeEventListener('debtsync:rt_suggestions', handleSingletonRefreshEvent);
 }
 
 export function NotificationCenter() {
@@ -303,14 +272,6 @@ export function NotificationCenter() {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const supabase = useMemo(() => createClient(), []);
 
-  useEffect(() => {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      getCurrentUserFast(supabase).then((u) => {
-        if (u) syncPushSubscription(u.id).catch(() => {});
-      });
-    }
-  }, [supabase]);
-
   const handleEnableWebNotifications = async () => {
     const perm = await requestNotificationPermission();
     const granted = perm === 'granted';
@@ -323,6 +284,7 @@ export function NotificationCenter() {
       try {
         const u = await getCurrentUserFast(supabase);
         if (u) {
+          pushSyncedForUserId = u.id;
           await subscribeToPush();
         }
       } catch (pushErr) {
@@ -343,283 +305,74 @@ export function NotificationCenter() {
       return;
     }
 
+    const genAtStart = notifGeneration;
+
     inFlightPromise = (async () => {
       try {
         const user = await getCurrentUserFast(supabase);
-        if (!user) return null;
-        cachedRealtimeUserId = user.id;
+        if (!user || notifGeneration !== genAtStart) return null;
 
-        const [debtsRes, contactReqsRes, myLentDebtsRes, sharedDebtsRes, ownerPendingDebtsRes, groupMembershipsRes] = await Promise.all([
-          supabase
-            .from('debts')
-            .select(`
-              id, principal, currency, interest_type, interest_rate, notes, created_at,
-              lender_id, borrower_id, created_by,
-              lender:profiles!debts_lender_id_fkey(id, full_name, email, avatar_url),
-              borrower:profiles!debts_borrower_id_fkey(id, full_name, email, avatar_url)
-            `)
-            .eq('status', 'pending')
-            .neq('created_by', user.id)
-            .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
-            .order('created_at', { ascending: false }),
+        // Guard push subscription sync to run once per user across mobile + desktop mounts
+        if (
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted' &&
+          pushSyncedForUserId !== user.id
+        ) {
+          pushSyncedForUserId = user.id;
+          syncPushSubscription(user.id).catch(() => {});
+        }
 
-          supabase
-            .from('contact_requests')
-            .select(`
-              id, created_at,
-              sender:profiles!contact_requests_sender_id_fkey(id, full_name, email, avatar_url)
-            `)
-            .eq('receiver_id', user.id)
-            .eq('status', 'pending')
-            .order('created_at', { ascending: false })
-            .then((res: { data: unknown[] | null }) => res, () => ({ data: null })),
+        // Collapse 5-step waterfall into 3 parallel branches sharing fetchLedgerShared with active page
+        const ledgerBranch = (async () => {
+          const ledger = await fetchLedgerShared(supabase, user.id, {
+            maxAgeMs: force ? 1_500 : 15_000,
+          });
+          const ownerPendingRows = ledger.debts
+            .filter((d) => d.status === 'pending' && d.created_by === user.id)
+            .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 
-          supabase
-            .from('debts')
-            .select('id, principal, notes, interest_rate, created_at')
-            .eq('lender_id', user.id)
-            .in('status', ['active', 'settled']),
+          let suggestionsResult: Awaited<ReturnType<typeof fetchPendingSuggestionsForDebts>> = {
+            suggestionsByDebt: {},
+            migrationMissing: false,
+          };
+          if (ownerPendingRows.length > 0) {
+            suggestionsResult = await fetchPendingSuggestionsForDebts(
+              ownerPendingRows.map((r) => r.id),
+              supabase
+            );
+          }
+          return { ledger, ownerPendingRows, suggestionsResult };
+        })();
 
-          supabase
-            .from('debts')
-            .select(`
-              id, principal, currency, notes, lender_id, borrower_id, status,
-              lender:profiles!debts_lender_id_fkey(id, full_name, email, avatar_url),
-              borrower:profiles!debts_borrower_id_fkey(id, full_name, email, avatar_url)
-            `)
-            .neq('status', 'declined')
-            .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
-            .like('notes', '%[SHARE:%'),
+        const contactReqsBranch = supabase
+          .from('contact_requests')
+          .select(`
+            id, created_at,
+            sender:profiles!contact_requests_sender_id_fkey(id, full_name, email, avatar_url)
+          `)
+          .eq('receiver_id', user.id)
+          .eq('status', 'pending')
+          .order('created_at', { ascending: false })
+          .then((res: { data: unknown[] | null }) => res, () => ({ data: null }));
 
-          supabase
-            .from('debts')
-            .select(`
-              id, created_by, lender_id, borrower_id, principal, currency,
-              interest_type, interest_rate, compound_freq, status, notes, due_date,
-              accepted_at, created_at, settled_at,
-              lender:profiles!debts_lender_id_fkey(id, full_name, email, avatar_url),
-              borrower:profiles!debts_borrower_id_fkey(id, full_name, email, avatar_url)
-            `)
-            .eq('status', 'pending')
-            .eq('created_by', user.id)
-            .order('created_at', { ascending: false })
-            .then((res: { data: unknown[] | null }) => res, () => ({ data: null })),
-
-          supabase
+        const groupVotesBranch = (async (): Promise<PendingGroupVote[]> => {
+          const membershipsRes = await supabase
             .from('group_members')
             .select('group_id')
             .eq('user_id', user.id)
             .then(
               (res: { data: unknown[] | null; error: unknown }) => res,
               (err: unknown) => ({ data: null, error: err })
-            ),
-        ]);
+            );
 
-        // 1. Debt requests
-        const formattedDebts: IncomingDebtRequest[] = (
-          (debtsRes.data as RawDebtRequestRow[] | null) || []
-        ).map((d) => {
-          const isLender = d.lender_id === user.id;
-          const other = unwrapProfile(isLender ? d.borrower : d.lender);
-          return {
-            id: d.id,
-            principal: Number(d.principal) || 0,
-            currency: d.currency || 'inr',
-            interest_type: d.interest_type,
-            interest_rate: d.interest_rate,
-            notes: d.notes,
-            created_at: d.created_at,
-            lender_id: d.lender_id,
-            borrower_id: d.borrower_id,
-            counterparty: {
-              id: other?.id || '',
-              full_name: other?.full_name || other?.email || 'Counterparty',
-              email: other?.email || '',
-              avatar_url: other?.avatar_url || null,
-            },
-            direction: isLender ? 'lent' : 'borrowed',
-          };
-        });
-
-        // 2. Contact requests
-        const formattedContacts: IncomingContactRequest[] = (
-          (contactReqsRes?.data as RawContactRequestRow[] | null) || []
-        ).map((c) => {
-          const sender = unwrapProfile(c.sender);
-          return {
-            id: c.id,
-            created_at: c.created_at,
-            sender: {
-              id: sender?.id || '',
-              full_name: sender?.full_name || sender?.email || 'Someone on DebtSync',
-              email: sender?.email || '',
-              avatar_url: sender?.avatar_url || null,
-            },
-          };
-        });
-
-        // 3. Unverified repayments
-        let formattedPayments: PendingRepayment[] = [];
-        const lentDebtsList: RawLentDebtMeta[] =
-          (myLentDebtsRes.data as RawLentDebtMeta[] | null) || [];
-        const lentDebtMap = new Map<string, RawLentDebtMeta>();
-        for (const d of lentDebtsList) {
-          lentDebtMap.set(d.id, d);
-        }
-        const debtIds = lentDebtsList.map((d) => d.id);
-        if (debtIds.length > 0) {
-          const { data: unverifiedPayments } = await supabase
-            .from('payments')
-            .select(`
-              id, debt_id, amount, currency, note, payment_method, transaction_ref, created_at, paid_by, verified_at,
-              payer:profiles!payments_paid_by_fkey(id, full_name, email, avatar_url)
-            `)
-            .in('debt_id', debtIds)
-            .eq('is_verified', false)
-            .order('created_at', { ascending: false });
-
-          if (unverifiedPayments) {
-            formattedPayments = (unverifiedPayments as RawPaymentRow[])
-              .filter((p) => {
-                const isDisputed =
-                  p.status === 'disputed' ||
-                  p.verified_at != null ||
-                  (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
-                return !isDisputed;
-              })
-              .map((p) => {
-                const dMeta = lentDebtMap.get(p.debt_id);
-                const splitMeta = dMeta ? parseSplitDetails(dMeta.notes) : null;
-                const cleanNotes = dMeta ? getCleanDebtNotes(dMeta.notes) : '';
-                const payer = unwrapProfile(p.payer);
-                const debtLabel =
-                  splitMeta?.title ||
-                  cleanNotes ||
-                  `Loan #${String(p.debt_id || '').slice(0, 6)}`;
-                return {
-                  id: p.id,
-                  debt_id: p.debt_id,
-                  debtLabel,
-                  debtPrincipal: Number(dMeta?.principal) || 0,
-                  debtInterestRate: Number(dMeta?.interest_rate) || 0,
-                  amount: Number(p.amount) || 0,
-                  currency: p.currency || 'inr',
-                  note: p.note,
-                  payment_method: p.payment_method || null,
-                  transaction_ref: p.transaction_ref || null,
-                  created_at: p.created_at,
-                  payer: {
-                    id: payer?.id || '',
-                    full_name: payer?.full_name || payer?.email || 'Borrower',
-                    email: payer?.email || '',
-                    avatar_url: payer?.avatar_url || null,
-                  },
-                };
-              });
+          if (!membershipsRes || membershipsRes.error) {
+            return [];
           }
-        }
+          const membershipRows = (membershipsRes.data as RawGroupMembershipRow[] | null) || [];
+          const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
+          if (myGroupIds.length === 0) return [];
 
-        // 4. Global share alerts
-        const alerts: GlobalShareAlert[] = [];
-        for (const d of (sharedDebtsRes.data as RawSharedDebtRow[] | null) || []) {
-          const shareMeta = parseShareMetadata(d.notes);
-          if (
-            shareMeta &&
-            shareMeta.globalEnabled &&
-            shareMeta.enabledBy &&
-            shareMeta.enabledBy !== user.id &&
-            !(shareMeta.dismissedAlertBy || []).includes(user.id)
-          ) {
-            const isLender = d.lender_id === user.id;
-            const other = unwrapProfile(isLender ? d.borrower : d.lender);
-            alerts.push({
-              debtId: d.id,
-              principal: Number(d.principal) || 0,
-              currency: d.currency || 'inr',
-              notes: d.notes,
-              enabledBy: shareMeta.enabledBy,
-              enabledByName:
-                shareMeta.enabledByName ||
-                other?.full_name ||
-                other?.email ||
-                'Counterparty',
-              enabledAt: shareMeta.enabledAt || new Date().toISOString(),
-              counterparty: {
-                id: other?.id || '',
-                full_name: other?.full_name || other?.email || 'Counterparty',
-                email: other?.email || '',
-                avatar_url: other?.avatar_url || null,
-              },
-            });
-          }
-        }
-
-        // 5. Pending counterparty edit suggestions on owner's pending debts (graceful if migration 033 missing)
-        let formattedEditSuggestions: IncomingEditSuggestion[] = [];
-        const ownerPendingRows = (ownerPendingDebtsRes?.data as RawOwnerPendingDebtRow[] | null) || [];
-        if (ownerPendingRows.length > 0) {
-          const ownerDebtMap = new Map<string, RawOwnerPendingDebtRow>();
-          for (const row of ownerPendingRows) {
-            ownerDebtMap.set(row.id, row);
-          }
-          const sugRes = await fetchPendingSuggestionsForDebts(
-            ownerPendingRows.map((r) => r.id),
-            supabase
-          );
-          if (!sugRes.migrationMissing) {
-            formattedEditSuggestions = Object.values(sugRes.suggestionsByDebt)
-              .map((sug) => {
-                const rawDebt = ownerDebtMap.get(sug.debt_id);
-                if (!rawDebt) return null;
-                const lenderProf = unwrapProfile(rawDebt.lender);
-                const borrowerProf = unwrapProfile(rawDebt.borrower);
-                const suggesterProf =
-                  sug.suggested_by === rawDebt.lender_id ? lenderProf : borrowerProf;
-                const debtObj: Debt = {
-                  id: rawDebt.id,
-                  created_by: rawDebt.created_by,
-                  lender_id: rawDebt.lender_id,
-                  borrower_id: rawDebt.borrower_id,
-                  principal: Number(rawDebt.principal) || 0,
-                  currency: (rawDebt.currency || 'inr').toLowerCase(),
-                  interest_type: rawDebt.interest_type || 'none',
-                  interest_rate: rawDebt.interest_rate,
-                  compound_freq: rawDebt.compound_freq,
-                  status: rawDebt.status,
-                  notes: rawDebt.notes,
-                  due_date: rawDebt.due_date || null,
-                  accepted_at: rawDebt.accepted_at,
-                  created_at: rawDebt.created_at,
-                  settled_at: rawDebt.settled_at,
-                };
-                return {
-                  suggestion: sug,
-                  debt: debtObj,
-                  suggester: {
-                    id: suggesterProf?.id || sug.suggested_by,
-                    full_name: suggesterProf?.full_name || suggesterProf?.email || 'Counterparty',
-                    email: suggesterProf?.email || '',
-                    avatar_url: suggesterProf?.avatar_url || null,
-                  },
-                };
-              })
-              .filter((item): item is IncomingEditSuggestion => item !== null)
-              .sort(
-                (a, b) =>
-                  new Date(b.suggestion.created_at).getTime() -
-                  new Date(a.suggestion.created_at).getTime()
-              );
-          }
-        }
-
-        // 6. Pending group expenses needing the current user's vote (graceful if migration 033 missing)
-        let formattedGroupVotes: PendingGroupVote[] = [];
-        const membershipRows =
-          groupMembershipsRes && !groupMembershipsRes.error
-            ? ((groupMembershipsRes.data as RawGroupMembershipRow[] | null) || [])
-            : [];
-        const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
-        if (myGroupIds.length > 0 && (!groupMembershipsRes?.error || !isMissingMigrationError(groupMembershipsRes.error))) {
           try {
             const [groupsRes, expensesRes, myVotesRes] = await Promise.all([
               supabase
@@ -642,34 +395,214 @@ export function NotificationCenter() {
             ]);
 
             if (
-              !isMissingMigrationError(groupsRes.error) &&
-              !isMissingMigrationError(expensesRes.error) &&
-              !isMissingMigrationError(myVotesRes.error)
+              isMissingMigrationError(groupsRes.error) ||
+              isMissingMigrationError(expensesRes.error) ||
+              isMissingMigrationError(myVotesRes.error)
             ) {
-              const groupMap = new Map<string, RawGroupMetaRow>();
-              for (const g of (groupsRes.data as RawGroupMetaRow[] | null) || []) {
-                groupMap.set(g.id, g);
-              }
-              const votedExpenseIds = new Set(
-                ((myVotesRes.data as RawGroupVoteRow[] | null) || []).map((v) => v.expense_id)
-              );
-              formattedGroupVotes = ((expensesRes.data as RawPendingGroupExpenseRow[] | null) || [])
-                .filter((exp) => groupMap.has(exp.group_id) && !votedExpenseIds.has(exp.id))
-                .map((exp) => {
-                  const groupMeta = groupMap.get(exp.group_id);
-                  return {
-                    expenseId: exp.id,
-                    groupId: exp.group_id,
-                    groupName: groupMeta?.name || 'Group',
-                    groupCategory: groupMeta?.category || 'other',
-                    title: exp.title,
-                    amount: Number(exp.amount) || 0,
-                    currency: (exp.currency || 'inr').toLowerCase(),
-                    createdAt: exp.created_at,
-                  };
-                });
+              return [];
             }
-          } catch {}
+
+            const groupMap = new Map<string, RawGroupMetaRow>();
+            for (const g of (groupsRes.data as RawGroupMetaRow[] | null) || []) {
+              groupMap.set(g.id, g);
+            }
+            const votedExpenseIds = new Set(
+              ((myVotesRes.data as RawGroupVoteRow[] | null) || []).map((v) => v.expense_id)
+            );
+            return ((expensesRes.data as RawPendingGroupExpenseRow[] | null) || [])
+              .filter((exp) => groupMap.has(exp.group_id) && !votedExpenseIds.has(exp.id))
+              .map((exp) => {
+                const groupMeta = groupMap.get(exp.group_id);
+                return {
+                  expenseId: exp.id,
+                  groupId: exp.group_id,
+                  groupName: groupMeta?.name || 'Group',
+                  groupCategory: groupMeta?.category || 'other',
+                  title: exp.title,
+                  amount: Number(exp.amount) || 0,
+                  currency: (exp.currency || 'inr').toLowerCase(),
+                  createdAt: exp.created_at,
+                };
+              });
+          } catch {
+            return [];
+          }
+        })();
+
+        const [{ ledger, ownerPendingRows, suggestionsResult }, contactReqsRes, formattedGroupVotes] =
+          await Promise.all([ledgerBranch, contactReqsBranch, groupVotesBranch]);
+
+        if (notifGeneration !== genAtStart) return null;
+
+        // 1. Incoming debt requests (derived from shared ledger cache)
+        const formattedDebts: IncomingDebtRequest[] = ledger.debts
+          .filter(
+            (d) =>
+              d.status === 'pending' &&
+              d.created_by !== user.id &&
+              (d.lender_id === user.id || d.borrower_id === user.id)
+          )
+          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+          .map((d) => {
+            const isLender = d.lender_id === user.id;
+            const other = isLender ? d.borrower : d.lender;
+            return {
+              id: d.id,
+              principal: Number(d.principal) || 0,
+              currency: d.currency || 'inr',
+              interest_type: d.interest_type,
+              interest_rate: d.interest_rate,
+              notes: d.notes,
+              created_at: d.created_at,
+              lender_id: d.lender_id,
+              borrower_id: d.borrower_id,
+              counterparty: {
+                id: other?.id || '',
+                full_name: other?.full_name || other?.email || 'Counterparty',
+                email: other?.email || '',
+                avatar_url: other?.avatar_url || null,
+              },
+              direction: isLender ? 'lent' : 'borrowed',
+            };
+          });
+
+        // 2. Contact requests
+        const formattedContacts: IncomingContactRequest[] = (
+          (contactReqsRes?.data as RawContactRequestRow[] | null) || []
+        ).map((c) => {
+          const sender = unwrapProfile(c.sender);
+          return {
+            id: c.id,
+            created_at: c.created_at,
+            sender: {
+              id: sender?.id || '',
+              full_name: sender?.full_name || sender?.email || 'Someone on DebtSync',
+              email: sender?.email || '',
+              avatar_url: sender?.avatar_url || null,
+            },
+          };
+        });
+
+        // 3. Unverified repayments on user's lent active/settled debts (derived from shared ledger cache)
+        const lentDebtMap = new Map<string, Debt>();
+        for (const d of ledger.debts) {
+          if (d.lender_id === user.id && (d.status === 'active' || d.status === 'settled')) {
+            lentDebtMap.set(d.id, d);
+          }
+        }
+        const formattedPayments: PendingRepayment[] = ledger.payments
+          .filter((p) => {
+            if (!lentDebtMap.has(p.debt_id) || p.is_verified !== false) return false;
+            const pWithStatus = p as Payment & { status?: string | null };
+            const isDisputed =
+              pWithStatus.status === 'disputed' ||
+              p.verified_at != null ||
+              (typeof p.note === 'string' && p.note.includes('[DISPUTED]'));
+            return !isDisputed;
+          })
+          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+          .map((p) => {
+            const dMeta = lentDebtMap.get(p.debt_id)!;
+            const splitMeta = parseSplitDetails(dMeta.notes);
+            const cleanNotes = getCleanDebtNotes(dMeta.notes);
+            const payer = p.paid_by === dMeta.lender_id ? dMeta.lender : dMeta.borrower;
+            const debtLabel =
+              splitMeta?.title ||
+              cleanNotes ||
+              `Loan #${String(p.debt_id || '').slice(0, 6)}`;
+            return {
+              id: p.id,
+              debt_id: p.debt_id,
+              debtLabel,
+              debtPrincipal: Number(dMeta.principal) || 0,
+              debtInterestRate: Number(dMeta.interest_rate) || 0,
+              amount: Number(p.amount) || 0,
+              currency: p.currency || 'inr',
+              note: p.note,
+              payment_method: p.payment_method || null,
+              transaction_ref: p.transaction_ref || null,
+              created_at: p.created_at,
+              payer: {
+                id: payer?.id || p.paid_by || '',
+                full_name: payer?.full_name || payer?.email || 'Borrower',
+                email: payer?.email || '',
+                avatar_url: payer?.avatar_url || null,
+              },
+            };
+          });
+
+        // 4. Global share alerts (derived from shared ledger cache — no unindexable LIKE scan!)
+        const alerts: GlobalShareAlert[] = [];
+        for (const d of ledger.debts) {
+          if (
+            d.status === 'declined' ||
+            (d.lender_id !== user.id && d.borrower_id !== user.id) ||
+            typeof d.notes !== 'string' ||
+            !d.notes.includes('[SHARE:')
+          ) {
+            continue;
+          }
+          const shareMeta = parseShareMetadata(d.notes);
+          if (
+            shareMeta &&
+            shareMeta.globalEnabled &&
+            shareMeta.enabledBy &&
+            shareMeta.enabledBy !== user.id &&
+            !(shareMeta.dismissedAlertBy || []).includes(user.id)
+          ) {
+            const isLender = d.lender_id === user.id;
+            const other = isLender ? d.borrower : d.lender;
+            alerts.push({
+              debtId: d.id,
+              principal: Number(d.principal) || 0,
+              currency: d.currency || 'inr',
+              notes: d.notes,
+              enabledBy: shareMeta.enabledBy,
+              enabledByName:
+                shareMeta.enabledByName ||
+                other?.full_name ||
+                other?.email ||
+                'Counterparty',
+              enabledAt: shareMeta.enabledAt || new Date().toISOString(),
+              counterparty: {
+                id: other?.id || '',
+                full_name: other?.full_name || other?.email || 'Counterparty',
+                email: other?.email || '',
+                avatar_url: other?.avatar_url || null,
+              },
+            });
+          }
+        }
+
+        // 5. Pending counterparty edit suggestions on owner's pending debts
+        let formattedEditSuggestions: IncomingEditSuggestion[] = [];
+        if (ownerPendingRows.length > 0 && !suggestionsResult.migrationMissing) {
+          const ownerDebtMap = new Map<string, Debt>();
+          for (const row of ownerPendingRows) {
+            ownerDebtMap.set(row.id, row);
+          }
+          formattedEditSuggestions = Object.values(suggestionsResult.suggestionsByDebt)
+            .map((sug) => {
+              const debtObj = ownerDebtMap.get(sug.debt_id);
+              if (!debtObj) return null;
+              const suggesterProf =
+                sug.suggested_by === debtObj.lender_id ? debtObj.lender : debtObj.borrower;
+              return {
+                suggestion: sug,
+                debt: debtObj,
+                suggester: {
+                  id: suggesterProf?.id || sug.suggested_by,
+                  full_name: suggesterProf?.full_name || suggesterProf?.email || 'Counterparty',
+                  email: suggesterProf?.email || '',
+                  avatar_url: suggesterProf?.avatar_url || null,
+                },
+              };
+            })
+            .filter((item): item is IncomingEditSuggestion => item !== null)
+            .sort(
+              (a, b) =>
+                Date.parse(b.suggestion.created_at) - Date.parse(a.suggestion.created_at)
+            );
         }
 
         const nextState: SharedNotificationState = {
@@ -687,7 +620,9 @@ export function NotificationCenter() {
         console.error('Error loading notifications:', err);
         return null;
       } finally {
-        inFlightPromise = null;
+        if (notifGeneration === genAtStart) {
+          inFlightPromise = null;
+        }
       }
     })();
 
@@ -695,6 +630,8 @@ export function NotificationCenter() {
   }, [supabase]);
 
   useEffect(() => {
+    ensureNotificationClearListener();
+
     const syncState = (next: SharedNotificationState) => {
       setDebtRequests(next.debtRequests);
       setContactRequests(next.contactRequests);
@@ -704,86 +641,23 @@ export function NotificationCenter() {
       setPendingGroupVotes(next.pendingGroupVotes);
     };
     stateSubscribers.add(syncState);
+    singletonFetchRef = fetchNotifications;
 
-    void fetchNotifications(false);
-
-    const handleRefresh = () => {
-      void fetchNotifications(true);
-    };
-    window.addEventListener('debtsync:refresh', handleRefresh);
-
-    activeRealtimeRefCount += 1;
-    if (!sharedRealtimeChannel) {
-      sharedRealtimeChannel = supabase
-        .channel('notification-center-singleton')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, (payload: RealtimeChangePayload) => {
-          void fetchNotifications(true);
-          const myId = cachedRealtimeUserId;
-          const nextNotes = typeof payload.new?.notes === 'string' ? payload.new.notes : null;
-          const oldNotes = typeof payload.old?.notes === 'string' ? payload.old.notes : null;
-          if (
-            payload.eventType === 'INSERT' &&
-            myId &&
-            payload.new?.created_by !== myId &&
-            (payload.new?.lender_id === myId || payload.new?.borrower_id === myId)
-          ) {
-            sendWebNotification('New Debt Request', {
-              body: 'A friend recorded a shared agreement awaiting your review.',
-              tag: `debt-${String(payload.new?.id || '')}`,
-            });
-          } else if (payload.eventType === 'UPDATE' && nextNotes) {
-            const newShare = parseShareMetadata(nextNotes);
-            const oldShare = parseShareMetadata(oldNotes);
-            if (newShare?.globalEnabled && !oldShare?.globalEnabled && (!myId || newShare.enabledBy !== myId)) {
-              sendWebNotification('Public Share Link Enabled', {
-                body: `${newShare.enabledByName || 'A participant'} enabled public sharing on a transaction.`,
-                tag: `share-${String(payload.new?.id || '')}`,
-              });
-            }
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, (payload: RealtimeChangePayload) => {
-          void fetchNotifications(true);
-          const myId = cachedRealtimeUserId;
-          if (payload.eventType === 'INSERT' && (!myId || payload.new?.paid_by !== myId)) {
-            sendWebNotification('Repayment Reported', {
-              body: 'A borrower reported a repayment awaiting your verification.',
-              tag: `payment-${String(payload.new?.id || '')}`,
-            });
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_requests' }, (payload: RealtimeChangePayload) => {
-          void fetchNotifications(true);
-          const myId = cachedRealtimeUserId;
-          if (payload.eventType === 'INSERT' && (!myId || payload.new?.sender_id !== myId)) {
-            sendWebNotification('New Friend Request', {
-              body: 'Someone wants to connect with you on DebtSync.',
-              tag: `contact-${String(payload.new?.id || '')}`,
-            });
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'debt_edit_suggestions' }, () => {
-          void fetchNotifications(true);
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'group_expenses' }, () => {
-          void fetchNotifications(true);
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'group_expense_votes' }, () => {
-          void fetchNotifications(true);
-        })
-        .subscribe();
+    activeMountCount += 1;
+    if (activeMountCount === 1) {
+      attachSingletonEventListeners();
+      void fetchNotifications(false);
     }
 
     return () => {
       stateSubscribers.delete(syncState);
-      window.removeEventListener('debtsync:refresh', handleRefresh);
-      activeRealtimeRefCount = Math.max(0, activeRealtimeRefCount - 1);
-      if (activeRealtimeRefCount === 0 && sharedRealtimeChannel) {
-        supabase.removeChannel(sharedRealtimeChannel);
-        sharedRealtimeChannel = null;
+      activeMountCount = Math.max(0, activeMountCount - 1);
+      if (activeMountCount === 0) {
+        detachSingletonEventListeners();
+        singletonFetchRef = null;
       }
     };
-  }, [fetchNotifications, supabase]);
+  }, [fetchNotifications]);
 
   // Outside click, Escape key close listeners & mobile bottom-sheet scroll lock
   useEffect(() => {
@@ -824,6 +698,7 @@ export function NotificationCenter() {
     try {
       await respondToDebtAgreement(supabase, debtId, decision);
       toast.success(decision === 'active' ? 'Agreement accepted!' : 'Agreement declined.');
+      invalidateLedgerCache();
       await fetchNotifications(true);
     } catch (err) {
       console.error('Error responding to debt:', err);
@@ -1013,89 +888,93 @@ export function NotificationCenter() {
           if (updErr) throw updErr;
 
           if (user?.id) {
-            for (let i = 0; i < groupItems.length; i++) {
-              const item = groupItems[i];
-              const isFirst = i === 0;
-              await supabase.from('activity_log').insert({
-                user_id: user.id,
-                debt_id: item.debt_id,
-                action: 'payment_verified',
-                details: {
-                  payment_id: item.id,
-                  amount: item.amount,
-                  total_bulk_amount: totalAmount,
-                  is_bulk: groupItems.length > 1,
-                  allocations_count: groupItems.length,
-                  verified_by: user.id,
-                  suppress_notification: !isFirst,
-                  ...(isFirst ? { breakdown } : {}),
-                },
-              });
-            }
+            await supabase.from('activity_log').insert(
+              groupItems.map((item, i) => {
+                const isFirst = i === 0;
+                return {
+                  user_id: user.id,
+                  debt_id: item.debt_id,
+                  action: 'payment_verified',
+                  details: {
+                    payment_id: item.id,
+                    amount: item.amount,
+                    total_bulk_amount: totalAmount,
+                    is_bulk: groupItems.length > 1,
+                    allocations_count: groupItems.length,
+                    verified_by: user.id,
+                    suppress_notification: !isFirst,
+                    ...(isFirst ? { breakdown } : {}),
+                  },
+                };
+              })
+            );
           }
 
           const affectedDebtIds = Array.from(new Set(groupItems.map((r) => r.debt_id)));
-          for (const dId of affectedDebtIds) {
-            const [{ data: allP }, { data: dRec }] = await Promise.all([
-              supabase.from('payments').select('*').eq('debt_id', dId),
-              supabase.from('debts').select('*').eq('id', dId).single(),
-            ]);
-            if (dRec) {
-              const calc = calculateDebtBalance(dRec, allP || []);
-              if (calc.currentBalance <= 0.01 && dRec.status !== 'settled') {
-                await supabase
-                  .from('debts')
-                  .update({
-                    status: 'settled',
-                    settled_at: nowIso,
-                    updated_at: nowIso,
-                  })
-                  .eq('id', dId);
+          await Promise.all(
+            affectedDebtIds.map(async (dId) => {
+              const [{ data: allP }, { data: dRec }] = await Promise.all([
+                supabase.from('payments').select('*').eq('debt_id', dId),
+                supabase.from('debts').select('*').eq('id', dId).single(),
+              ]);
+              if (dRec) {
+                const calc = calculateDebtBalance(dRec, allP || []);
+                if (calc.currentBalance <= 0.01 && dRec.status !== 'settled') {
+                  await supabase
+                    .from('debts')
+                    .update({
+                      status: 'settled',
+                      settled_at: nowIso,
+                      updated_at: nowIso,
+                    })
+                    .eq('id', dId);
+                }
               }
-            }
-          }
+            })
+          );
         } else {
-          for (let i = 0; i < groupItems.length; i++) {
-            const item = groupItems[i];
-            const isFirst = i === 0;
-            const existingNote = item.note || '';
-            const disputedNote = existingNote.includes('[DISPUTED]')
-              ? existingNote
-              : existingNote
-                ? `${existingNote} [DISPUTED]`
-                : 'Disputed by lender [DISPUTED]';
+          await Promise.all(
+            groupItems.map(async (item, i) => {
+              const isFirst = i === 0;
+              const existingNote = item.note || '';
+              const disputedNote = existingNote.includes('[DISPUTED]')
+                ? existingNote
+                : existingNote
+                  ? `${existingNote} [DISPUTED]`
+                  : 'Disputed by lender [DISPUTED]';
 
-            const { error: dispErr } = await supabase
-              .from('payments')
-              .update({
-                is_verified: false,
-                verified_at: nowIso,
-                verified_by: user?.id,
-                note: disputedNote,
-              })
-              .eq('id', item.id);
-
-            if (dispErr) throw dispErr;
-
-            if (user?.id) {
-              await supabase.from('activity_log').insert({
-                user_id: user.id,
-                debt_id: item.debt_id,
-                action: 'payment_disputed',
-                details: {
-                  payment_id: item.id,
-                  amount: item.amount,
-                  total_bulk_amount: totalAmount,
-                  is_bulk: groupItems.length > 1,
-                  allocations_count: groupItems.length,
+              const { error: dispErr } = await supabase
+                .from('payments')
+                .update({
+                  is_verified: false,
+                  verified_at: nowIso,
+                  verified_by: user?.id,
                   note: disputedNote,
-                  disputed_by: user.id,
-                  suppress_notification: !isFirst,
-                  ...(isFirst ? { breakdown } : {}),
-                },
-              });
-            }
-          }
+                })
+                .eq('id', item.id);
+
+              if (dispErr) throw dispErr;
+
+              if (user?.id) {
+                await supabase.from('activity_log').insert({
+                  user_id: user.id,
+                  debt_id: item.debt_id,
+                  action: 'payment_disputed',
+                  details: {
+                    payment_id: item.id,
+                    amount: item.amount,
+                    total_bulk_amount: totalAmount,
+                    is_bulk: groupItems.length > 1,
+                    allocations_count: groupItems.length,
+                    note: disputedNote,
+                    disputed_by: user.id,
+                    suppress_notification: !isFirst,
+                    ...(isFirst ? { breakdown } : {}),
+                  },
+                });
+              }
+            })
+          );
         }
       }
 
@@ -1160,6 +1039,7 @@ export function NotificationCenter() {
       });
 
       toast.info('Public share link turned off.');
+      invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
       await fetchNotifications(true);
     } catch (err) {
@@ -1196,6 +1076,7 @@ export function NotificationCenter() {
         })
         .eq('id', alert.debtId);
 
+      invalidateLedgerCache();
       await fetchNotifications(true);
     } catch (err) {
       console.error('Error dismissing global share alert:', err);

@@ -75,17 +75,33 @@ export async function searchMyContacts(
   };
 
   try {
-    // 1. Query caller's own contacts joined with their profile rows
-    const { data: contactRows } = await supabase
-      .from('contacts')
-      .select(`
-        nickname,
-        profile:profiles!contacts_contact_id_fkey(
-          id, full_name, email, phone, avatar_url, is_shadow, is_purged, is_verified, upi_id, created_at
-        )
-      `)
-      .eq('owner_id', userId);
+    // Run caller's contacts join and private shadow profiles lookup in parallel
+    const [contactRes, shadowRes] = await Promise.all([
+      supabase
+        .from('contacts')
+        .select(`
+          nickname,
+          profile:profiles!contacts_contact_id_fkey(
+            id, full_name, email, phone, avatar_url, is_shadow, is_purged, is_verified, upi_id, created_at
+          )
+        `)
+        .eq('owner_id', userId),
+      (async () => {
+        try {
+          return await supabase
+            .from('profiles')
+            .select('id, full_name, email, phone, avatar_url, is_shadow, is_purged, is_verified, upi_id, created_at')
+            .eq('is_shadow', true)
+            .eq('created_by', userId)
+            .neq('id', SYSTEM_PURGED_USER_ID)
+            .limit(50);
+        } catch {
+          return null;
+        }
+      })(),
+    ]);
 
+    const contactRows = contactRes?.data;
     if (Array.isArray(contactRows)) {
       for (const row of contactRows) {
         const prof = (row as { nickname?: string | null; profile?: Profile | Profile[] | null }).profile;
@@ -98,16 +114,8 @@ export async function searchMyContacts(
       }
     }
 
-    // 2. Query caller's own private shadow profiles (graceful if `created_by` isn't migrated yet)
-    try {
-      const { data: ownShadows, error: shadowErr } = await supabase
-        .from('profiles')
-        .select('id, full_name, email, phone, avatar_url, is_shadow, is_purged, is_verified, upi_id, created_at')
-        .eq('is_shadow', true)
-        .eq('created_by', userId)
-        .neq('id', SYSTEM_PURGED_USER_ID)
-        .limit(50);
-
+    if (shadowRes) {
+      const { data: ownShadows, error: shadowErr } = shadowRes;
       if (!shadowErr && Array.isArray(ownShadows)) {
         for (const s of ownShadows) {
           if (!seen.has(s.id) && matches(s as Profile)) {
@@ -119,7 +127,7 @@ export async function searchMyContacts(
       } else if (shadowErr && !isMissingMigrationError(shadowErr)) {
         console.warn('Private shadow search notice:', shadowErr.message);
       }
-    } catch {}
+    }
   } catch (err) {
     console.warn('Error searching personal contacts:', err);
   }

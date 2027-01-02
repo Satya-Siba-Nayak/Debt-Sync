@@ -1,10 +1,10 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useRef, useId, useSyncExternalStore } from 'react';
+import dynamic from 'next/dynamic';
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import QRCode from 'qrcode';
 import { createClient } from '@/lib/supabase/client';
 import { formatCurrency, SUPPORTED_CURRENCIES } from '@/lib/utils/currency';
 import { ThemeToggle } from '@/components/ui/ThemeToggle';
@@ -17,8 +17,12 @@ import { checkIdentifierConflict } from '@/lib/utils/profile-lookup';
 import { isSameEmail } from '@/lib/utils/email-normalize';
 import { Avatar, AVATAR_PRESETS } from '@/components/ui/Avatar';
 import { getRandomSecondaryEmailPlaceholder } from '@/lib/utils/random-placeholders';
-import { AvatarCropModal } from '@/components/profile/AvatarCropModal';
 import { getStoredTheme } from '@/lib/utils/theme';
+
+const AvatarCropModal = dynamic(
+  () => import('@/components/profile/AvatarCropModal').then((m) => m.AvatarCropModal),
+  { ssr: false }
+);
 import {
   isPresetAvatar,
   removeCustomAvatar,
@@ -303,24 +307,26 @@ export default function SettingsPage() {
     inviteUrl && inviteQrState?.forUrl === inviteUrl ? inviteQrState.dataUrl : '';
 
   useEffect(() => {
-    if (!inviteUrl) return;
+    if (!inviteUrl || activeTab !== 'privacy') return;
     let cancelled = false;
-    QRCode.toDataURL(inviteUrl, {
-      width: 220,
-      margin: 1.5,
-      color: { dark: '#000000', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
-    })
-      .then((url) => {
+    void (async () => {
+      try {
+        const { default: QRCode } = await import('qrcode');
+        const url = await QRCode.toDataURL(inviteUrl, {
+          width: 220,
+          margin: 1.5,
+          color: { dark: '#000000', light: '#FFFFFF' },
+          errorCorrectionLevel: 'M',
+        });
         if (!cancelled) setInviteQrState({ forUrl: inviteUrl, dataUrl: url });
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setInviteQrState({ forUrl: inviteUrl, dataUrl: '' });
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [inviteUrl]);
+  }, [inviteUrl, activeTab]);
 
   const isDirty = useMemo(() => {
     if (!initialSettings || loading) return false;
@@ -1371,7 +1377,15 @@ export default function SettingsPage() {
                         }`}
                       >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={preset.url} alt={preset.label} className="w-full h-full object-cover" />
+                        <img
+                          src={preset.url}
+                          alt={preset.label}
+                          width={40}
+                          height={40}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
                       </button>
                     ))}
                   </div>
@@ -2544,7 +2558,7 @@ export default function SettingsPage() {
         </div>
       </Modal>
 
-      {userId && (
+      {userId && isCropModalOpen && (
         <AvatarCropModal
           isOpen={isCropModalOpen}
           onClose={() => {

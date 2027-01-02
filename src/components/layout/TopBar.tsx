@@ -500,7 +500,7 @@ export function TopBar({
                       title={preset.label}
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={preset.url} alt={preset.label} className="w-full h-full object-cover pointer-events-none" />
+                      <img src={preset.url} alt={preset.label} width={40} height={40} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
                       {avatarUrl === preset.url && (
                         <div className="absolute inset-0 bg-[var(--primary)]/25 flex items-center justify-center">
                           <span className="material-symbols-outlined text-[13px] text-white font-bold drop-shadow">

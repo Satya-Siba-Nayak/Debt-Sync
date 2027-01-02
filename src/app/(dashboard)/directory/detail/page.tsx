@@ -1,12 +1,14 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo, Suspense } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment, ActivityLogEntry, Profile } from '@/lib/types/database';
 import {
   calculateDebtBalance,
+  groupPaymentsByDebt,
   isDebtPurgedByAdmin,
   round2,
   sortDebtsActiveFirst,
@@ -14,21 +16,15 @@ import {
   getEffectiveDebtStatus,
   isVerifiedEffectivePayment,
   SETTLEMENT_TOLERANCE,
+  type DebtBalanceCalculation,
 } from '@/lib/utils/interest';
 import { autoSettleClearedDebts } from '@/lib/utils/auto-settle';
 import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { Chip } from '@/components/ui/Chip';
 import { Avatar } from '@/components/ui/Avatar';
-import { PaymentModal } from '@/components/debts/PaymentModal';
-import { RecordDebtModal } from '@/components/debts/RecordDebtModal';
-import { PersonRepaymentModal } from '@/components/debts/PersonRepaymentModal';
-import { CounterpartyNoteModal } from '@/components/debts/CounterpartyNoteModal';
-import { DebtDetailModal } from '@/components/debts/DebtDetailModal';
-import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
 import { getDueDateInfo } from '@/lib/utils/due-date';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
-import { PersonAnalyticsChart } from '@/components/directory/PersonAnalyticsChart';
 import { SkeletonBalanceCards, SkeletonTableRows } from '@/components/ui/Skeleton';
 import {
   calculateTrustScore,
@@ -37,10 +33,80 @@ import {
   TrustScoreBreakdown,
 } from '@/lib/utils/trust-score';
 import { detectUPIApp, formatPaymentMethodDisplay } from '@/lib/utils/upi-link';
-import { getLedgerCache, invalidateLedgerCache } from '@/lib/stores/ledger-store';
+import {
+  UNIFIED_DEBT_SELECT,
+  ensureRealtimeManager,
+  fetchLedgerShared,
+  fetchUserSettingsShared,
+  getMemoryLedgerCache,
+  hydrateLedgerFromSession,
+  invalidateLedgerCache,
+} from '@/lib/stores/ledger-store';
 import { parseSplitDetails, parseShareMetadata, getCleanDebtNotes } from '@/lib/utils/split-bills';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+const PaymentModal = dynamic(
+  () => import('@/components/debts/PaymentModal').then((m) => m.PaymentModal),
+  { ssr: false }
+);
+const RecordDebtModal = dynamic(
+  () => import('@/components/debts/RecordDebtModal').then((m) => m.RecordDebtModal),
+  { ssr: false }
+);
+const PersonRepaymentModal = dynamic(
+  () => import('@/components/debts/PersonRepaymentModal').then((m) => m.PersonRepaymentModal),
+  { ssr: false }
+);
+const CounterpartyNoteModal = dynamic(
+  () => import('@/components/debts/CounterpartyNoteModal').then((m) => m.CounterpartyNoteModal),
+  { ssr: false }
+);
+const DebtDetailModal = dynamic(
+  () => import('@/components/debts/DebtDetailModal').then((m) => m.DebtDetailModal),
+  { ssr: false }
+);
+const EditPendingDebtModal = dynamic(
+  () => import('@/components/debts/EditPendingDebtModal').then((m) => m.EditPendingDebtModal),
+  { ssr: false }
+);
+const PersonAnalyticsChart = dynamic(
+  () => import('@/components/directory/PersonAnalyticsChart').then((m) => m.PersonAnalyticsChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm h-[300px] animate-pulse" />
+    ),
+  }
+);
+
+const PERSON_PROFILE_SELECT =
+  'id, full_name, email, phone, avatar_url, upi_id, is_shadow, is_verified, is_isolated, is_purged, secondary_emails, preferred_repayment_method, bank_name, bank_account_number, bank_ifsc, bank_account_holder_name';
+
+function slicePersonDebts(allDebts: Debt[], userId: string, targetPersonId: string): Debt[] {
+  return allDebts
+    .filter(
+      (d) =>
+        (d.lender_id === userId && d.borrower_id === targetPersonId) ||
+        (d.borrower_id === userId && d.lender_id === targetPersonId)
+    )
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+}
+
+function slicePaymentsForDebts(
+  paymentsByDebt: Map<string, Payment[]>,
+  debts: Debt[]
+): Payment[] {
+  const result: Payment[] = [];
+  for (let i = 0; i < debts.length; i++) {
+    const bucket = paymentsByDebt.get(debts[i].id);
+    if (bucket && bucket.length > 0) {
+      for (let j = 0; j < bucket.length; j++) result.push(bucket[j]);
+    }
+  }
+  result.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  return result;
+}
 
 function handleCardKeyDown(e: React.KeyboardEvent, action: () => void) {
   if (e.key === 'Enter' || e.key === ' ') {
@@ -78,47 +144,59 @@ function PersonDebtDetailContent() {
   const personId = searchParams.get('id') || '';
   const actionParam = searchParams.get('action') || '';
 
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const { toast } = useToast();
   const confirmDialog = useConfirm();
 
-  const initialCache = getLedgerCache();
-  const cachedPerson = initialCache?.people?.find((p: { id: string }) => p.id === personId);
-  const cachedDebts = initialCache?.debts
-    ? initialCache.debts.filter(
-        (d: Debt) =>
-          (d.lender_id === initialCache.userId && d.borrower_id === personId) ||
-          (d.borrower_id === initialCache.userId && d.lender_id === personId)
-      )
-    : [];
-  const cachedDebtIds = new Set(cachedDebts.map((d: Debt) => d.id));
-  const cachedPayments = initialCache?.payments
-    ? initialCache.payments.filter((p: Payment) => cachedDebtIds.has(p.debt_id))
-    : [];
-
-  const [loading, setLoading] = useState(!cachedPerson && cachedDebts.length === 0);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(initialCache?.userId || null);
-  const [person, setPerson] = useState<Profile | null>(() => {
-    if (cachedPerson) {
+  const [initialSnapshot] = useState(() => {
+    const cache = getMemoryLedgerCache();
+    if (!cache) {
       return {
-        id: cachedPerson.id,
-        email: cachedPerson.email || '',
-        full_name: cachedPerson.name || '',
-        phone: cachedPerson.phone || null,
-        avatar_url: cachedPerson.avatarUrl || cachedPerson.avatar_url || null,
-        upi_id: cachedPerson.upiId || null,
-        is_shadow: cachedPerson.isShadow || false,
-      } as Profile;
+        hasData: false,
+        timestamp: 0,
+        userId: null as string | null,
+        currency: 'inr',
+        person: null as Profile | null,
+        debts: [] as Debt[],
+        payments: [] as Payment[],
+      };
     }
-    return null;
+    const cachedPerson = cache.people?.find((p: { id: string }) => p.id === personId);
+    const cachedDebts = slicePersonDebts(cache.debts, cache.userId, personId);
+    const map = cache.paymentsByDebt ?? groupPaymentsByDebt(cache.payments);
+    const cachedPayments = slicePaymentsForDebts(map, cachedDebts);
+    const personObj = cachedPerson
+      ? ({
+          id: cachedPerson.id,
+          email: cachedPerson.email || '',
+          full_name: cachedPerson.name || '',
+          phone: cachedPerson.phone || null,
+          avatar_url: cachedPerson.avatarUrl || cachedPerson.avatar_url || null,
+          upi_id: cachedPerson.upiId || null,
+          is_shadow: cachedPerson.isShadow || false,
+        } as Profile)
+      : null;
+
+    return {
+      hasData: Boolean(cachedPerson) || cachedDebts.length > 0,
+      timestamp: cache.timestamp || 0,
+      userId: cache.userId || null,
+      currency: cache.currency || 'inr',
+      person: personObj,
+      debts: cachedDebts,
+      payments: cachedPayments,
+    };
   });
-  const [debts, setDebts] = useState<Debt[]>(cachedDebts);
-  const [payments, setPayments] = useState<Payment[]>(cachedPayments);
+
+  const [loading, setLoading] = useState(!initialSnapshot.hasData);
+  const [snapshotMs, setSnapshotMs] = useState<number>(initialSnapshot.timestamp);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(initialSnapshot.userId);
+  const [person, setPerson] = useState<Profile | null>(initialSnapshot.person);
+  const [debts, setDebts] = useState<Debt[]>(initialSnapshot.debts);
+  const [payments, setPayments] = useState<Payment[]>(initialSnapshot.payments);
   const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
-  const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
-  const [serverTrustBreakdown, setServerTrustBreakdown] = useState<TrustScoreBreakdown | null>(
-    () => getCachedServerTrustScore(personId)
-  );
+  const [currency, setCurrency] = useState(initialSnapshot.currency);
+  const [serverTrustBreakdown, setServerTrustBreakdown] = useState<TrustScoreBreakdown | null>(null);
 
   // Search, Directional filter & Modals
   const [searchQuery, setSearchQuery] = useState('');
@@ -140,155 +218,221 @@ function PersonDebtDetailContent() {
       debts.length > 0 &&
       payParamDismissedFor !== personId);
 
-  const fetchDetails = useCallback(async () => {
-    if (!personId) {
-      setLoading(false);
-      return;
-    }
-
-    try {
-      const user = await getCurrentUserFast(supabase);
-      if (!user) return;
-      setCurrentUserId(user.id);
-
-      let resolvedPersonId = personId;
-      const [, settingsRes, profileRes, initialDebtRowsRes] = await Promise.all([
-        claimUserProfile(user),
-        supabase.from('user_settings').select('default_currency').eq('user_id', user.id).single(),
-        supabase.from('profiles').select('*').eq('id', personId).maybeSingle(),
-        supabase
-          .from('debts')
-          .select(`
-            *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
-          `)
-          .or(
-            `and(lender_id.eq.${user.id},borrower_id.eq.${personId}),and(lender_id.eq.${personId},borrower_id.eq.${user.id})`
-          )
-          .order('created_at', { ascending: false }),
-      ]);
-
-      if (settingsRes.data?.default_currency) {
-        setCurrency(settingsRes.data.default_currency);
+  const fetchDetails = useCallback(
+    async (options?: { maxAgeMs?: number }) => {
+      if (!personId) {
+        setLoading(false);
+        return;
       }
 
-      let targetProfile = (profileRes.data as Profile | null) || null;
-      let debtRows = (initialDebtRowsRes.data as Debt[] | null) || [];
+      try {
+        const user = await getCurrentUserFast(supabase);
+        if (!user) return;
+        setCurrentUserId(user.id);
+        ensureRealtimeManager(supabase, user.id);
 
-      if (!targetProfile && debtRows.length === 0) {
-        // Fallback: check if personId is actually a debt ID accessible to this user
-        const { data: debtRec } = await supabase
-          .from('debts')
-          .select(`
-            id, lender_id, borrower_id,
-            lender:profiles!debts_lender_id_fkey(*),
-            borrower:profiles!debts_borrower_id_fkey(*)
-          `)
-          .eq('id', personId)
-          .maybeSingle();
+        const sharedOpts = options?.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : undefined;
+        let resolvedPersonId = personId;
 
-        if (debtRec) {
-          const isLender = debtRec.lender_id === user.id;
-          const rawProfile = isLender ? debtRec.borrower : debtRec.lender;
-          targetProfile = (Array.isArray(rawProfile) ? rawProfile[0] : rawProfile) as Profile | null;
-          resolvedPersonId = targetProfile?.id || (isLender ? debtRec.borrower_id : debtRec.lender_id);
+        // Run trust score RPC in parallel with settings, profile, and shared ledger fetch
+        const [, settingsData, profileRes, ledgerData, initialTrustPromise] = await Promise.all([
+          claimUserProfile(user),
+          fetchUserSettingsShared(supabase, user.id, sharedOpts).catch(() => ({
+            default_currency: 'inr',
+          })),
+          supabase.from('profiles').select(PERSON_PROFILE_SELECT).eq('id', personId).maybeSingle(),
+          fetchLedgerShared(supabase, user.id, sharedOpts),
+          fetchServerTrustScore(supabase, personId).catch(() => null),
+        ]);
 
-          const { data: fallbackDebtRows } = await supabase
+        if (settingsData?.default_currency) {
+          setCurrency(settingsData.default_currency);
+        }
+
+        let targetProfile = (profileRes.data as Profile | null) || null;
+        let debtRows = slicePersonDebts(ledgerData.debts, user.id, personId);
+        let usedFallbackLookup = false;
+        let loadedPayments: Payment[] = [];
+
+        if (!targetProfile && debtRows.length === 0) {
+          // Fallback: check if personId is actually a debt ID accessible to this user
+          const { data: debtRec } = await supabase
             .from('debts')
             .select(`
-              *,
-              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
-              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
+              id, lender_id, borrower_id,
+              lender:profiles!debts_lender_id_fkey(${PERSON_PROFILE_SELECT}),
+              borrower:profiles!debts_borrower_id_fkey(${PERSON_PROFILE_SELECT})
             `)
-            .or(
-              `and(lender_id.eq.${user.id},borrower_id.eq.${resolvedPersonId}),and(lender_id.eq.${resolvedPersonId},borrower_id.eq.${user.id})`
-            )
-            .order('created_at', { ascending: false });
-          debtRows = (fallbackDebtRows as Debt[] | null) || [];
-        }
-      }
+            .eq('id', personId)
+            .maybeSingle();
 
-      setPerson(targetProfile);
-      setDebts(debtRows);
+          if (debtRec) {
+            usedFallbackLookup = true;
+            const isLender = debtRec.lender_id === user.id;
+            const rawProfile = isLender ? debtRec.borrower : debtRec.lender;
+            targetProfile = (Array.isArray(rawProfile) ? rawProfile[0] : rawProfile) as Profile | null;
+            resolvedPersonId = targetProfile?.id || (isLender ? debtRec.borrower_id : debtRec.lender_id);
+            debtRows = slicePersonDebts(ledgerData.debts, user.id, resolvedPersonId);
 
-      const debtIds = debtRows.map((d) => d.id);
-      let loadedPayments: Payment[] = [];
-
-      if (debtIds.length > 0) {
-        const [paymentRes, logRes] = await Promise.all([
-          supabase.from('payments').select('*').in('debt_id', debtIds).order('created_at', { ascending: false }),
-          supabase.from('activity_log').select('*').in('debt_id', debtIds).order('created_at', { ascending: false }),
-        ]);
-        loadedPayments = (paymentRes.data as Payment[] | null) || [];
-        setPayments(loadedPayments);
-        setActivityLogs((logRes.data as ActivityLogEntry[] | null) || []);
-
-        autoSettleClearedDebts(supabase, debtRows, loadedPayments).then(
-          (settledIds) => {
-            if (settledIds && settledIds.length > 0) {
-              setDebts((prev) =>
-                prev.map((d) =>
-                  settledIds.includes(d.id)
-                    ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
-                    : d
+            if (debtRows.length === 0) {
+              const { data: fallbackDebtRows } = await supabase
+                .from('debts')
+                .select(UNIFIED_DEBT_SELECT)
+                .or(
+                  `and(lender_id.eq.${user.id},borrower_id.eq.${resolvedPersonId}),and(lender_id.eq.${resolvedPersonId},borrower_id.eq.${user.id})`
                 )
+                .order('created_at', { ascending: false });
+              debtRows = (fallbackDebtRows as Debt[] | null) || [];
+            }
+          }
+        }
+
+        setPerson(targetProfile);
+        setDebts(debtRows);
+        setSnapshotMs(ledgerData.timestamp || Date.now());
+
+        const debtIds = debtRows.map((d) => d.id);
+
+        if (debtIds.length > 0) {
+          const mapFromStore = ledgerData.paymentsByDebt ?? groupPaymentsByDebt(ledgerData.payments);
+          if (!usedFallbackLookup) {
+            loadedPayments = slicePaymentsForDebts(mapFromStore, debtRows);
+            setPayments(loadedPayments);
+            const { data: logRows } = await supabase
+              .from('activity_log')
+              .select('*')
+              .in('debt_id', debtIds)
+              .order('created_at', { ascending: false })
+              .limit(100);
+            setActivityLogs((logRows as ActivityLogEntry[] | null) || []);
+          } else {
+            const [paymentRes, logRes] = await Promise.all([
+              supabase
+                .from('payments')
+                .select('*')
+                .in('debt_id', debtIds)
+                .order('created_at', { ascending: false }),
+              supabase
+                .from('activity_log')
+                .select('*')
+                .in('debt_id', debtIds)
+                .order('created_at', { ascending: false })
+                .limit(100),
+            ]);
+            loadedPayments = (paymentRes.data as Payment[] | null) || [];
+            setPayments(loadedPayments);
+            setActivityLogs((logRes.data as ActivityLogEntry[] | null) || []);
+          }
+
+          autoSettleClearedDebts(supabase, debtRows, loadedPayments).then(
+            (settledIds) => {
+              if (settledIds && settledIds.length > 0) {
+                setDebts((prev) =>
+                  prev.map((d) =>
+                    settledIds.includes(d.id)
+                      ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
+                      : d
+                  )
+                );
+              }
+            },
+            () => {}
+          );
+        } else {
+          setPayments([]);
+          setActivityLogs([]);
+        }
+
+        if (resolvedPersonId && targetProfile) {
+          const hasConfirmedDebt = debtRows.some(
+            (d) => d.status === 'active' || d.status === 'settled' || d.status === 'disputed'
+          );
+          if (!usedFallbackLookup && initialTrustPromise) {
+            if (initialTrustPromise.isCalibrated || initialTrustPromise.score !== -1 || !hasConfirmedDebt) {
+              setServerTrustBreakdown(initialTrustPromise);
+            } else {
+              setServerTrustBreakdown(
+                calculateTrustScore(debtRows, loadedPayments, resolvedPersonId, {
+                  isIsolated: Boolean(targetProfile.is_isolated),
+                  isVerified: Boolean(targetProfile.is_verified),
+                })
               );
             }
-          },
-          () => {}
-        );
-      } else {
-        setPayments([]);
-        setActivityLogs([]);
-      }
-
-      if (resolvedPersonId && targetProfile) {
-        const srvTrust = await fetchServerTrustScore(
-          supabase,
-          resolvedPersonId,
-          debtRows,
-          loadedPayments,
-          {
-            isIsolated: Boolean(targetProfile.is_isolated),
-            isVerified: Boolean(targetProfile.is_verified),
+          } else {
+            const srvTrust = await fetchServerTrustScore(
+              supabase,
+              resolvedPersonId,
+              debtRows,
+              loadedPayments,
+              {
+                isIsolated: Boolean(targetProfile.is_isolated),
+                isVerified: Boolean(targetProfile.is_verified),
+              }
+            );
+            setServerTrustBreakdown(srvTrust);
           }
-        );
-        setServerTrustBreakdown(srvTrust);
+        }
+      } catch (err) {
+        console.error('Error fetching debt details:', err);
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      console.error('Error fetching debt details:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [personId, supabase]);
+    },
+    [personId, supabase]
+  );
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
+      if (!initialSnapshot.hasData && personId) {
+        const hydrated = hydrateLedgerFromSession();
+        if (hydrated) {
+          const cachedPerson = hydrated.people?.find((p: { id: string }) => p.id === personId);
+          const cachedDebts = slicePersonDebts(hydrated.debts, hydrated.userId, personId);
+          if (cachedPerson || cachedDebts.length > 0) {
+            const map = hydrated.paymentsByDebt ?? groupPaymentsByDebt(hydrated.payments);
+            setCurrentUserId(hydrated.userId);
+            setCurrency(hydrated.currency);
+            setDebts(cachedDebts);
+            setPayments(slicePaymentsForDebts(map, cachedDebts));
+            setSnapshotMs(hydrated.timestamp || Date.now());
+            if (cachedPerson) {
+              setPerson({
+                id: cachedPerson.id,
+                email: cachedPerson.email || '',
+                full_name: cachedPerson.name || '',
+                phone: cachedPerson.phone || null,
+                avatar_url: cachedPerson.avatarUrl || cachedPerson.avatar_url || null,
+                upi_id: cachedPerson.upiId || null,
+                is_shadow: cachedPerson.isShadow || false,
+              } as Profile);
+            }
+            setLoading(false);
+          }
+        }
+      }
+      if (personId) {
+        const cachedTrust = getCachedServerTrustScore(personId);
+        if (cachedTrust) setServerTrustBreakdown(cachedTrust);
+      }
       void fetchDetails();
     }, 0);
 
     const handleRefresh = () => {
+      void fetchDetails({ maxAgeMs: 0 });
+    };
+    const handleRtLedger = () => {
       void fetchDetails();
     };
-    window.addEventListener('debtsync:refresh', handleRefresh);
 
-    const channel = supabase
-      .channel(`person-detail-${personId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        void fetchDetails();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        void fetchDetails();
-      })
-      .subscribe();
+    window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_ledger', handleRtLedger);
 
     return () => {
       clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      void supabase.removeChannel(channel);
+      window.removeEventListener('debtsync:rt_ledger', handleRtLedger);
     };
-  }, [fetchDetails, personId, supabase]);
+  }, [fetchDetails, initialSnapshot.hasData, personId]);
 
   const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
     if (decision === 'declined') {
@@ -305,7 +449,7 @@ function PersonDebtDetailContent() {
     try {
       await respondToDebtAgreement(supabase, debtId, decision);
       toast.success(decision === 'active' ? 'Agreement accepted.' : 'Agreement declined.');
-      await fetchDetails();
+      await fetchDetails({ maxAgeMs: 0 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update debt agreement';
       console.error('Error updating debt:', err);
@@ -326,7 +470,7 @@ function PersonDebtDetailContent() {
     try {
       await cancelPendingDebt(supabase, debtId);
       toast.success('Pending agreement cancelled.');
-      await fetchDetails();
+      await fetchDetails({ maxAgeMs: 0 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to take back pending agreement';
       console.error('Error taking back pending debt:', err);
@@ -334,15 +478,25 @@ function PersonDebtDetailContent() {
     }
   };
 
+  const paymentsByDebt = useMemo(() => groupPaymentsByDebt(payments), [payments]);
+
+  const debtMap = useMemo(() => {
+    const map = new Map<string, Debt>();
+    for (let i = 0; i < debts.length; i++) {
+      map.set(debts[i].id, debts[i]);
+    }
+    return map;
+  }, [debts]);
+
   const getLoanLabel = useCallback(
     (debtId: string) => {
-      const d = debts.find((item) => item.id === debtId);
+      const d = debtMap.get(debtId);
       if (!d) return `Loan #${String(debtId || '').slice(0, 6)}`;
       const splitMeta = parseSplitDetails(d);
       const cleanNotes = getCleanDebtNotes(d.notes);
       return splitMeta?.title || cleanNotes || `Loan #${d.id.slice(0, 6)}`;
     },
-    [debts]
+    [debtMap]
   );
 
   const handleVerifyAllRepayments = async (
@@ -446,29 +600,38 @@ function PersonDebtDetailContent() {
             .in('id', pids);
           if (updErr) throw updErr;
 
-          for (let i = 0; i < pendingPaymentList.length; i++) {
-            const p = pendingPaymentList[i];
-            const isFirst = i === 0;
-            const targetDebt = debts.find((d) => d.id === p.debt_id);
-            if (targetDebt && currentUserId) {
-              await supabase.from('activity_log').insert({
-                user_id: currentUserId,
-                debt_id: targetDebt.id,
-                action: 'payment_verified',
-                details: {
-                  payment_id: p.id,
-                  amount: p.amount,
-                  total_bulk_amount: totalBulkAmount,
-                  is_bulk: pendingPaymentList.length > 1,
-                  allocations_count: pendingPaymentList.length,
-                  verified_by: currentUserId,
-                  suppress_notification: !isFirst,
-                  ...(isFirst ? { breakdown } : {}),
-                },
-              });
+          if (currentUserId) {
+            const logPayloads = pendingPaymentList
+              .map((p, i) => {
+                const targetDebt = debtMap.get(p.debt_id);
+                if (!targetDebt) return null;
+                const isFirst = i === 0;
+                return {
+                  user_id: currentUserId,
+                  debt_id: targetDebt.id,
+                  action: 'payment_verified',
+                  details: {
+                    payment_id: p.id,
+                    amount: p.amount,
+                    total_bulk_amount: totalBulkAmount,
+                    is_bulk: pendingPaymentList.length > 1,
+                    allocations_count: pendingPaymentList.length,
+                    verified_by: currentUserId,
+                    suppress_notification: !isFirst,
+                    ...(isFirst ? { breakdown } : {}),
+                  },
+                };
+              })
+              .filter((row): row is NonNullable<typeof row> => row !== null);
+            if (logPayloads.length > 0) {
+              await supabase.from('activity_log').insert(logPayloads);
             }
           }
         } else {
+          // Group disputed payment IDs by resulting note so we can batch updates with `.in('id', ...)`
+          const idsByDisputedNote = new Map<string, string[]>();
+          const logPayloads = [];
+
           for (let i = 0; i < pendingPaymentList.length; i++) {
             const p = pendingPaymentList[i];
             const isFirst = i === 0;
@@ -479,19 +642,15 @@ function PersonDebtDetailContent() {
               ? `${existingNote} [DISPUTED]`
               : 'Disputed by lender [DISPUTED]';
 
-            const { error: dispErr } = await supabase
-              .from('payments')
-              .update({
-                is_verified: false,
-                verified_at: nowIso,
-                verified_by: currentUserId,
-                note: disputedNote,
-              })
-              .eq('id', p.id);
-            if (dispErr) throw dispErr;
+            let idsBucket = idsByDisputedNote.get(disputedNote);
+            if (!idsBucket) {
+              idsBucket = [];
+              idsByDisputedNote.set(disputedNote, idsBucket);
+            }
+            idsBucket.push(p.id);
 
             if (currentUserId) {
-              await supabase.from('activity_log').insert({
+              logPayloads.push({
                 user_id: currentUserId,
                 debt_id: p.debt_id,
                 action: 'payment_disputed',
@@ -509,6 +668,26 @@ function PersonDebtDetailContent() {
               });
             }
           }
+
+          const updateResults = await Promise.all(
+            Array.from(idsByDisputedNote.entries()).map(([noteText, ids]) =>
+              supabase
+                .from('payments')
+                .update({
+                  is_verified: false,
+                  verified_at: nowIso,
+                  verified_by: currentUserId,
+                  note: noteText,
+                })
+                .in('id', ids)
+            )
+          );
+          const firstDispErr = updateResults.find((r) => r.error)?.error;
+          if (firstDispErr) throw firstDispErr;
+
+          if (logPayloads.length > 0) {
+            await supabase.from('activity_log').insert(logPayloads);
+          }
         }
       }
 
@@ -521,26 +700,28 @@ function PersonDebtDetailContent() {
             .select('*')
             .in('debt_id', affectedDebtIds);
           const freshPayments: Payment[] = (freshPaymentRows as Payment[] | null) || [];
+          const freshByDebt = groupPaymentsByDebt(freshPayments);
 
           const newlySettledIds: string[] = [];
           for (const dId of affectedDebtIds) {
-            const targetDebt = debts.find((d) => d.id === dId);
+            const targetDebt = debtMap.get(dId);
             if (!targetDebt || targetDebt.status === 'settled') continue;
-            const debtPaymentsFresh = freshPayments.filter((p) => p.debt_id === dId);
+            const debtPaymentsFresh = freshByDebt.get(dId) ?? [];
             const calc = calculateDebtBalance(targetDebt, debtPaymentsFresh);
             if (calc.currentBalance <= SETTLEMENT_TOLERANCE) {
               newlySettledIds.push(dId);
-              await supabase
-                .from('debts')
-                .update({
-                  status: 'settled',
-                  settled_at: nowIso,
-                  updated_at: nowIso,
-                })
-                .eq('id', dId);
             }
           }
           if (newlySettledIds.length > 0) {
+            await supabase
+              .from('debts')
+              .update({
+                status: 'settled',
+                settled_at: nowIso,
+                updated_at: nowIso,
+              })
+              .in('id', newlySettledIds);
+
             setDebts((prev) =>
               prev.map((d) =>
                 newlySettledIds.includes(d.id) ? { ...d, status: 'settled', settled_at: nowIso } : d
@@ -559,12 +740,12 @@ function PersonDebtDetailContent() {
       );
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      await fetchDetails();
+      await fetchDetails({ maxAgeMs: 0 });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to process repayment verification';
       console.error('Error verifying repayments:', err);
       toast.error(msg);
-      await fetchDetails();
+      await fetchDetails({ maxAgeMs: 0 });
     } finally {
       setVerifyingAll(false);
     }
@@ -583,12 +764,30 @@ function PersonDebtDetailContent() {
       toast.info('Declined entry hidden from your view.');
       invalidateLedgerCache();
       window.dispatchEvent(new CustomEvent('debtsync:refresh'));
-      await fetchDetails();
+      await fetchDetails({ maxAgeMs: 0 });
     } catch (err) {
       console.error('Failed to dismiss declined request:', err);
       toast.error('Could not hide request from view.');
     }
   };
+
+  // Precompute debt balances once using O(1) paymentsByDebt lookup
+  const balanceByDebtId = useMemo(() => {
+    const map = new Map<string, DebtBalanceCalculation>();
+    if (debts.length === 0) return map;
+    const empty: Payment[] = [];
+    for (let i = 0; i < debts.length; i++) {
+      const d = debts[i];
+      if (d.status === 'declined' || d.status === 'purged' || isDebtPurgedByAdmin(d)) continue;
+      map.set(
+        d.id,
+        snapshotMs > 0
+          ? calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? empty, snapshotMs)
+          : calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? empty)
+      );
+    }
+    return map;
+  }, [debts, paymentsByDebt, snapshotMs]);
 
   // Accurate per-direction and per-currency balance calculations
   const financialSummary = useMemo(() => {
@@ -619,8 +818,7 @@ function PersonDebtDetailContent() {
       ) {
         continue;
       }
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
+      const calc = balanceByDebtId.get(d.id) ?? calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? []);
       const code = (d.currency || primaryCode).toLowerCase();
 
       const remPrincipal = Math.max(0, Math.min(calc.principal, calc.currentBalance));
@@ -648,12 +846,11 @@ function PersonDebtDetailContent() {
     }
 
     // Total verified repaid across all non-declined/non-purged agreements in primary currency
-    const activeDebtMap = new Map(debts.map((d) => [d.id, d]));
     const totalAllVerifiedPaid = round2(
       payments
         .filter((p) => {
           if (!isVerifiedEffectivePayment(p)) return false;
-          const d = activeDebtMap.get(p.debt_id);
+          const d = debtMap.get(p.debt_id);
           if (!d || d.status === 'declined' || isDebtPurgedByAdmin(d)) return false;
           return (d.currency || primaryCode).toLowerCase() === primaryCode;
         })
@@ -700,7 +897,7 @@ function PersonDebtDetailContent() {
       borrowedRemainingPrincipal,
       borrowedRemainingInterest,
     };
-  }, [debts, payments, currentUserId, currency]);
+  }, [debts, debtMap, payments, paymentsByDebt, balanceByDebtId, currentUserId, currency]);
 
   const contactTrust = useMemo(
     () =>
@@ -746,30 +943,31 @@ function PersonDebtDetailContent() {
             (d.status ? d.status.toLowerCase().includes(q) : false)
           );
         }),
-      payments
+      paymentsByDebt,
+      balanceByDebtId
     );
-  }, [visibleDebts, filterDirection, currentUserId, searchQuery, payments]);
+  }, [visibleDebts, filterDirection, currentUserId, searchQuery, paymentsByDebt, balanceByDebtId]);
 
   const sortedPayments = useMemo(() => sortPaymentsPendingFirst(payments), [payments]);
 
   const pendingLenderPayments = useMemo(
     () =>
       sortedPayments.filter((p) => {
-        const matchedDebt = debts.find((d) => d.id === p.debt_id);
+        const matchedDebt = debtMap.get(p.debt_id);
         const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
         return p.is_verified === false && !isDisputedPaymentRecord(p) && isLenderOfDebt;
       }),
-    [sortedPayments, debts, currentUserId]
+    [sortedPayments, debtMap, currentUserId]
   );
 
   const pendingBorrowerPayments = useMemo(
     () =>
       sortedPayments.filter((p) => {
-        const matchedDebt = debts.find((d) => d.id === p.debt_id);
+        const matchedDebt = debtMap.get(p.debt_id);
         const isLenderOfDebt = matchedDebt?.lender_id === currentUserId;
         return p.is_verified === false && !isDisputedPaymentRecord(p) && !isLenderOfDebt;
       }),
-    [sortedPayments, debts, currentUserId]
+    [sortedPayments, debtMap, currentUserId]
   );
 
   const resolvedPayments = useMemo(
@@ -937,8 +1135,7 @@ function PersonDebtDetailContent() {
       ) {
         continue;
       }
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
+      const calc = balanceByDebtId.get(d.id) ?? calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? []);
       if (filterDirection === 'they_owe' || filterDirection === 'you_owe') {
         total = round2(total + calc.currentBalance);
       } else if (d.lender_id === currentUserId) {
@@ -948,7 +1145,7 @@ function PersonDebtDetailContent() {
       }
     }
     return total;
-  }, [displayDebts, payments, filterDirection, currentUserId]);
+  }, [displayDebts, balanceByDebtId, paymentsByDebt, filterDirection, currentUserId]);
 
   if (loading) {
     return (
@@ -1034,7 +1231,7 @@ function PersonDebtDetailContent() {
                     isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
                   }`}
                 >
-                  {isNewScore ? 'sparkle' : 'verified_user'}
+                  {isNewScore ? 'auto_awesome' : 'verified_user'}
                 </span>
                 {isNewScore ? (
                   <span>New</span>
@@ -1278,8 +1475,12 @@ function PersonDebtDetailContent() {
 
             {debts.length > 0 ? (() => {
               const primaryAgreement = debts.find((d) => d.status !== 'declined') || debts[0];
-              const primaryPayments = payments.filter((p) => p.debt_id === primaryAgreement.id);
-              const primaryEffectiveStatus = getEffectiveDebtStatus(primaryAgreement, primaryPayments);
+              const primaryPayments = paymentsByDebt.get(primaryAgreement.id) ?? [];
+              const primaryEffectiveStatus = getEffectiveDebtStatus(
+                primaryAgreement,
+                primaryPayments,
+                balanceByDebtId.get(primaryAgreement.id)
+              );
               return (
                 <div className="space-y-3 text-xs">
                   <div className="flex justify-between pb-2 border-b border-[var(--outline-variant)]/15">
@@ -1475,9 +1676,9 @@ function PersonDebtDetailContent() {
           <div className="space-y-3 sm:space-y-4">
             {displayDebts.map((d) => {
               const isLender = d.lender_id === currentUserId;
-              const debtPayments = payments.filter((p) => p.debt_id === d.id);
-              const calc = calculateDebtBalance(d, debtPayments);
-              const effectiveStatus = getEffectiveDebtStatus(d, debtPayments);
+              const debtPayments = paymentsByDebt.get(d.id) ?? [];
+              const calc = balanceByDebtId.get(d.id) ?? calculateDebtBalance(d, debtPayments);
+              const effectiveStatus = getEffectiveDebtStatus(d, debtPayments, calc);
               const isIncomingPending =
                 effectiveStatus === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
               const isOutgoingPending = effectiveStatus === 'pending' && d.created_by === currentUserId;
@@ -1845,7 +2046,7 @@ function PersonDebtDetailContent() {
                       <span>Allocated</span>
                     </div>
                     {pendingLenderPayments.map((p) => {
-                      const d = debts.find((item) => item.id === p.debt_id);
+                      const d = debtMap.get(p.debt_id);
                       const loanLabel = getLoanLabel(p.debt_id);
                       return (
                         <div key={p.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
@@ -2128,7 +2329,7 @@ function PersonDebtDetailContent() {
           debt={activeDebtForPayment.debt}
           currentBalance={activeDebtForPayment.balance}
           onClose={() => setActiveDebtForPayment(null)}
-          onPaymentRecorded={() => void fetchDetails()}
+          onPaymentRecorded={() => void fetchDetails({ maxAgeMs: 0 })}
         />
       )}
 
@@ -2138,7 +2339,7 @@ function PersonDebtDetailContent() {
           debt={selectedDebtForNote}
           currentUserId={currentUserId || ''}
           onClose={() => setSelectedDebtForNote(null)}
-          onNoteUpdated={() => void fetchDetails()}
+          onNoteUpdated={() => void fetchDetails({ maxAgeMs: 0 })}
         />
       )}
 
@@ -2149,30 +2350,32 @@ function PersonDebtDetailContent() {
           currentUserId={currentUserId || ''}
           currency={currency}
           onClose={() => setSelectedDebtForDetail(null)}
-          onDebtUpdated={() => void fetchDetails()}
+          onDebtUpdated={() => void fetchDetails({ maxAgeMs: 0 })}
         />
       )}
 
-      <RecordDebtModal
-        isOpen={isRecordDebtOpen}
-        preselectedContactId={personId}
-        preselectedPerson={
-          person
-            ? {
-                id: person.id,
-                name: person.full_name || person.email || 'Contact',
-                email: person.email || '',
-                phone: person.phone,
-                avatar_url: person.avatar_url,
-                isShadow: person.is_shadow,
-              }
-            : null
-        }
-        onClose={() => setIsRecordDebtOpen(false)}
-        onDebtCreated={() => void fetchDetails()}
-      />
+      {isRecordDebtOpen && (
+        <RecordDebtModal
+          isOpen={isRecordDebtOpen}
+          preselectedContactId={personId}
+          preselectedPerson={
+            person
+              ? {
+                  id: person.id,
+                  name: person.full_name || person.email || 'Contact',
+                  email: person.email || '',
+                  phone: person.phone,
+                  avatar_url: person.avatar_url,
+                  isShadow: person.is_shadow,
+                }
+              : null
+          }
+          onClose={() => setIsRecordDebtOpen(false)}
+          onDebtCreated={() => void fetchDetails({ maxAgeMs: 0 })}
+        />
+      )}
 
-      {isPayModalOpen && person && (
+      {effectivePayModalOpen && person && (
         <PersonRepaymentModal
           isOpen={effectivePayModalOpen}
           onClose={() => {
@@ -2186,7 +2389,7 @@ function PersonDebtDetailContent() {
           currentUserId={currentUserId || ''}
           currency={currency}
           initialSelectedDebtId={selectedDebtIdForPay}
-          onPaymentRecorded={() => void fetchDetails()}
+          onPaymentRecorded={() => void fetchDetails({ maxAgeMs: 0 })}
         />
       )}
 
@@ -2195,7 +2398,7 @@ function PersonDebtDetailContent() {
           isOpen={Boolean(selectedDebtForEdit)}
           debt={selectedDebtForEdit}
           onClose={() => setSelectedDebtForEdit(null)}
-          onDebtUpdated={() => void fetchDetails()}
+          onDebtUpdated={() => void fetchDetails({ maxAgeMs: 0 })}
         />
       )}
     </div>

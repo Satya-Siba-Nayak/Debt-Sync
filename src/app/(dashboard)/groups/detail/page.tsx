@@ -1,26 +1,31 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import QRCode from 'qrcode';
 import { createClient } from '@/lib/supabase/client';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
+import {
+  ensureRealtimeManager,
+  getGroupDetailCache,
+  invalidateGroupDetailCache,
+  isGroupDetailCacheFresh,
+  setGroupDetailCache,
+} from '@/lib/stores/ledger-store';
 import { useViewMode } from '@/lib/hooks/useViewMode';
 import { useConfirm, useToast } from '@/components/ui/ToastProvider';
 import { Avatar } from '@/components/ui/Avatar';
 import { Modal } from '@/components/ui/Modal';
 import { Skeleton, SkeletonTableRows } from '@/components/ui/Skeleton';
-import { AddGroupExpenseModal } from '@/components/groups/AddGroupExpenseModal';
-import { RecordGroupSettlementModal } from '@/components/groups/RecordGroupSettlementModal';
 import { formatCurrency } from '@/lib/utils/currency';
 import {
   computeGroupMemberBalances,
+  type ExpenseConsensusProgress,
   getExpenseConsensusProgress,
   simplifyGroupDebts,
 } from '@/lib/utils/group-settlement';
-import { searchMyContacts } from '@/lib/utils/profile-lookup';
 import { isMissingMigrationError } from '@/lib/utils/debt-edit-suggestions';
 import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
 import { triggerHaptic } from '@/lib/utils/haptics';
@@ -35,6 +40,33 @@ import type {
   GroupVoteValue,
   Profile,
 } from '@/lib/types/database';
+
+const AddGroupExpenseModal = dynamic(
+  () => import('@/components/groups/AddGroupExpenseModal').then((m) => m.AddGroupExpenseModal),
+  { ssr: false }
+);
+
+const RecordGroupSettlementModal = dynamic(
+  () =>
+    import('@/components/groups/RecordGroupSettlementModal').then(
+      (m) => m.RecordGroupSettlementModal
+    ),
+  { ssr: false }
+);
+
+interface GroupDetailCachePayload {
+  group: Group;
+  members: GroupMember[];
+  expenses: GroupExpense[];
+  votes: GroupExpenseVote[];
+  settlements: GroupSettlement[];
+}
+
+interface ExpenseMeta {
+  consensus: ExpenseConsensusProgress;
+  formattedDate: string;
+  shareEntries: Array<[string, number]>;
+}
 
 type DetailTab = 'expenses' | 'settle' | 'members';
 
@@ -187,7 +219,13 @@ function LightboxModal({
               }`}
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={url} alt={`Thumb ${idx + 1}`} className="w-full h-full object-cover" />
+              <img
+                src={url}
+                alt={`Thumb ${idx + 1}`}
+                loading="lazy"
+                decoding="async"
+                className="w-full h-full object-cover"
+              />
             </button>
           ))}
         </div>
@@ -196,6 +234,348 @@ function LightboxModal({
     document.body
   );
 }
+
+interface ExpenseCardProps {
+  expense: GroupExpense;
+  expVotes: GroupExpenseVote[];
+  consensus: ExpenseConsensusProgress;
+  formattedDate: string;
+  shareEntries: Array<[string, number]>;
+  memberById: Map<string, GroupMember>;
+  currentUserId: string | null;
+  isVotingThis: boolean;
+  onVote: (expenseId: string, vote: GroupVoteValue, comment?: string) => Promise<boolean>;
+  onOpenLightbox: (images: string[], index: number) => void;
+}
+
+const ExpenseCard = React.memo(function ExpenseCard({
+  expense,
+  expVotes,
+  consensus,
+  formattedDate,
+  shareEntries,
+  memberById,
+  currentUserId,
+  isVotingThis,
+  onVote,
+  onOpenLightbox,
+}: ExpenseCardProps) {
+  const [showSplits, setShowSplits] = useState(false);
+  const [commentOpen, setCommentOpen] = useState(false);
+  const [commentDraft, setCommentDraft] = useState('');
+
+  const myVote = expVotes.find((v) => v.voter_id === currentUserId);
+  const canVote =
+    expense.status === 'pending' &&
+    Boolean(currentUserId) &&
+    expense.paid_by !== currentUserId;
+  const expIcon = EXPENSE_ICON_MAP[expense.category] || 'receipt_long';
+  const payerName =
+    expense.paid_by === currentUserId
+      ? 'You'
+      : expense.payer?.full_name || expense.payer?.email || 'Member';
+  const statusBadge =
+    expense.status === 'approved'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+      : expense.status === 'rejected'
+        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+        : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35';
+
+  const submitVote = async (vote: GroupVoteValue) => {
+    const ok = await onVote(expense.id, vote, commentDraft);
+    if (ok) {
+      setCommentOpen(false);
+      setCommentDraft('');
+    }
+  };
+
+  return (
+    <article className="rounded-2xl p-4 sm:p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-2xs space-y-3.5">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-[var(--surface-container-high)] text-[var(--primary)] flex items-center justify-center shrink-0">
+            <span className="material-symbols-outlined text-[20px]">
+              {expIcon}
+            </span>
+          </div>
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="font-heading text-sm sm:text-base font-bold text-[var(--on-surface)] break-words">
+                {expense.title}
+              </h3>
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full border ${statusBadge}`}
+              >
+                {expense.status}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--on-surface-variant)]">
+              <span className="inline-flex items-center gap-1.5">
+                <Avatar
+                  src={expense.payer?.avatar_url}
+                  name={expense.payer?.full_name || 'Member'}
+                  size="xs"
+                  className="rounded-full"
+                />
+                <span>
+                  Paid by{' '}
+                  <strong className="text-[var(--on-surface)]">
+                    {payerName}
+                  </strong>
+                </span>
+              </span>
+              <span>•</span>
+              <span className="font-mono">{formattedDate}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="text-right shrink-0">
+          <span className="font-heading tabular-nums text-base sm:text-lg font-bold text-[var(--on-surface)] block">
+            {formatCurrency(expense.amount, expense.currency, {
+              showDecimals: true,
+            })}
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowSplits((prev) => !prev)}
+            className="text-[11px] font-semibold text-[var(--primary)] hover:underline cursor-pointer"
+          >
+            {expense.split_mode === 'equal_all'
+              ? 'Equal all'
+              : expense.split_mode === 'equal_selected'
+                ? `Equal (${shareEntries.length})`
+                : `Exact (${shareEntries.length})`}{' '}
+            {showSplits ? '▲' : '▼'}
+          </button>
+        </div>
+      </div>
+
+      {expense.notes && (
+        <p className="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-low)]/60 rounded-xl px-3 py-2 leading-relaxed">
+          {expense.notes}
+        </p>
+      )}
+
+      {/* Expandable Split Breakdown */}
+      {showSplits && shareEntries.length > 0 && (
+        <div className="rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/25 p-3 flex flex-wrap gap-2">
+          {shareEntries.map(([uid, shareAmt]) => {
+            const m = memberById.get(uid);
+            const name =
+              uid === currentUserId
+                ? 'You'
+                : m?.profile?.full_name || 'Member';
+            return (
+              <span
+                key={uid}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 text-xs"
+              >
+                <Avatar
+                  src={m?.profile?.avatar_url}
+                  name={m?.profile?.full_name || 'Member'}
+                  size="xs"
+                  className="rounded-full"
+                />
+                <span className="font-medium text-[var(--on-surface)]">
+                  {name}
+                </span>
+                <span className="font-mono font-bold text-[var(--primary)]">
+                  {formatCurrency(shareAmt, expense.currency, {
+                    showDecimals: true,
+                  })}
+                </span>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Receipt Photo Thumbnails */}
+      {Array.isArray(expense.receipt_urls) &&
+        expense.receipt_urls.length > 0 && (
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar" data-no-ptr="true">
+            {expense.receipt_urls.map((url, idx) => (
+              <button
+                key={url + idx}
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light');
+                  onOpenLightbox(expense.receipt_urls, idx);
+                }}
+                aria-label={`View receipt photo ${idx + 1}`}
+                className="relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden border border-[var(--outline-variant)]/40 hover:border-[var(--primary)] shrink-0 cursor-pointer transition-transform active:scale-95"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={url}
+                  alt={`Receipt ${idx + 1}`}
+                  className="w-full h-full object-cover"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <span className="absolute bottom-1 right-1 w-5 h-5 rounded-md bg-black/60 text-white flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[12px]">
+                    zoom_in
+                  </span>
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+
+      {/* Consensus Progress Bar */}
+      <div className="rounded-xl bg-[var(--surface-container-low)]/60 border border-[var(--outline-variant)]/25 p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-[var(--on-surface)] flex items-center gap-1.5">
+            <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
+              how_to_vote
+            </span>
+            {consensus.requiredApprovals === 0 ? (
+              <span>Auto-approved (solo group)</span>
+            ) : (
+              <span>
+                <span className="font-mono font-bold">
+                  {consensus.approveCount} / {consensus.requiredApprovals}
+                </span>{' '}
+                approvals needed (&gt;50%)
+              </span>
+            )}
+          </span>
+          {consensus.rejectCount > 0 && (
+            <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
+              {consensus.rejectCount} rejected
+            </span>
+          )}
+        </div>
+
+        <div className="h-2 rounded-full bg-[var(--surface-container-high)] overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              expense.status === 'approved'
+                ? 'bg-emerald-500'
+                : expense.status === 'rejected'
+                  ? 'bg-rose-500'
+                  : 'bg-amber-500'
+            }`}
+            style={{
+              width: `${
+                expense.status === 'rejected' ? 100 : consensus.progressPct
+              }%`,
+            }}
+          />
+        </div>
+
+        {/* Voter Chips */}
+        {expVotes.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 pt-0.5">
+            {expVotes.map((v) => {
+              const voterName =
+                v.voter_id === currentUserId
+                  ? 'You'
+                  : v.voter?.full_name || 'Member';
+              const isApprove = v.vote === 'approve';
+              return (
+                <div
+                  key={v.id}
+                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] max-w-full ${
+                    isApprove
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-800 dark:text-rose-300'
+                  }`}
+                  title={v.comment || undefined}
+                >
+                  <Avatar
+                    src={v.voter?.avatar_url}
+                    name={v.voter?.full_name || 'Member'}
+                    size="xs"
+                    className="rounded-full"
+                  />
+                  <span className="material-symbols-outlined text-[13px]">
+                    {isApprove ? 'check_circle' : 'cancel'}
+                  </span>
+                  <span className="font-semibold truncate">{voterName}</span>
+                  {v.comment && (
+                    <span className="opacity-80 truncate max-w-[140px]">
+                      — &ldquo;{v.comment}&rdquo;
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Approve / Reject Controls (non-spender teammates on pending expenses) */}
+      {canVote && (
+        <div className="space-y-2.5 pt-0.5">
+          {commentOpen && (
+            <input
+              type="text"
+              maxLength={300}
+              value={commentDraft}
+              onChange={(e) => setCommentDraft(e.target.value)}
+              placeholder="Optional note or reason for your vote..."
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/40 text-base md:text-sm text-[var(--on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]/35"
+            />
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isVotingThis}
+              onClick={() => void submitVote('approve')}
+              className={`flex-1 min-w-[120px] min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap ${
+                myVote?.vote === 'approve'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-emerald-500/12 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white border border-emerald-500/35'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                thumb_up
+              </span>
+              <span>
+                {myVote?.vote === 'approve' ? 'Approved' : 'Approve'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={isVotingThis}
+              onClick={() => void submitVote('reject')}
+              className={`flex-1 min-w-[120px] min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap ${
+                myVote?.vote === 'reject'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'bg-rose-500/12 hover:bg-rose-600 text-rose-700 dark:text-rose-300 hover:text-white border border-rose-500/35'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                thumb_down
+              </span>
+              <span>
+                {myVote?.vote === 'reject' ? 'Rejected' : 'Reject'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCommentOpen((prev) => !prev)}
+              aria-label="Add vote comment"
+              className="min-h-[44px] px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] text-xs font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[18px]">
+                comment
+              </span>
+              <span className="hidden sm:inline">Note</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </article>
+  );
+});
 
 function GroupDetailContent() {
   const supabase = useMemo(() => createClient(), []);
@@ -208,13 +588,26 @@ function GroupDetailContent() {
   const rawGroupId = searchParams.get('id')?.trim() || '';
   const isValidGroupId = UUID_REGEX.test(rawGroupId);
 
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
-  const [group, setGroup] = useState<Group | null>(null);
-  const [members, setMembers] = useState<GroupMember[]>([]);
-  const [expenses, setExpenses] = useState<GroupExpense[]>([]);
-  const [votes, setVotes] = useState<GroupExpenseVote[]>([]);
-  const [settlements, setSettlements] = useState<GroupSettlement[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [initialCache] = useState(() =>
+    isValidGroupId ? getGroupDetailCache<GroupDetailCachePayload>(rawGroupId) : null
+  );
+  const [currentUserId, setCurrentUserId] = useState<string | null>(
+    () => initialCache?.userId ?? null
+  );
+  const [group, setGroup] = useState<Group | null>(() => initialCache?.data.group ?? null);
+  const [members, setMembers] = useState<GroupMember[]>(
+    () => initialCache?.data.members ?? []
+  );
+  const [expenses, setExpenses] = useState<GroupExpense[]>(
+    () => initialCache?.data.expenses ?? []
+  );
+  const [votes, setVotes] = useState<GroupExpenseVote[]>(
+    () => initialCache?.data.votes ?? []
+  );
+  const [settlements, setSettlements] = useState<GroupSettlement[]>(
+    () => initialCache?.data.settlements ?? []
+  );
+  const [loading, setLoading] = useState(() => isValidGroupId && !initialCache);
   const [migrationMissing, setMigrationMissing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -230,9 +623,6 @@ function GroupDetailContent() {
   } | null>(null);
 
   const [votingExpenseId, setVotingExpenseId] = useState<string | null>(null);
-  const [commentOpenExpenseId, setCommentOpenExpenseId] = useState<string | null>(null);
-  const [voteComments, setVoteComments] = useState<Record<string, string>>({});
-  const [expandedSplitIds, setExpandedSplitIds] = useState<Record<string, boolean>>({});
   const [verifyingSettlementId, setVerifyingSettlementId] = useState<string | null>(null);
 
   const [lightbox, setLightbox] = useState<{ images: string[]; index: number } | null>(null);
@@ -240,224 +630,231 @@ function GroupDetailContent() {
   // Contacts-only add member state (group admins only)
   const [myContacts, setMyContacts] = useState<Profile[]>([]);
   const [contactSearch, setContactSearch] = useState('');
-  const [filteredContacts, setFilteredContacts] = useState<Profile[]>([]);
   const [addingMemberId, setAddingMemberId] = useState<string | null>(null);
   const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
 
-  const loadGroupDetail = useCallback(async () => {
+  const loadInFlightRef = useRef(false);
+  const queuedLoadRef = useRef<{ needed: boolean; force: boolean }>({
+    needed: false,
+    force: false,
+  });
+  const contactsLoadedUserRef = useRef<string | null>(null);
+  const rtDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const loadGroupDetail = useCallback(async (force = false) => {
     if (!isValidGroupId) {
       setLoading(false);
       return;
     }
 
-    setLoadError(null);
+    if (loadInFlightRef.current) {
+      queuedLoadRef.current = {
+        needed: true,
+        force: queuedLoadRef.current.force || force,
+      };
+      return;
+    }
+
+    loadInFlightRef.current = true;
+    let currentForce = force;
     try {
-      const user = await getCurrentUserFast(supabase);
-      if (!user) {
-        setLoading(false);
-        return;
-      }
-      setCurrentUserId(user.id);
-
-      const [
-        { data: grpRow, error: grpErr },
-        { data: memRows, error: memErr },
-        { data: expRows, error: expErr },
-        { data: voteRows, error: voteErr },
-        { data: setRows, error: setErr },
-      ] = await Promise.all([
-        supabase.from('groups').select('*').eq('id', rawGroupId).maybeSingle(),
-        supabase
-          .from('group_members')
-          .select('*')
-          .eq('group_id', rawGroupId)
-          .order('joined_at', { ascending: true }),
-        supabase
-          .from('group_expenses')
-          .select('*')
-          .eq('group_id', rawGroupId)
-          .order('expense_date', { ascending: false })
-          .order('created_at', { ascending: false }),
-        supabase
-          .from('group_expense_votes')
-          .select('*')
-          .eq('group_id', rawGroupId),
-        supabase
-          .from('group_settlements')
-          .select('*')
-          .eq('group_id', rawGroupId)
-          .order('created_at', { ascending: false }),
-      ]);
-
-      const firstErr = grpErr || memErr || expErr || voteErr || setErr;
-      if (firstErr) {
-        if (isMissingMigrationError(firstErr)) {
-          setMigrationMissing(true);
-          return;
-        }
-        throw firstErr;
-      }
-
-      setMigrationMissing(false);
-
-      if (!grpRow) {
-        setGroup(null);
-        return;
-      }
-
-      const memList = (memRows || []) as GroupMember[];
-      const expList = (expRows || []) as GroupExpense[];
-      const voteList = (voteRows || []) as GroupExpenseVote[];
-      const setList = (setRows || []) as GroupSettlement[];
-
-      // Collect all referenced profile IDs and fetch in ONE batch using verified columns (full_name, NOT display_name)
-      const idSet = new Set<string>();
-      for (const m of memList) if (m.user_id) idSet.add(m.user_id);
-      for (const e of expList) if (e.paid_by) idSet.add(e.paid_by);
-      for (const v of voteList) if (v.voter_id) idSet.add(v.voter_id);
-      for (const s of setList) {
-        if (s.from_user_id) idSet.add(s.from_user_id);
-        if (s.to_user_id) idSet.add(s.to_user_id);
-        if (s.verified_by) idSet.add(s.verified_by);
-      }
-
-      const profileMap = new Map<string, Profile>();
-      const profileIds = Array.from(idSet);
-      if (profileIds.length > 0) {
-        const { data: profilesData } = await supabase
-          .from('profiles')
-          .select('id, full_name, email, phone, avatar_url, upi_id, is_shadow, is_verified')
-          .in('id', profileIds);
-        if (Array.isArray(profilesData)) {
-          for (const p of profilesData) {
-            profileMap.set(p.id, p as Profile);
+      while (true) {
+        setLoadError(null);
+        try {
+          const user = await getCurrentUserFast(supabase);
+          if (!user) {
+            setLoading(false);
+            break;
           }
-        }
-      }
+          setCurrentUserId(user.id);
+          ensureRealtimeManager(supabase, user.id);
 
-      setGroup(grpRow as Group);
-      setMembers(
-        memList.map((m) => ({
-          ...m,
-          profile: profileMap.get(m.user_id),
-        }))
-      );
-      setVotes(
-        voteList.map((v) => ({
-          ...v,
-          voter: profileMap.get(v.voter_id),
-        }))
-      );
-      setExpenses(
-        expList.map((e) => ({
-          ...e,
-          payer: profileMap.get(e.paid_by),
-        }))
-      );
-      setSettlements(
-        setList.map((s) => ({
-          ...s,
-          from_user: profileMap.get(s.from_user_id),
-          to_user: profileMap.get(s.to_user_id),
-          verifier: s.verified_by ? profileMap.get(s.verified_by) : undefined,
-        }))
-      );
-    } catch (err) {
-      setLoadError(
-        err instanceof Error ? err.message : 'Could not load group details.'
-      );
+          const cached = getGroupDetailCache<GroupDetailCachePayload>(rawGroupId, user.id);
+          if (cached) {
+            setGroup(cached.data.group);
+            setMembers(cached.data.members);
+            setExpenses(cached.data.expenses);
+            setVotes(cached.data.votes);
+            setSettlements(cached.data.settlements);
+            setLoading(false);
+            if (!currentForce && isGroupDetailCacheFresh(rawGroupId, user.id)) {
+              break;
+            }
+          } else {
+            setLoading(true);
+          }
+
+          const [
+            { data: grpRow, error: grpErr },
+            { data: memRows, error: memErr },
+            { data: expRows, error: expErr },
+            { data: voteRows, error: voteErr },
+            { data: setRows, error: setErr },
+          ] = await Promise.all([
+            supabase.from('groups').select('*').eq('id', rawGroupId).maybeSingle(),
+            supabase
+              .from('group_members')
+              .select('*')
+              .eq('group_id', rawGroupId)
+              .order('joined_at', { ascending: true }),
+            supabase
+              .from('group_expenses')
+              .select('*')
+              .eq('group_id', rawGroupId)
+              .order('expense_date', { ascending: false })
+              .order('created_at', { ascending: false }),
+            supabase
+              .from('group_expense_votes')
+              .select('*')
+              .eq('group_id', rawGroupId),
+            supabase
+              .from('group_settlements')
+              .select('*')
+              .eq('group_id', rawGroupId)
+              .order('created_at', { ascending: false }),
+          ]);
+
+          const firstErr = grpErr || memErr || expErr || voteErr || setErr;
+          if (firstErr) {
+            if (isMissingMigrationError(firstErr)) {
+              setMigrationMissing(true);
+              break;
+            }
+            throw firstErr;
+          }
+
+          setMigrationMissing(false);
+
+          if (!grpRow) {
+            setGroup(null);
+            invalidateGroupDetailCache(rawGroupId);
+            break;
+          }
+
+          const memList = (memRows || []) as GroupMember[];
+          const expList = (expRows || []) as GroupExpense[];
+          const voteList = (voteRows || []) as GroupExpenseVote[];
+          const setList = (setRows || []) as GroupSettlement[];
+
+          // Collect all referenced profile IDs and fetch in ONE batch using verified columns (full_name, NOT display_name)
+          const idSet = new Set<string>();
+          for (const m of memList) if (m.user_id) idSet.add(m.user_id);
+          for (const e of expList) if (e.paid_by) idSet.add(e.paid_by);
+          for (const v of voteList) if (v.voter_id) idSet.add(v.voter_id);
+          for (const s of setList) {
+            if (s.from_user_id) idSet.add(s.from_user_id);
+            if (s.to_user_id) idSet.add(s.to_user_id);
+            if (s.verified_by) idSet.add(s.verified_by);
+          }
+
+          const profileMap = new Map<string, Profile>();
+          const profileIds = Array.from(idSet);
+          if (profileIds.length > 0) {
+            const { data: profilesData } = await supabase
+              .from('profiles')
+              .select('id, full_name, email, phone, avatar_url, upi_id, is_shadow, is_verified')
+              .in('id', profileIds);
+            if (Array.isArray(profilesData)) {
+              for (const p of profilesData) {
+                profileMap.set(p.id, p as Profile);
+              }
+            }
+          }
+
+          const hydratedGroup = grpRow as Group;
+          const hydratedMembers = memList.map((m) => ({
+            ...m,
+            profile: profileMap.get(m.user_id),
+          }));
+          const hydratedVotes = voteList.map((v) => ({
+            ...v,
+            voter: profileMap.get(v.voter_id),
+          }));
+          const hydratedExpenses = expList.map((e) => ({
+            ...e,
+            payer: profileMap.get(e.paid_by),
+          }));
+          const hydratedSettlements = setList.map((s) => ({
+            ...s,
+            from_user: profileMap.get(s.from_user_id),
+            to_user: profileMap.get(s.to_user_id),
+            verifier: s.verified_by ? profileMap.get(s.verified_by) : undefined,
+          }));
+
+          setGroup(hydratedGroup);
+          setMembers(hydratedMembers);
+          setVotes(hydratedVotes);
+          setExpenses(hydratedExpenses);
+          setSettlements(hydratedSettlements);
+
+          setGroupDetailCache<GroupDetailCachePayload>(rawGroupId, user.id, {
+            group: hydratedGroup,
+            members: hydratedMembers,
+            expenses: hydratedExpenses,
+            votes: hydratedVotes,
+            settlements: hydratedSettlements,
+          });
+        } catch (err) {
+          setLoadError(
+            err instanceof Error ? err.message : 'Could not load group details.'
+          );
+        } finally {
+          setLoading(false);
+        }
+
+        if (queuedLoadRef.current.needed) {
+          currentForce = queuedLoadRef.current.force;
+          queuedLoadRef.current = { needed: false, force: false };
+          continue;
+        }
+        break;
+      }
     } finally {
-      setLoading(false);
+      loadInFlightRef.current = false;
     }
   }, [isValidGroupId, rawGroupId, supabase]);
 
   useEffect(() => {
     let cancelled = false;
     queueMicrotask(() => {
-      if (!cancelled) void loadGroupDetail();
+      if (cancelled) return;
+      if (isValidGroupId) {
+        const cached = getGroupDetailCache<GroupDetailCachePayload>(rawGroupId);
+        if (cached) {
+          setGroup(cached.data.group);
+          setMembers(cached.data.members);
+          setExpenses(cached.data.expenses);
+          setVotes(cached.data.votes);
+          setSettlements(cached.data.settlements);
+          setLoading(false);
+        }
+      }
+      void loadGroupDetail(false);
     });
     const handleRefresh = () => {
-      void loadGroupDetail();
+      void loadGroupDetail(true);
+    };
+    const handleRealtimeGroups = () => {
+      if (rtDebounceRef.current !== null) {
+        clearTimeout(rtDebounceRef.current);
+      }
+      rtDebounceRef.current = setTimeout(() => {
+        rtDebounceRef.current = null;
+        void loadGroupDetail(true);
+      }, 200);
     };
     window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_groups', handleRealtimeGroups);
     return () => {
       cancelled = true;
+      if (rtDebounceRef.current !== null) {
+        clearTimeout(rtDebounceRef.current);
+        rtDebounceRef.current = null;
+      }
       window.removeEventListener('debtsync:refresh', handleRefresh);
+      window.removeEventListener('debtsync:rt_groups', handleRealtimeGroups);
     };
-  }, [loadGroupDetail]);
-
-  // Supabase Realtime subscriptions scoped strictly to this group_id
-  useEffect(() => {
-    if (!isValidGroupId || migrationMissing) return;
-
-    const channel = supabase
-      .channel(`group-detail-${rawGroupId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'groups',
-          filter: `id=eq.${rawGroupId}`,
-        },
-        () => {
-          void loadGroupDetail();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'group_members',
-          filter: `group_id=eq.${rawGroupId}`,
-        },
-        () => {
-          void loadGroupDetail();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'group_expenses',
-          filter: `group_id=eq.${rawGroupId}`,
-        },
-        () => {
-          void loadGroupDetail();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'group_expense_votes',
-          filter: `group_id=eq.${rawGroupId}`,
-        },
-        () => {
-          void loadGroupDetail();
-        }
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'group_settlements',
-          filter: `group_id=eq.${rawGroupId}`,
-        },
-        () => {
-          void loadGroupDetail();
-        }
-      )
-      .subscribe();
-
-    return () => {
-      void supabase.removeChannel(channel);
-    };
-  }, [isValidGroupId, migrationMissing, rawGroupId, supabase, loadGroupDetail]);
+  }, [isValidGroupId, rawGroupId, loadGroupDetail]);
 
   const inviteUrl = useMemo(() => {
     if (!group?.invite_code) return '';
@@ -472,18 +869,20 @@ function GroupDetailContent() {
   useEffect(() => {
     if (!inviteUrl || (!isInviteOpen && activeTab !== 'members')) return;
     let cancelled = false;
-    QRCode.toDataURL(inviteUrl, {
-      width: 240,
-      margin: 1.5,
-      color: { dark: '#0a3b40', light: '#FFFFFF' },
-      errorCorrectionLevel: 'M',
-    })
-      .then((dataUrl) => {
+    void (async () => {
+      try {
+        const { default: QRCode } = await import('qrcode');
+        const dataUrl = await QRCode.toDataURL(inviteUrl, {
+          width: 240,
+          margin: 1.5,
+          color: { dark: '#0a3b40', light: '#FFFFFF' },
+          errorCorrectionLevel: 'M',
+        });
         if (!cancelled) setInviteQrUrl(dataUrl);
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) setInviteQrUrl('');
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
@@ -498,9 +897,10 @@ function GroupDetailContent() {
     [members, currentUserId]
   );
 
-  // Load caller's contacts strictly for admin "Add Member" picker
+  // Load caller's contacts ONCE per user for admin "Add Member" picker (no `members` dependency!)
   useEffect(() => {
     if (!isGroupAdmin || activeTab !== 'members' || !currentUserId) return;
+    if (contactsLoadedUserRef.current === currentUserId) return;
     let cancelled = false;
     async function loadContacts() {
       const { data, error } = await supabase
@@ -513,68 +913,45 @@ function GroupDetailContent() {
         `)
         .eq('owner_id', currentUserId);
       if (cancelled || error || !Array.isArray(data)) return;
-      const memberIdSet = new Set(members.map((m) => m.user_id));
       const seen = new Set<string>();
       const list: Profile[] = [];
       for (const row of data) {
         const rawProf = (row as { profile?: Profile | Profile[] | null }).profile;
         const prof = Array.isArray(rawProf) ? rawProf[0] : rawProf;
-        if (
-          prof &&
-          prof.id &&
-          !prof.is_purged &&
-          !memberIdSet.has(prof.id) &&
-          !seen.has(prof.id)
-        ) {
+        if (prof && prof.id && !prof.is_purged && !seen.has(prof.id)) {
           seen.add(prof.id);
           list.push(prof);
         }
       }
       list.sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
+      contactsLoadedUserRef.current = currentUserId;
       setMyContacts(list);
-      setFilteredContacts(list);
     }
     void loadContacts();
     return () => {
       cancelled = true;
     };
-  }, [isGroupAdmin, activeTab, currentUserId, members, supabase]);
-
-  useEffect(() => {
-    if (!isGroupAdmin || activeTab !== 'members' || !currentUserId) return;
-    const trimmed = contactSearch.trim();
-    if (!trimmed) {
-      let active = true;
-      queueMicrotask(() => {
-        if (active) setFilteredContacts(myContacts);
-      });
-      return () => {
-        active = false;
-      };
-    }
-
-    let cancelled = false;
-    const memberIdSet = new Set(members.map((m) => m.user_id));
-    const timer = setTimeout(async () => {
-      const results = await searchMyContacts(currentUserId, trimmed, 15);
-      if (!cancelled) {
-        setFilteredContacts(
-          results.filter((p) => !p.is_purged && !memberIdSet.has(p.id))
-        );
-      }
-    }, 180);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [contactSearch, myContacts, isGroupAdmin, activeTab, currentUserId, members]);
+  }, [isGroupAdmin, activeTab, currentUserId, supabase]);
 
   const memberById = useMemo(() => {
     const map = new Map<string, GroupMember>();
     for (const m of members) map.set(m.user_id, m);
     return map;
   }, [members]);
+
+  // Filter already-loaded myContacts in memory (zero DB queries per keystroke!)
+  const filteredContacts = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    return myContacts.filter((p) => {
+      if (memberById.has(p.id)) return false;
+      if (!q) return true;
+      return (
+        Boolean(p.full_name?.toLowerCase().includes(q)) ||
+        Boolean(p.email?.toLowerCase().includes(q)) ||
+        Boolean(p.phone?.toLowerCase().includes(q))
+      );
+    });
+  }, [myContacts, memberById, contactSearch]);
 
   const votesByExpense = useMemo(() => {
     const map = new Map<string, GroupExpenseVote[]>();
@@ -585,6 +962,21 @@ function GroupDetailContent() {
     }
     return map;
   }, [votes]);
+
+  const expenseMetaById = useMemo(() => {
+    const map = new Map<string, ExpenseMeta>();
+    for (const exp of expenses) {
+      const expVotes = votesByExpense.get(exp.id) || [];
+      map.set(exp.id, {
+        consensus: getExpenseConsensusProgress(exp, expVotes, members.length),
+        formattedDate: formatShortDate(exp.expense_date),
+        shareEntries: Object.entries(exp.split_shares || {}).filter(
+          ([, amt]) => Number(amt) > 0
+        ),
+      });
+    }
+    return map;
+  }, [expenses, votesByExpense, members.length]);
 
   const memberBalances = useMemo(
     () =>
@@ -597,8 +989,8 @@ function GroupDetailContent() {
   );
 
   const simplifiedTransfers = useMemo(
-    () => simplifyGroupDebts(memberBalances),
-    [memberBalances]
+    () => (activeTab === 'settle' ? simplifyGroupDebts(memberBalances) : []),
+    [activeTab, memberBalances]
   );
 
   const summaryStats = useMemo(() => {
@@ -668,53 +1060,57 @@ function GroupDetailContent() {
     await handleCopy(inviteUrl, 'Invite link');
   };
 
-  const handleVote = async (expenseId: string, vote: GroupVoteValue) => {
-    const comment = (voteComments[expenseId] || '').trim() || null;
-    setVotingExpenseId(expenseId);
-    triggerHaptic('medium');
+  const handleOpenLightbox = useCallback((images: string[], index: number) => {
+    setLightbox({ images, index });
+  }, []);
 
-    try {
-      const { data, error } = await supabase.rpc('vote_group_expense', {
-        p_expense_id: expenseId,
-        p_vote: vote,
-        p_comment: comment,
-      });
+  const handleVote = useCallback(
+    async (expenseId: string, vote: GroupVoteValue, rawComment?: string): Promise<boolean> => {
+      const comment = (rawComment || '').trim() || null;
+      setVotingExpenseId(expenseId);
+      triggerHaptic('medium');
 
-      if (error) {
-        throw new Error(error.message || 'Could not submit vote.');
+      try {
+        const { data, error } = await supabase.rpc('vote_group_expense', {
+          p_expense_id: expenseId,
+          p_vote: vote,
+          p_comment: comment,
+        });
+
+        if (error) {
+          throw new Error(error.message || 'Could not submit vote.');
+        }
+
+        const payload = data as {
+          success?: boolean;
+          error?: string;
+          expense?: { status?: GroupExpenseStatus };
+        } | null;
+
+        if (!payload?.success) {
+          throw new Error(payload?.error || 'Could not submit vote.');
+        }
+
+        if (payload.expense?.status === 'approved') {
+          toast.success('Consensus reached — expense approved!');
+        } else if (payload.expense?.status === 'rejected') {
+          toast.warning('Expense rejected by group consensus.');
+        } else {
+          toast.success(vote === 'approve' ? 'Approval vote recorded.' : 'Rejection vote recorded.');
+        }
+
+        invalidateGroupDetailCache(rawGroupId);
+        await loadGroupDetail(true);
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Vote failed.');
+        return false;
+      } finally {
+        setVotingExpenseId(null);
       }
-
-      const payload = data as {
-        success?: boolean;
-        error?: string;
-        expense?: { status?: GroupExpenseStatus };
-      } | null;
-
-      if (!payload?.success) {
-        throw new Error(payload?.error || 'Could not submit vote.');
-      }
-
-      if (payload.expense?.status === 'approved') {
-        toast.success('Consensus reached — expense approved!');
-      } else if (payload.expense?.status === 'rejected') {
-        toast.warning('Expense rejected by group consensus.');
-      } else {
-        toast.success(vote === 'approve' ? 'Approval vote recorded.' : 'Rejection vote recorded.');
-      }
-
-      setCommentOpenExpenseId(null);
-      setVoteComments((prev) => {
-        const next = { ...prev };
-        delete next[expenseId];
-        return next;
-      });
-      await loadGroupDetail();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Vote failed.');
-    } finally {
-      setVotingExpenseId(null);
-    }
-  };
+    },
+    [supabase, toast, rawGroupId, loadGroupDetail]
+  );
 
   const handleVerifySettlement = async (settlementId: string) => {
     setVerifyingSettlementId(settlementId);
@@ -732,7 +1128,8 @@ function GroupDetailContent() {
       }
 
       toast.success('Settlement receipt verified! Group balances updated.');
-      await loadGroupDetail();
+      invalidateGroupDetailCache(rawGroupId);
+      await loadGroupDetail(true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Verification failed.');
     } finally {
@@ -764,7 +1161,8 @@ function GroupDetailContent() {
           : `Added ${profile.full_name} to the group!`
       );
       setContactSearch('');
-      await loadGroupDetail();
+      invalidateGroupDetailCache(group.id);
+      await loadGroupDetail(true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to add member.');
     } finally {
@@ -801,12 +1199,13 @@ function GroupDetailContent() {
         throw new Error(payload?.error || 'Action failed.');
       }
 
+      invalidateGroupDetailCache(group.id);
       if (isSelf) {
         toast.success(`You left "${group.name}".`);
         router.replace('/groups');
       } else {
         toast.success(`Removed ${targetName}.`);
-        await loadGroupDetail();
+        await loadGroupDetail(true);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Action failed.');
@@ -1183,343 +1582,22 @@ function GroupDetailContent() {
             <div className="space-y-3.5">
               {filteredExpenses.map((expense) => {
                 const expVotes = votesByExpense.get(expense.id) || [];
-                const consensus = getExpenseConsensusProgress(
-                  expense,
-                  expVotes,
-                  members.length
-                );
-                const myVote = expVotes.find((v) => v.voter_id === currentUserId);
-                const canVote =
-                  expense.status === 'pending' &&
-                  Boolean(currentUserId) &&
-                  expense.paid_by !== currentUserId;
-                const isVotingThis = votingExpenseId === expense.id;
-                const shareEntries = Object.entries(expense.split_shares || {}).filter(
-                  ([, amt]) => Number(amt) > 0
-                );
-                const showSplits = Boolean(expandedSplitIds[expense.id]);
-                const expIcon = EXPENSE_ICON_MAP[expense.category] || 'receipt_long';
-                const payerName =
-                  expense.paid_by === currentUserId
-                    ? 'You'
-                    : expense.payer?.full_name || expense.payer?.email || 'Member';
-                const statusBadge =
-                  expense.status === 'approved'
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                    : expense.status === 'rejected'
-                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
-                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35';
-
+                const meta = expenseMetaById.get(expense.id);
+                if (!meta) return null;
                 return (
-                  <article
+                  <ExpenseCard
                     key={expense.id}
-                    className="rounded-2xl p-4 sm:p-5 bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 shadow-2xs space-y-3.5"
-                  >
-                    {/* Header */}
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-start gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-xl bg-[var(--surface-container-high)] text-[var(--primary)] flex items-center justify-center shrink-0">
-                          <span className="material-symbols-outlined text-[20px]">
-                            {expIcon}
-                          </span>
-                        </div>
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="font-heading text-sm sm:text-base font-bold text-[var(--on-surface)] break-words">
-                              {expense.title}
-                            </h3>
-                            <span
-                              className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full border ${statusBadge}`}
-                            >
-                              {expense.status}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--on-surface-variant)]">
-                            <span className="inline-flex items-center gap-1.5">
-                              <Avatar
-                                src={expense.payer?.avatar_url}
-                                name={expense.payer?.full_name || 'Member'}
-                                size="xs"
-                                className="rounded-full"
-                              />
-                              <span>
-                                Paid by{' '}
-                                <strong className="text-[var(--on-surface)]">
-                                  {payerName}
-                                </strong>
-                              </span>
-                            </span>
-                            <span>•</span>
-                            <span className="font-mono">
-                              {formatShortDate(expense.expense_date)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="text-right shrink-0">
-                        <span className="font-heading tabular-nums text-base sm:text-lg font-bold text-[var(--on-surface)] block">
-                          {formatCurrency(expense.amount, expense.currency, {
-                            showDecimals: true,
-                          })}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedSplitIds((prev) => ({
-                              ...prev,
-                              [expense.id]: !prev[expense.id],
-                            }))
-                          }
-                          className="text-[11px] font-semibold text-[var(--primary)] hover:underline cursor-pointer"
-                        >
-                          {expense.split_mode === 'equal_all'
-                            ? 'Equal all'
-                            : expense.split_mode === 'equal_selected'
-                              ? `Equal (${shareEntries.length})`
-                              : `Exact (${shareEntries.length})`}{' '}
-                          {showSplits ? '▲' : '▼'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {expense.notes && (
-                      <p className="text-xs text-[var(--on-surface-variant)] bg-[var(--surface-container-low)]/60 rounded-xl px-3 py-2 leading-relaxed">
-                        {expense.notes}
-                      </p>
-                    )}
-
-                    {/* Expandable Split Breakdown */}
-                    {showSplits && shareEntries.length > 0 && (
-                      <div className="rounded-xl bg-[var(--surface-container-low)]/70 border border-[var(--outline-variant)]/25 p-3 flex flex-wrap gap-2">
-                        {shareEntries.map(([uid, shareAmt]) => {
-                          const m = memberById.get(uid);
-                          const name =
-                            uid === currentUserId
-                              ? 'You'
-                              : m?.profile?.full_name || 'Member';
-                          return (
-                            <span
-                              key={uid}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/30 text-xs"
-                            >
-                              <Avatar
-                                src={m?.profile?.avatar_url}
-                                name={m?.profile?.full_name || 'Member'}
-                                size="xs"
-                                className="rounded-full"
-                              />
-                              <span className="font-medium text-[var(--on-surface)]">
-                                {name}
-                              </span>
-                              <span className="font-mono font-bold text-[var(--primary)]">
-                                {formatCurrency(shareAmt, expense.currency, {
-                                  showDecimals: true,
-                                })}
-                              </span>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Receipt Photo Thumbnails */}
-                    {Array.isArray(expense.receipt_urls) &&
-                      expense.receipt_urls.length > 0 && (
-                        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar" data-no-ptr="true">
-                          {expense.receipt_urls.map((url, idx) => (
-                            <button
-                              key={url + idx}
-                              type="button"
-                              onClick={() => {
-                                triggerHaptic('light');
-                                setLightbox({
-                                  images: expense.receipt_urls,
-                                  index: idx,
-                                });
-                              }}
-                              aria-label={`View receipt photo ${idx + 1}`}
-                              className="relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden border border-[var(--outline-variant)]/40 hover:border-[var(--primary)] shrink-0 cursor-pointer transition-transform active:scale-95"
-                            >
-                              {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img
-                                src={url}
-                                alt={`Receipt ${idx + 1}`}
-                                className="w-full h-full object-cover"
-                                loading="lazy"
-                              />
-                              <span className="absolute bottom-1 right-1 w-5 h-5 rounded-md bg-black/60 text-white flex items-center justify-center">
-                                <span className="material-symbols-outlined text-[12px]">
-                                  zoom_in
-                                </span>
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                    {/* Consensus Progress Bar */}
-                    <div className="rounded-xl bg-[var(--surface-container-low)]/60 border border-[var(--outline-variant)]/25 p-3 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <span className="font-semibold text-[var(--on-surface)] flex items-center gap-1.5">
-                          <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
-                            how_to_vote
-                          </span>
-                          {consensus.requiredApprovals === 0 ? (
-                            <span>Auto-approved (solo group)</span>
-                          ) : (
-                            <span>
-                              <span className="font-mono font-bold">
-                                {consensus.approveCount} / {consensus.requiredApprovals}
-                              </span>{' '}
-                              approvals needed (&gt;50%)
-                            </span>
-                          )}
-                        </span>
-                        {consensus.rejectCount > 0 && (
-                          <span className="font-mono text-[11px] font-bold text-rose-700 dark:text-rose-400">
-                            {consensus.rejectCount} rejected
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="h-2 rounded-full bg-[var(--surface-container-high)] overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            expense.status === 'approved'
-                              ? 'bg-emerald-500'
-                              : expense.status === 'rejected'
-                                ? 'bg-rose-500'
-                                : 'bg-amber-500'
-                          }`}
-                          style={{
-                            width: `${
-                              expense.status === 'rejected'
-                                ? 100
-                                : consensus.progressPct
-                            }%`,
-                          }}
-                        />
-                      </div>
-
-                      {/* Voter Chips */}
-                      {expVotes.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-0.5">
-                          {expVotes.map((v) => {
-                            const voterName =
-                              v.voter_id === currentUserId
-                                ? 'You'
-                                : v.voter?.full_name || 'Member';
-                            const isApprove = v.vote === 'approve';
-                            return (
-                              <div
-                                key={v.id}
-                                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] max-w-full ${
-                                  isApprove
-                                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-300'
-                                    : 'bg-rose-500/10 border-rose-500/30 text-rose-800 dark:text-rose-300'
-                                }`}
-                                title={v.comment || undefined}
-                              >
-                                <Avatar
-                                  src={v.voter?.avatar_url}
-                                  name={v.voter?.full_name || 'Member'}
-                                  size="xs"
-                                  className="rounded-full"
-                                />
-                                <span className="material-symbols-outlined text-[13px]">
-                                  {isApprove ? 'check_circle' : 'cancel'}
-                                </span>
-                                <span className="font-semibold truncate">
-                                  {voterName}
-                                </span>
-                                {v.comment && (
-                                  <span className="opacity-80 truncate max-w-[140px]">
-                                    — &ldquo;{v.comment}&rdquo;
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Approve / Reject Controls (non-spender teammates on pending expenses) */}
-                    {canVote && (
-                      <div className="space-y-2.5 pt-0.5">
-                        {commentOpenExpenseId === expense.id && (
-                          <input
-                            type="text"
-                            maxLength={300}
-                            value={voteComments[expense.id] || ''}
-                            onChange={(e) =>
-                              setVoteComments((prev) => ({
-                                ...prev,
-                                [expense.id]: e.target.value,
-                              }))
-                            }
-                            placeholder="Optional note or reason for your vote..."
-                            className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/40 text-base md:text-sm text-[var(--on-surface)] focus:outline-none focus:ring-2 focus:ring-[var(--primary)]/35"
-                          />
-                        )}
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={isVotingThis}
-                            onClick={() => void handleVote(expense.id, 'approve')}
-                            className={`flex-1 min-w-[120px] min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap ${
-                              myVote?.vote === 'approve'
-                                ? 'bg-emerald-600 text-white shadow-sm'
-                                : 'bg-emerald-500/12 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white border border-emerald-500/35'
-                            }`}
-                          >
-                            <span className="material-symbols-outlined text-[18px]">
-                              thumb_up
-                            </span>
-                            <span>
-                              {myVote?.vote === 'approve' ? 'Approved' : 'Approve'}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={isVotingThis}
-                            onClick={() => void handleVote(expense.id, 'reject')}
-                            className={`flex-1 min-w-[120px] min-h-[44px] px-4 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 active:scale-[0.98] native-tap ${
-                              myVote?.vote === 'reject'
-                                ? 'bg-rose-600 text-white shadow-sm'
-                                : 'bg-rose-500/12 hover:bg-rose-600 text-rose-700 dark:text-rose-300 hover:text-white border border-rose-500/35'
-                            }`}
-                          >
-                            <span className="material-symbols-outlined text-[18px]">
-                              thumb_down
-                            </span>
-                            <span>
-                              {myVote?.vote === 'reject' ? 'Rejected' : 'Reject'}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setCommentOpenExpenseId((prev) =>
-                                prev === expense.id ? null : expense.id
-                              )
-                            }
-                            aria-label="Add vote comment"
-                            className="min-h-[44px] px-3 rounded-xl border border-[var(--outline-variant)]/40 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                          >
-                            <span className="material-symbols-outlined text-[18px]">
-                              comment
-                            </span>
-                            <span className="hidden sm:inline">Note</span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </article>
+                    expense={expense}
+                    expVotes={expVotes}
+                    consensus={meta.consensus}
+                    formattedDate={meta.formattedDate}
+                    shareEntries={meta.shareEntries}
+                    memberById={memberById}
+                    currentUserId={currentUserId}
+                    isVotingThis={votingExpenseId === expense.id}
+                    onVote={handleVote}
+                    onOpenLightbox={handleOpenLightbox}
+                  />
                 );
               })}
             </div>
@@ -1810,6 +1888,8 @@ function GroupDetailContent() {
                                 <img
                                   src={s.receipt_url}
                                   alt="Settlement proof"
+                                  loading="lazy"
+                                  decoding="async"
                                   className="w-full h-full object-cover"
                                 />
                               </button>
@@ -2148,14 +2228,17 @@ function GroupDetailContent() {
       </Modal>
 
       {/* Add Group Expense Modal */}
-      {currentUserId && (
+      {currentUserId && isAddExpenseOpen && (
         <AddGroupExpenseModal
           isOpen={isAddExpenseOpen}
           onClose={() => setIsAddExpenseOpen(false)}
           group={group}
           members={members}
           currentUserId={currentUserId}
-          onCreated={() => void loadGroupDetail()}
+          onCreated={() => {
+            invalidateGroupDetailCache(group.id);
+            void loadGroupDetail(true);
+          }}
         />
       )}
 
@@ -2168,7 +2251,10 @@ function GroupDetailContent() {
           fromUserId={currentUserId}
           toMember={settlementTarget.member}
           suggestedAmount={settlementTarget.amount}
-          onRecorded={() => void loadGroupDetail()}
+          onRecorded={() => {
+            invalidateGroupDetailCache(group.id);
+            void loadGroupDetail(true);
+          }}
         />
       )}
 

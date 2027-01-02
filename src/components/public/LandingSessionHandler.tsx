@@ -3,7 +3,6 @@
 import React, { Suspense, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { createClient } from '@/lib/supabase/client';
 import type { CachedProfile } from '@/lib/utils/auth-session';
 
 export interface SharedSessionUser {
@@ -12,16 +11,36 @@ export interface SharedSessionUser {
   user_metadata?: { full_name?: string };
 }
 
+function hasPotentialAuthSession(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (localStorage.getItem('debtsync_cached_profile')) return true;
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('sb-')) return true;
+    }
+  } catch {}
+  try {
+    if (document.cookie && /(?:^|;\s*)sb-[^=]*=/.test(document.cookie)) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 // Module-level deduplicated promise so LandingSessionHandler, PublicNav, and LandingAuthCtas
 // share a single supabase.auth.getSession() request on landing/public page mount.
 let sharedSessionPromise: Promise<SharedSessionUser | null> | null = null;
 
 export function getSharedAuthSession(): Promise<SharedSessionUser | null> {
   if (typeof window === 'undefined') return Promise.resolve(null);
+  // Skip downloading @supabase/supabase-js completely when no cached profile or sb-* session exists.
+  if (!hasPotentialAuthSession()) {
+    return Promise.resolve(null);
+  }
   if (!sharedSessionPromise) {
-    const supabase = createClient();
-    const promise: Promise<SharedSessionUser | null> = supabase.auth
-      .getSession()
+    const promise: Promise<SharedSessionUser | null> = import('@/lib/supabase/client')
+      .then(({ createClient }) => createClient().auth.getSession())
       .then((res: { data?: { session?: { user?: SharedSessionUser | null } | null } }) => {
         const user = res?.data?.session?.user;
         if (!user) return null;

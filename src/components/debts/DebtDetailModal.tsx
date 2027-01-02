@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { Modal } from '../ui/Modal';
 import { createClient } from '@/lib/supabase/client';
@@ -18,16 +19,10 @@ import { formatCurrency } from '@/lib/utils/currency';
 import { Chip } from '../ui/Chip';
 import { Avatar } from '../ui/Avatar';
 import { getDueDateInfo } from '@/lib/utils/due-date';
-import { PaymentModal } from './PaymentModal';
-import { CounterpartyNoteModal } from './CounterpartyNoteModal';
-import { EditPendingDebtModal } from './EditPendingDebtModal';
-import {
-  SuggestDebtEditModal,
-  getSuggestionDiffsFromRecord,
-} from './SuggestDebtEditModal';
 import {
   respondToDebtEditSuggestion,
   isMissingMigrationError,
+  getSuggestionDiffsFromRecord,
 } from '@/lib/utils/debt-edit-suggestions';
 import { triggerHaptic } from '@/lib/utils/haptics';
 import { formatPaymentMethodDisplay } from '@/lib/utils/upi-link';
@@ -41,6 +36,23 @@ import {
 } from '@/lib/utils/split-bills';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+const PaymentModal = dynamic(
+  () => import('./PaymentModal').then((m) => m.PaymentModal),
+  { ssr: false }
+);
+const CounterpartyNoteModal = dynamic(
+  () => import('./CounterpartyNoteModal').then((m) => m.CounterpartyNoteModal),
+  { ssr: false }
+);
+const EditPendingDebtModal = dynamic(
+  () => import('./EditPendingDebtModal').then((m) => m.EditPendingDebtModal),
+  { ssr: false }
+);
+const SuggestDebtEditModal = dynamic(
+  () => import('./SuggestDebtEditModal').then((m) => m.SuggestDebtEditModal),
+  { ssr: false }
+);
 
 export interface DebtDetailModalProps {
   isOpen: boolean;
@@ -132,19 +144,24 @@ function formatDueDateDiffDays(dueDate?: string | null): number | null {
   return Math.round((dueLocalMs - todayLocalMs) / (1000 * 60 * 60 * 24));
 }
 
-export function DebtDetailModal({
+export function DebtDetailModal(props: DebtDetailModalProps) {
+  if (!props.isOpen || !props.debt) return null;
+  return <DebtDetailModalInner {...props} debt={props.debt} />;
+}
+
+function DebtDetailModalInner({
   isOpen,
   onClose,
   debt: initialDebt,
   currentUserId,
   currency = 'inr',
   onDebtUpdated,
-}: DebtDetailModalProps) {
+}: Omit<DebtDetailModalProps, 'debt'> & { debt: Debt }) {
   const supabase = useMemo(() => createClient(), []);
   const { toast } = useToast();
   const confirmDialog = useConfirm();
 
-  const [internalDebt, setInternalDebt] = useState<Debt | null>(initialDebt);
+  const [internalDebt, setInternalDebt] = useState<Debt>(initialDebt);
   const [payments, setPayments] = useState<Payment[]>([]);
   const [activityLogs, setActivityLogs] = useState<ActivityLogEntry[]>([]);
   const [verifyingPaymentId, setVerifyingPaymentId] = useState<string | null>(null);
@@ -177,9 +194,110 @@ export function DebtDetailModal({
   } | null>(null);
 
   const prevDebtIdRef = useRef<string | null>(null);
-  const initialDebtRef = useRef<Debt | null>(initialDebt);
+  const initialDebtRef = useRef<Debt>(initialDebt);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const initialDebtId = initialDebt?.id ?? null;
+  const initialDebtId = initialDebt.id;
+
+  const debt = internalDebt || initialDebt;
+
+  // All derived values memoized unconditionally at the top (zero conditional hooks!)
+  const calc = useMemo(
+    () => calculateDebtBalance(debt, payments, nowMs),
+    [debt, payments, nowMs]
+  );
+  const effectiveStatus = useMemo(
+    () => getEffectiveDebtStatus(debt, payments, calc),
+    [debt, payments, calc]
+  );
+  const dueDateInfo = useMemo(
+    () => getDueDateInfo(debt.due_date, effectiveStatus, calc.currentBalance),
+    [debt.due_date, effectiveStatus, calc.currentBalance]
+  );
+  const shareMeta = useMemo(() => parseShareMetadata(debt), [debt]);
+  const splitInfo = useMemo(() => parseSplitDetails(debt), [debt]);
+  const cleanNotes = useMemo(() => getCleanDebtNotes(debt.notes).trim(), [debt.notes]);
+  const sortedPayments = useMemo(() => sortPaymentsPendingFirst(payments), [payments]);
+
+  const { pendingPaymentsList, resolvedPaymentsList, totalPendingAmount } = useMemo(() => {
+    const pendingList: Payment[] = [];
+    const resolvedList: Payment[] = [];
+    let pendingSum = 0;
+    for (let i = 0; i < sortedPayments.length; i++) {
+      const p = sortedPayments[i];
+      if (p.is_verified === false && !isDisputedPaymentRecord(p)) {
+        pendingList.push(p);
+        pendingSum += Number(p.amount) || 0;
+      } else {
+        resolvedList.push(p);
+      }
+    }
+    return {
+      pendingPaymentsList: pendingList,
+      resolvedPaymentsList: resolvedList,
+      totalPendingAmount: round2(pendingSum),
+    };
+  }, [sortedPayments]);
+
+  const latestPendingSuggestion = useMemo(
+    () => (debt.status === 'pending' ? suggestions.find((s) => s.status === 'pending') || null : null),
+    [debt.status, suggestions]
+  );
+  const latestMySuggestion = useMemo(
+    () =>
+      debt.status === 'pending' && currentUserId
+        ? suggestions.find((s) => s.suggested_by === currentUserId) || null
+        : null,
+    [debt.status, currentUserId, suggestions]
+  );
+  const pendingSuggestionDiffs = useMemo(
+    () => (latestPendingSuggestion ? getSuggestionDiffsFromRecord(debt, latestPendingSuggestion) : []),
+    [debt, latestPendingSuggestion]
+  );
+
+  const {
+    reminderLogs,
+    emailReminderLogs,
+    pushReminderLogs,
+    isDueDateReminderSent,
+    recentPaymentReminder,
+  } = useMemo(() => {
+    const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+    const remLogs: ActivityLogEntry[] = [];
+    const emailLogs: ActivityLogEntry[] = [];
+    const pushLogs: ActivityLogEntry[] = [];
+    let dueReminderSent = false;
+    let latestPayRem: ActivityLogEntry | null = null;
+    let latestPayRemMs = -Infinity;
+
+    for (let i = 0; i < activityLogs.length; i++) {
+      const l = activityLogs[i];
+      if (l.action === 'debt_pending_reminder') {
+        remLogs.push(l);
+      } else if (l.action === 'due_date_reminder') {
+        dueReminderSent = true;
+      } else if (l.action === 'payment_reminder') {
+        const ts = Date.parse(l.created_at);
+        if (nowMs - ts <= SEVEN_DAYS) {
+          const ch = l.details?.channel;
+          if (ch === 'email' || ch === 'both') emailLogs.push(l);
+          if (ch === 'push' || ch === 'both') pushLogs.push(l);
+          if (ts > latestPayRemMs) {
+            latestPayRemMs = ts;
+            latestPayRem = l;
+          }
+        }
+      }
+    }
+    return {
+      reminderLogs: remLogs,
+      emailReminderLogs: emailLogs,
+      pushReminderLogs: pushLogs,
+      isDueDateReminderSent: dueReminderSent,
+      recentPaymentReminder: latestPayRem,
+    };
+  }, [activityLogs, nowMs]);
+
+  const dueDateDiffDays = useMemo(() => formatDueDateDiffDays(debt.due_date), [debt.due_date]);
 
   useEffect(() => {
     initialDebtRef.current = initialDebt;
@@ -299,9 +417,6 @@ export function DebtDetailModal({
     }
   }, [isOpen, initialDebtId, fetchDebtDetails]);
 
-  const debt = internalDebt || initialDebt;
-  if (!debt) return null;
-
   const isLender = debt.lender_id === currentUserId;
   const isOwner = Boolean(currentUserId && debt.created_by === currentUserId);
   const isReceiver = Boolean(
@@ -309,30 +424,14 @@ export function DebtDetailModal({
       debt.created_by !== currentUserId &&
       (currentUserId === debt.lender_id || currentUserId === debt.borrower_id)
   );
-  const latestPendingSuggestion =
-    debt.status === 'pending'
-      ? suggestions.find((s) => s.status === 'pending') || null
-      : null;
-  const latestMySuggestion =
-    debt.status === 'pending' && currentUserId
-      ? suggestions.find((s) => s.suggested_by === currentUserId) || null
-      : null;
-  const pendingSuggestionDiffs = latestPendingSuggestion
-    ? getSuggestionDiffsFromRecord(debt, latestPendingSuggestion)
-    : [];
   const myPerson = isLender ? debt.lender : debt.borrower;
   const myName = myPerson?.full_name || myPerson?.email || 'Participant';
   const otherPerson = isLender ? debt.borrower : debt.lender;
   const isPurged = isDebtPurgedByAdmin(debt) || Boolean(otherPerson?.is_purged);
   const otherName =
     otherPerson?.full_name || otherPerson?.email || (isPurged ? 'Purged Account' : 'Friend');
-  const calc = calculateDebtBalance(debt, payments);
-  const effectiveStatus = getEffectiveDebtStatus(debt, payments);
-  const dueDateInfo = getDueDateInfo(debt.due_date, effectiveStatus, calc.currentBalance);
   const debtCurrency = (debt.currency || currency).toLowerCase();
-  const shareMeta = parseShareMetadata(debt);
   const isGlobalShared = Boolean(shareMeta?.globalEnabled && shareMeta?.globalToken);
-  const splitInfo = parseSplitDetails(debt);
 
   const getOrigin = () =>
     typeof window !== 'undefined' ? window.location.origin : 'https://debt-sync.satya-nayak.dev';
@@ -794,7 +893,6 @@ export function DebtDetailModal({
   };
 
   // Pending Debt Reminder Logic — guard against backdated created_at by using max(created_at, updated_at)
-  const reminderLogs = activityLogs.filter((l) => l.action === 'debt_pending_reminder');
   const reminderCount = Math.max(debt.reminder_count || 0, reminderLogs.length);
   const lastReminderAt = debt.last_reminder_at || (reminderLogs[0]?.created_at ?? null);
   const createdMs = new Date(debt.created_at).getTime();
@@ -853,15 +951,11 @@ export function DebtDetailModal({
       }
 
       if (data?.success) {
-        setInternalDebt((prev) =>
-          prev
-            ? {
-                ...prev,
-                reminder_count: data.reminder_count,
-                last_reminder_at: data.last_reminder_at,
-              }
-            : null
-        );
+        setInternalDebt((prev) => ({
+          ...prev,
+          reminder_count: data.reminder_count,
+          last_reminder_at: data.last_reminder_at,
+        }));
       }
 
       const okMsg = `Reminder sent to ${otherName}.`;
@@ -880,17 +974,8 @@ export function DebtDetailModal({
 
   // Active Debt Payment Reminders (Email max 2/wk, Push max 3/wk)
   const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-  const paymentReminderLogs = activityLogs.filter(
-    (l) => l.action === 'payment_reminder' && nowMs - new Date(l.created_at).getTime() <= SEVEN_DAYS_MS
-  );
-
-  const emailRemindersSentThisWeek = paymentReminderLogs.filter(
-    (l) => l.details?.channel === 'email' || l.details?.channel === 'both'
-  ).length;
-
-  const pushRemindersSentThisWeek = paymentReminderLogs.filter(
-    (l) => l.details?.channel === 'push' || l.details?.channel === 'both'
-  ).length;
+  const emailRemindersSentThisWeek = emailReminderLogs.length;
+  const pushRemindersSentThisWeek = pushReminderLogs.length;
 
   const maxEmailReminders = 2;
   const maxPushReminders = 3;
@@ -903,41 +988,35 @@ export function DebtDetailModal({
   const canSendPushReminder = pushQuotaRemaining > 0;
   const canSendBothReminder = canSendEmailReminder && canSendPushReminder;
 
-  const oldestEmailLog = paymentReminderLogs
-    .filter((l) => l.details?.channel === 'email' || l.details?.channel === 'both')
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())[0];
+  const oldestEmailLog = emailReminderLogs.length > 0
+    ? [...emailReminderLogs].sort(
+        (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+      )[0]
+    : undefined;
   const emailResetDays = oldestEmailLog
     ? Math.max(
         1,
         Math.ceil(
-          (new Date(oldestEmailLog.created_at).getTime() + SEVEN_DAYS_MS - nowMs) /
+          (Date.parse(oldestEmailLog.created_at) + SEVEN_DAYS_MS - nowMs) /
             (24 * 3600 * 1000)
         )
       )
     : 7;
 
-  const oldestPushLog = paymentReminderLogs
-    .filter((l) => l.details?.channel === 'push' || l.details?.channel === 'both')
-    .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())[0];
+  const oldestPushLog = pushReminderLogs.length > 0
+    ? [...pushReminderLogs].sort(
+        (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+      )[0]
+    : undefined;
   const pushResetDays = oldestPushLog
     ? Math.max(
         1,
         Math.ceil(
-          (new Date(oldestPushLog.created_at).getTime() + SEVEN_DAYS_MS - nowMs) /
+          (Date.parse(oldestPushLog.created_at) + SEVEN_DAYS_MS - nowMs) /
             (24 * 3600 * 1000)
         )
       )
     : 7;
-
-  const isDueDateReminderSent = activityLogs.some((l) => l.action === 'due_date_reminder');
-  const dueDateDiffDays = formatDueDateDiffDays(debt.due_date);
-
-  const recentPaymentReminder =
-    paymentReminderLogs.length > 0
-      ? [...paymentReminderLogs].sort(
-          (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        )[0]
-      : null;
 
   const handleSendPaymentReminder = async (channel: 'both' | 'email' | 'push') => {
     if (!debt || paymentReminderLoading || !isLender) return;
@@ -1021,7 +1100,6 @@ export function DebtDetailModal({
     }
   };
 
-  const sortedPayments = sortPaymentsPendingFirst(payments);
   const totalObligation = round2(calc.principal + calc.totalAccruedInterest);
   const paidPct =
     totalObligation > 0
@@ -1985,14 +2063,14 @@ export function DebtDetailModal({
                   Edit Notes
                 </button>
               </div>
-              {getCleanDebtNotes(debt.notes).trim() || debt.counterparty_notes?.trim() ? (
+              {cleanNotes || debt.counterparty_notes?.trim() ? (
                 <div className="space-y-2 text-xs">
-                  {getCleanDebtNotes(debt.notes).trim() && (
+                  {cleanNotes && (
                     <div className="p-2.5 rounded-lg bg-[var(--surface-container-low)] border border-[var(--outline-variant)]/20 text-[var(--on-surface)]">
                       <strong className="block mb-0.5 text-[var(--on-surface-variant)]">
                         Creator Note
                       </strong>
-                      {getCleanDebtNotes(debt.notes).trim()}
+                      {cleanNotes}
                     </div>
                   )}
                   {debt.counterparty_notes?.trim() && (
@@ -2034,94 +2112,81 @@ export function DebtDetailModal({
                 </div>
               ) : (
                 <div className="max-h-60 overflow-y-auto overscroll-contain space-y-2.5">
-                  {(() => {
-                    const pendingList = sortedPayments.filter(
-                      (p) => p.is_verified === false && !isDisputedPaymentRecord(p)
-                    );
-                    const resolvedList = sortedPayments.filter(
-                      (p) => p.is_verified === true || isDisputedPaymentRecord(p)
-                    );
-                    const totalPending = round2(
-                      pendingList.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
-                    );
-
-                    return (
-                      <>
-                        {pendingList.length > 0 && (
-                          <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2.5">
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                              <div>
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)]">
-                                    {formatCurrency(
-                                      totalPending,
-                                      pendingList[0].currency || debtCurrency,
-                                      { showDecimals: true }
-                                    )}
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-400">
-                                    Pending Review
-                                  </span>
-                                </div>
-                              </div>
-
-                              {isLender && (
-                                <div className="flex items-center gap-2 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleVerifyPendingRepayments(pendingList, 'verified')
-                                    }
-                                    disabled={verifyingPaymentId != null}
-                                    className="min-h-[40px] py-1.5 px-3 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
-                                  >
-                                    Verify Receipt
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      const ok = await confirmDialog({
-                                        title: 'Dispute Repayment',
-                                        message:
-                                          pendingList.length > 1
-                                            ? `Dispute all ${pendingList.length} pending repayment receipts?`
-                                            : 'Dispute this unverified repayment receipt?',
-                                        confirmLabel: 'Dispute',
-                                        variant: 'danger',
-                                      });
-                                      if (ok) {
-                                        handleVerifyPendingRepayments(pendingList, 'disputed');
-                                      }
-                                    }}
-                                    disabled={verifyingPaymentId != null}
-                                    className="min-h-[40px] py-1.5 px-2.5 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-500/10 cursor-pointer disabled:opacity-50"
-                                  >
-                                    Dispute
-                                  </button>
-                                </div>
+                  {pendingPaymentsList.length > 0 && (
+                    <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)]">
+                              {formatCurrency(
+                                totalPendingAmount,
+                                pendingPaymentsList[0].currency || debtCurrency,
+                                { showDecimals: true }
                               )}
-                            </div>
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-400">
+                              Pending Review
+                            </span>
+                          </div>
+                        </div>
 
-                            {pendingList.map((p) => (
-                              <div
-                                key={p.id}
-                                className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 flex items-center justify-between gap-2 text-xs"
-                              >
-                                <span className="font-mono tabular-nums text-[var(--on-surface-variant)] truncate">
-                                  {new Date(p.created_at).toLocaleDateString()}
-                                  {p.transaction_ref ? ` • Ref ${p.transaction_ref}` : ''}
-                                </span>
-                                <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] shrink-0">
-                                  {formatCurrency(Number(p.amount), p.currency || debtCurrency, {
-                                    showDecimals: true,
-                                  })}
-                                </span>
-                              </div>
-                            ))}
+                        {isLender && (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleVerifyPendingRepayments(pendingPaymentsList, 'verified')
+                              }
+                              disabled={verifyingPaymentId != null}
+                              className="min-h-[40px] py-1.5 px-3 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+                            >
+                              Verify Receipt
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const ok = await confirmDialog({
+                                  title: 'Dispute Repayment',
+                                  message:
+                                    pendingPaymentsList.length > 1
+                                      ? `Dispute all ${pendingPaymentsList.length} pending repayment receipts?`
+                                      : 'Dispute this unverified repayment receipt?',
+                                  confirmLabel: 'Dispute',
+                                  variant: 'danger',
+                                });
+                                if (ok) {
+                                  handleVerifyPendingRepayments(pendingPaymentsList, 'disputed');
+                                }
+                              }}
+                              disabled={verifyingPaymentId != null}
+                              className="min-h-[40px] py-1.5 px-2.5 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-semibold hover:bg-red-500/10 cursor-pointer disabled:opacity-50"
+                            >
+                              Dispute
+                            </button>
                           </div>
                         )}
+                      </div>
 
-                        {resolvedList.map((p) => {
+                      {pendingPaymentsList.map((p) => (
+                        <div
+                          key={p.id}
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-container-lowest)] border border-[var(--outline-variant)]/20 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-mono tabular-nums text-[var(--on-surface-variant)] truncate">
+                            {new Date(p.created_at).toLocaleDateString()}
+                            {p.transaction_ref ? ` • Ref ${p.transaction_ref}` : ''}
+                          </span>
+                          <span className="font-mono tabular-nums font-bold text-[var(--on-surface)] shrink-0">
+                            {formatCurrency(Number(p.amount), p.currency || debtCurrency, {
+                              showDecimals: true,
+                            })}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {resolvedPaymentsList.map((p) => {
                           const isDisputed = isDisputedPaymentRecord(p);
                           const disp = p.payment_method
                             ? formatPaymentMethodDisplay(p.payment_method, p.transaction_ref)
@@ -2176,9 +2241,6 @@ export function DebtDetailModal({
                             </div>
                           );
                         })}
-                      </>
-                    );
-                  })()}
                 </div>
               )}
             </div>

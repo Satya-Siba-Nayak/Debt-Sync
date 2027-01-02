@@ -1,6 +1,6 @@
 import { SupabaseClient } from '@supabase/supabase-js';
 import { Debt, Payment } from '@/lib/types/database';
-import { calculateDebtBalance, SETTLEMENT_TOLERANCE } from './interest';
+import { calculateDebtBalance, groupPaymentsByDebt, SETTLEMENT_TOLERANCE } from './interest';
 
 /**
  * Detects any active debts whose verified payments have cleared the balance (<= 0.01),
@@ -14,11 +14,14 @@ export async function autoSettleClearedDebts(
 ): Promise<string[]> {
   if (!debts || debts.length === 0) return [];
 
+  const paymentsByDebt = groupPaymentsByDebt(payments || []);
   const candidateIds: string[] = [];
-  for (const d of debts) {
+  const nowMs = Date.now();
+  for (let i = 0; i < debts.length; i++) {
+    const d = debts[i];
     if (d.status === 'active') {
-      const dPayments = (payments || []).filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, dPayments);
+      const dPayments = paymentsByDebt.get(d.id) ?? [];
+      const calc = calculateDebtBalance(d, dPayments, nowMs);
       if (calc.currentBalance <= SETTLEMENT_TOLERANCE) {
         candidateIds.push(d.id);
       }

@@ -69,7 +69,12 @@ const CATEGORY_SUGGESTIONS = [
   { label: 'Utilities', icon: 'bolt' },
 ];
 
-export function SplitBillModal({
+export function SplitBillModal(props: SplitBillModalProps) {
+  if (!props.isOpen) return null;
+  return <SplitBillModalInner {...props} />;
+}
+
+function SplitBillModalInner({
   isOpen,
   onClose,
   onSplitCreated,

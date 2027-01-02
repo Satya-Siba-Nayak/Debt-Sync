@@ -1,42 +1,73 @@
 'use client';
 
 import React, { useEffect, useState, useCallback, useRef, useMemo, useSyncExternalStore } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment, DebtEditSuggestion, GroupCategory } from '@/lib/types/database';
 import {
   calculateDebtBalance,
+  groupPaymentsByDebt,
   round2,
   sortDebtsActiveFirst,
   isDebtPurgedByAdmin,
   getEffectiveDebtStatus,
   SETTLEMENT_TOLERANCE,
+  type DebtBalanceCalculation,
 } from '@/lib/utils/interest';
 import { autoSettleClearedDebts } from '@/lib/utils/auto-settle';
 import { BalanceCards } from '@/components/dashboard/BalanceCards';
 import { LiveTicker } from '@/components/dashboard/LiveTicker';
-import { CashflowChart } from '@/components/dashboard/CashflowChart';
 import { formatCurrency } from '@/lib/utils/currency';
 import { Chip } from '@/components/ui/Chip';
 import { Avatar } from '@/components/ui/Avatar';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getDueDateInfo } from '@/lib/utils/due-date';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
-import { getLedgerCache, setLedgerCache, computeDashboardStats } from '@/lib/stores/ledger-store';
+import {
+  computeDashboardStats,
+  ensureRealtimeManager,
+  fetchLedgerShared,
+  fetchUserSettingsShared,
+  getMemoryLedgerCache,
+  getPendingSuggestionsCache,
+  hydrateLedgerFromSession,
+  isPendingSuggestionsCacheFresh,
+  setPendingSuggestionsCache,
+} from '@/lib/stores/ledger-store';
 import { SkeletonBalanceCards, SkeletonTableRows } from '@/components/ui/Skeleton';
 import { parseSplitDetails, parseShareMetadata, getCleanDebtNotes } from '@/lib/utils/split-bills';
-import { EditPendingDebtModal } from '@/components/debts/EditPendingDebtModal';
-import { DebtDetailModal } from '@/components/debts/DebtDetailModal';
-import { PaymentModal } from '@/components/debts/PaymentModal';
 import { respondToDebtAgreement, cancelPendingDebt } from '@/lib/utils/debt-acceptance';
 import {
   fetchPendingSuggestionsForDebts,
+  getSuggestionDiffsFromRecord,
   isMissingMigrationError,
 } from '@/lib/utils/debt-edit-suggestions';
-import { getSuggestionDiffsFromRecord } from '@/components/debts/SuggestDebtEditModal';
 import { useViewMode } from '@/lib/hooks/useViewMode';
 import { triggerHaptic } from '@/lib/utils/haptics';
 import { useToast, useConfirm } from '@/components/ui/ToastProvider';
+
+const CashflowChart = dynamic(
+  () => import('@/components/dashboard/CashflowChart').then((m) => m.CashflowChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm h-[340px] animate-pulse" />
+    ),
+  }
+);
+const EditPendingDebtModal = dynamic(
+  () => import('@/components/debts/EditPendingDebtModal').then((m) => m.EditPendingDebtModal),
+  { ssr: false }
+);
+const DebtDetailModal = dynamic(
+  () => import('@/components/debts/DebtDetailModal').then((m) => m.DebtDetailModal),
+  { ssr: false }
+);
+const PaymentModal = dynamic(
+  () => import('@/components/debts/PaymentModal').then((m) => m.PaymentModal),
+  { ssr: false }
+);
 
 interface DashboardGroupSummary {
   id: string;
@@ -89,8 +120,9 @@ export default function GlobalDashboardPage() {
   const confirmDialog = useConfirm();
   const { inAdminMode } = useViewMode(undefined);
 
-  const [initialCache] = useState(() => getLedgerCache());
+  const [initialCache] = useState(() => getMemoryLedgerCache());
   const [loading, setLoading] = useState(!initialCache);
+  const [snapshotMs, setSnapshotMs] = useState<number>(initialCache?.timestamp || 0);
   const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
   const [debts, setDebts] = useState<Debt[]>(initialCache?.debts || []);
   const [payments, setPayments] = useState<Payment[]>(initialCache?.payments || []);
@@ -118,225 +150,268 @@ export default function GlobalDashboardPage() {
     window.dispatchEvent(new CustomEvent(FLOW_GUIDE_EVENT));
   };
 
-  const initialStats =
-    initialCache && initialCache.userId
-      ? computeDashboardStats(initialCache.debts, initialCache.payments, initialCache.userId)
-      : null;
+  const paymentsByDebt = useMemo(() => groupPaymentsByDebt(payments), [payments]);
 
-  const [netPosition, setNetPosition] = useState(initialStats?.netPosition ?? 0);
-  const [totalLent, setTotalLent] = useState(initialStats?.totalLent ?? 0);
-  const [totalOwed, setTotalOwed] = useState(initialStats?.totalOwed ?? 0);
-  const [activeLentCount, setActiveLentCount] = useState(initialStats?.activeLentCount ?? 0);
-  const [activeOwedCount, setActiveOwedCount] = useState(initialStats?.activeOwedCount ?? 0);
-  const [totalInterestAccrued, setTotalInterestAccrued] = useState(initialStats?.totalInterestAccrued ?? 0);
-  const [borrowingInterestAccrued, setBorrowingInterestAccrued] = useState(initialStats?.borrowingInterestAccrued ?? 0);
-  const [dailyAccrualRate, setDailyAccrualRate] = useState(initialStats?.dailyAccrualRate ?? 0);
+  const dashboardStats = useMemo(() => {
+    if (!currentUserId || debts.length === 0) {
+      return {
+        totalLent: 0,
+        totalOwed: 0,
+        netPosition: 0,
+        activeLentCount: 0,
+        activeOwedCount: 0,
+        totalInterestAccrued: 0,
+        borrowingInterestAccrued: 0,
+        dailyAccrualRate: 0,
+        borrowingDailyAccrualRate: 0,
+      };
+    }
+    return computeDashboardStats(debts, paymentsByDebt, currentUserId);
+  }, [debts, paymentsByDebt, currentUserId]);
+
+  const {
+    netPosition,
+    totalLent,
+    totalOwed,
+    activeLentCount,
+    activeOwedCount,
+    totalInterestAccrued,
+    borrowingInterestAccrued,
+    dailyAccrualRate,
+  } = dashboardStats;
 
   const isFetchingDashboardRef = useRef(false);
   const pendingRefetchRef = useRef(false);
+  const pendingForceRef = useRef(false);
+  const latestUserIdRef = useRef<string | null>(initialCache?.userId || null);
+  const latestDebtsRef = useRef<Debt[]>(initialCache?.debts || []);
+  const latestCurrencyRef = useRef<string>(initialCache?.currency || 'inr');
 
-  const fetchDashboardData = useCallback(async () => {
-    if (isFetchingDashboardRef.current) {
-      pendingRefetchRef.current = true;
-      return;
-    }
-    isFetchingDashboardRef.current = true;
-    try {
-      let shouldRefetch = true;
-      while (shouldRefetch) {
-        shouldRefetch = false;
-        const user = await getCurrentUserFast(supabase);
-        if (!user) return;
-        setCurrentUserId(user.id);
-
-        const [, settingsRes, debtRecordsRes] = await Promise.all([
-          claimUserProfile(user),
-          supabase
-            .from('user_settings')
-            .select('default_currency')
-            .eq('user_id', user.id)
-            .single(),
-          supabase
-            .from('debts')
-            .select(`
-              *,
-              lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
-              borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
-            `)
-            .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`)
-            .order('created_at', { ascending: false }),
-        ]);
-
-        const activeCurrency = settingsRes.data?.default_currency || 'inr';
-        if (settingsRes.data?.default_currency) {
-          setCurrency(settingsRes.data.default_currency);
-        }
-
-        const allDebts: Debt[] = (debtRecordsRes.data as Debt[] | null) || [];
-        const debtIds = allDebts.map((d) => d.id);
-        let allPayments: Payment[] = [];
-
-        if (debtIds.length > 0) {
-          const { data: paymentRecords } = await supabase
-            .from('payments')
-            .select('*')
-            .in('debt_id', debtIds);
-          allPayments = (paymentRecords as Payment[] | null) || [];
-        }
-
-        setDebts(allDebts);
-        setPayments(allPayments);
-        setHasCompletedFetch(true);
-
-        // Fetch pending edit suggestions for owner's pending debts + up to 3 active groups (graceful if migration 033 missing)
-        const pendingDebtIds = allDebts
-          .filter((d) => d.status === 'pending' && !isDebtPurgedByAdmin(d))
-          .map((d) => d.id);
-
-        const [suggestionsRes, groupMembershipsRes] = await Promise.all([
-          pendingDebtIds.length > 0
-            ? fetchPendingSuggestionsForDebts(pendingDebtIds, supabase)
-            : Promise.resolve({ suggestionsByDebt: {} as Record<string, DebtEditSuggestion>, migrationMissing: false }),
-          supabase
+  const fetchGroupsSummary = useCallback(
+    async (
+      userId: string,
+      activeCurrency: string,
+      prefetchedMemberships?: { data: unknown[] | null; error: unknown }
+    ) => {
+      try {
+        const groupMembershipsRes =
+          prefetchedMemberships ??
+          (await supabase
             .from('group_members')
             .select('group_id')
-            .eq('user_id', user.id)
+            .eq('user_id', userId)
             .then(
               (res: { data: unknown[] | null; error: unknown }) => res,
               (err: unknown) => ({ data: null, error: err })
-            ),
+            ));
+
+        const membershipRows =
+          groupMembershipsRes && !groupMembershipsRes.error
+            ? ((groupMembershipsRes.data as Array<{ group_id: string }> | null) || [])
+            : [];
+        const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
+        if (
+          myGroupIds.length === 0 ||
+          (groupMembershipsRes?.error && isMissingMigrationError(groupMembershipsRes.error))
+        ) {
+          setUserGroups([]);
+          return;
+        }
+
+        const [groupsRes, allMembersRes, pendingExpensesRes, myVotesRes] = await Promise.all([
+          supabase
+            .from('groups')
+            .select('id, name, category, currency, updated_at')
+            .in('id', myGroupIds)
+            .eq('is_archived', false)
+            .order('updated_at', { ascending: false })
+            .limit(3),
+          supabase.from('group_members').select('group_id').in('group_id', myGroupIds),
+          supabase
+            .from('group_expenses')
+            .select('id, group_id, paid_by')
+            .in('group_id', myGroupIds)
+            .eq('status', 'pending')
+            .neq('paid_by', userId),
+          supabase
+            .from('group_expense_votes')
+            .select('expense_id')
+            .in('group_id', myGroupIds)
+            .eq('voter_id', userId),
         ]);
 
-        setPendingSuggestionsByDebt(suggestionsRes.suggestionsByDebt);
-
-        try {
-          const membershipRows =
-            groupMembershipsRes && !groupMembershipsRes.error
-              ? ((groupMembershipsRes.data as Array<{ group_id: string }> | null) || [])
-              : [];
-          const myGroupIds = Array.from(new Set(membershipRows.map((m) => m.group_id).filter(Boolean)));
-          if (
-            myGroupIds.length === 0 ||
-            (groupMembershipsRes?.error && isMissingMigrationError(groupMembershipsRes.error))
-          ) {
-            setUserGroups([]);
-          } else {
-            const [groupsRes, allMembersRes, pendingExpensesRes, myVotesRes] = await Promise.all([
-              supabase
-                .from('groups')
-                .select('id, name, category, currency, updated_at')
-                .in('id', myGroupIds)
-                .eq('is_archived', false)
-                .order('updated_at', { ascending: false })
-                .limit(3),
-              supabase
-                .from('group_members')
-                .select('group_id')
-                .in('group_id', myGroupIds),
-              supabase
-                .from('group_expenses')
-                .select('id, group_id, paid_by')
-                .in('group_id', myGroupIds)
-                .eq('status', 'pending')
-                .neq('paid_by', user.id),
-              supabase
-                .from('group_expense_votes')
-                .select('expense_id')
-                .in('group_id', myGroupIds)
-                .eq('voter_id', user.id),
-            ]);
-
-            if (isMissingMigrationError(groupsRes.error)) {
-              setUserGroups([]);
-            } else {
-              const memberCounts = new Map<string, number>();
-              for (const row of (allMembersRes.data as Array<{ group_id: string }> | null) || []) {
-                memberCounts.set(row.group_id, (memberCounts.get(row.group_id) || 0) + 1);
-              }
-              const votedIds = new Set(
-                ((myVotesRes.data as Array<{ expense_id: string }> | null) || []).map(
-                  (v) => v.expense_id
-                )
-              );
-              const voteCounts = new Map<string, number>();
-              for (const exp of (pendingExpensesRes.data as Array<{ id: string; group_id: string }> | null) || []) {
-                if (!votedIds.has(exp.id)) {
-                  voteCounts.set(exp.group_id, (voteCounts.get(exp.group_id) || 0) + 1);
-                }
-              }
-
-              const formattedGroups: DashboardGroupSummary[] = (
-                (groupsRes.data as Array<{
-                  id: string;
-                  name: string;
-                  category: GroupCategory;
-                  currency: string;
-                }> | null) || []
-              ).map((g) => ({
-                id: g.id,
-                name: g.name,
-                category: g.category || 'other',
-                currency: (g.currency || activeCurrency).toLowerCase(),
-                memberCount: memberCounts.get(g.id) || 1,
-                pendingVotesCount: voteCounts.get(g.id) || 0,
-              }));
-              setUserGroups(formattedGroups);
-            }
-          }
-        } catch {
+        if (isMissingMigrationError(groupsRes.error)) {
           setUserGroups([]);
-        } finally {
-          setGroupsLoaded(true);
+          return;
         }
 
-        // Auto-heal: settle any active debts whose verified payments have cleared the balance (<= 0.01)
-        autoSettleClearedDebts(supabase, allDebts, allPayments).then(
-          (settledIds) => {
-            if (settledIds && settledIds.length > 0) {
-              setDebts((prev) =>
-                prev.map((d) =>
-                  settledIds.includes(d.id)
-                    ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
-                    : d
-                )
-              );
-            }
-          },
-          () => {}
+        const memberCounts = new Map<string, number>();
+        for (const row of (allMembersRes.data as Array<{ group_id: string }> | null) || []) {
+          memberCounts.set(row.group_id, (memberCounts.get(row.group_id) || 0) + 1);
+        }
+        const votedIds = new Set(
+          ((myVotesRes.data as Array<{ expense_id: string }> | null) || []).map((v) => v.expense_id)
         );
+        const voteCounts = new Map<string, number>();
+        for (const exp of (pendingExpensesRes.data as Array<{ id: string; group_id: string }> | null) || []) {
+          if (!votedIds.has(exp.id)) {
+            voteCounts.set(exp.group_id, (voteCounts.get(exp.group_id) || 0) + 1);
+          }
+        }
 
-        const stats = computeDashboardStats(allDebts, allPayments, user.id);
-        setTotalLent(stats.totalLent);
-        setTotalOwed(stats.totalOwed);
-        setNetPosition(stats.netPosition);
-        setActiveLentCount(stats.activeLentCount);
-        setActiveOwedCount(stats.activeOwedCount);
-        setTotalInterestAccrued(stats.totalInterestAccrued);
-        setBorrowingInterestAccrued(stats.borrowingInterestAccrued);
-        setDailyAccrualRate(stats.dailyAccrualRate);
+        const formattedGroups: DashboardGroupSummary[] = (
+          (groupsRes.data as Array<{
+            id: string;
+            name: string;
+            category: GroupCategory;
+            currency: string;
+          }> | null) || []
+        ).map((g) => ({
+          id: g.id,
+          name: g.name,
+          category: g.category || 'other',
+          currency: (g.currency || activeCurrency).toLowerCase(),
+          memberCount: memberCounts.get(g.id) || 1,
+          pendingVotesCount: voteCounts.get(g.id) || 0,
+        }));
+        setUserGroups(formattedGroups);
+      } catch {
+        setUserGroups([]);
+      } finally {
+        setGroupsLoaded(true);
+      }
+    },
+    [supabase]
+  );
 
-        setLedgerCache({
-          userId: user.id,
-          debts: allDebts,
-          payments: allPayments,
-          currency: activeCurrency,
-          timestamp: Date.now(),
-        });
+  const fetchSuggestionsForUserDebts = useCallback(
+    async (userId: string, allDebts: Debt[], forceRefresh = false) => {
+      const pendingDebtIds = allDebts
+        .filter((d) => d.status === 'pending' && !isDebtPurgedByAdmin(d))
+        .map((d) => d.id);
 
-        if (pendingRefetchRef.current) {
-          pendingRefetchRef.current = false;
-          shouldRefetch = true;
-          await new Promise((resolve) => setTimeout(resolve, 250));
+      if (pendingDebtIds.length === 0) {
+        setPendingSuggestionsCache(userId, {});
+        setPendingSuggestionsByDebt({});
+        return;
+      }
+
+      if (!forceRefresh && isPendingSuggestionsCacheFresh(userId)) {
+        const cached = getPendingSuggestionsCache(userId);
+        if (cached) {
+          setPendingSuggestionsByDebt(cached.data);
+          return;
         }
       }
-    } catch (err) {
-      console.error('Error fetching dashboard data:', err);
-    } finally {
-      setLoading(false);
-      isFetchingDashboardRef.current = false;
-      pendingRefetchRef.current = false;
-    }
-  }, [supabase]);
+
+      const suggestionsRes = await fetchPendingSuggestionsForDebts(pendingDebtIds, supabase);
+      setPendingSuggestionsCache(userId, suggestionsRes.suggestionsByDebt);
+      setPendingSuggestionsByDebt(suggestionsRes.suggestionsByDebt);
+    },
+    [supabase]
+  );
+
+  const fetchDashboardData = useCallback(
+    async (options?: { maxAgeMs?: number; forceSuggestions?: boolean }) => {
+      const maxAgeMs = options?.maxAgeMs;
+      if (isFetchingDashboardRef.current) {
+        pendingRefetchRef.current = true;
+        if (maxAgeMs === 0) pendingForceRef.current = true;
+        return;
+      }
+      isFetchingDashboardRef.current = true;
+      try {
+        let shouldRefetch = true;
+        let nextMaxAgeMs = maxAgeMs;
+        let nextForceSuggestions = Boolean(options?.forceSuggestions || maxAgeMs === 0);
+
+        while (shouldRefetch) {
+          shouldRefetch = false;
+          const user = await getCurrentUserFast(supabase);
+          if (!user) return;
+          latestUserIdRef.current = user.id;
+          setCurrentUserId(user.id);
+          ensureRealtimeManager(supabase, user.id);
+
+          const sharedOpts = nextMaxAgeMs !== undefined ? { maxAgeMs: nextMaxAgeMs } : undefined;
+
+          // Step 1: parallel ledger, settings, profile claim, and user's group memberships
+          const [, settingsData, ledgerData, groupMembershipsRes] = await Promise.all([
+            claimUserProfile(user),
+            fetchUserSettingsShared(supabase, user.id, sharedOpts).catch(() => ({
+              default_currency: latestCurrencyRef.current || 'inr',
+            })),
+            fetchLedgerShared(supabase, user.id, sharedOpts),
+            supabase
+              .from('group_members')
+              .select('group_id')
+              .eq('user_id', user.id)
+              .then(
+                (res: { data: unknown[] | null; error: unknown }) => res,
+                (err: unknown) => ({ data: null, error: err })
+              ),
+          ]);
+
+          const activeCurrency = (settingsData?.default_currency || ledgerData.currency || 'inr').toLowerCase();
+          latestCurrencyRef.current = activeCurrency;
+          setCurrency(activeCurrency);
+
+          const allDebts: Debt[] = ledgerData.debts;
+          const allPayments: Payment[] = ledgerData.payments;
+          latestDebtsRef.current = allDebts;
+
+          setDebts(allDebts);
+          setPayments(allPayments);
+          setSnapshotMs(ledgerData.timestamp || Date.now());
+          setHasCompletedFetch(true);
+
+          // Step 2: pending edit suggestions + group details in parallel (non-blocking for core balances)
+          await Promise.all([
+            fetchSuggestionsForUserDebts(user.id, allDebts, nextForceSuggestions),
+            fetchGroupsSummary(user.id, activeCurrency, groupMembershipsRes),
+          ]);
+
+          // Auto-heal: settle any active debts whose verified payments have cleared the balance (<= 0.01)
+          autoSettleClearedDebts(supabase, allDebts, allPayments).then(
+            (settledIds) => {
+              if (settledIds && settledIds.length > 0) {
+                setDebts((prev) =>
+                  prev.map((d) =>
+                    settledIds.includes(d.id)
+                      ? { ...d, status: 'settled', settled_at: new Date().toISOString() }
+                      : d
+                  )
+                );
+              }
+            },
+            () => {}
+          );
+
+          if (pendingRefetchRef.current) {
+            pendingRefetchRef.current = false;
+            shouldRefetch = true;
+            if (pendingForceRef.current) {
+              nextMaxAgeMs = 0;
+              nextForceSuggestions = true;
+              pendingForceRef.current = false;
+            } else {
+              nextMaxAgeMs = undefined;
+              nextForceSuggestions = false;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        }
+      } catch (err) {
+        console.error('Error fetching dashboard data:', err);
+      } finally {
+        setLoading(false);
+        isFetchingDashboardRef.current = false;
+        pendingRefetchRef.current = false;
+        pendingForceRef.current = false;
+      }
+    },
+    [supabase, fetchGroupsSummary, fetchSuggestionsForUserDebts]
+  );
 
   const handleAcceptDebt = async (debtId: string, decision: 'active' | 'declined') => {
     try {
@@ -344,7 +419,7 @@ export default function GlobalDashboardPage() {
       toast.success(
         decision === 'active' ? 'Agreement accepted and locked.' : 'Agreement declined.'
       );
-      await fetchDashboardData();
+      await fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to update debt agreement';
       console.error('Error updating debt:', err);
@@ -366,7 +441,7 @@ export default function GlobalDashboardPage() {
     try {
       await cancelPendingDebt(supabase, debtId);
       toast.success('Pending agreement cancelled.');
-      await fetchDashboardData();
+      await fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to take back pending agreement';
       console.error('Error taking back pending debt:', err);
@@ -376,35 +451,84 @@ export default function GlobalDashboardPage() {
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
+      if (!initialCache) {
+        const hydrated = hydrateLedgerFromSession();
+        if (hydrated) {
+          latestUserIdRef.current = hydrated.userId;
+          latestDebtsRef.current = hydrated.debts;
+          latestCurrencyRef.current = hydrated.currency;
+          setCurrentUserId(hydrated.userId);
+          setDebts(hydrated.debts);
+          setPayments(hydrated.payments);
+          setSnapshotMs(hydrated.timestamp || Date.now());
+          setCurrency(hydrated.currency);
+          setHasCompletedFetch(true);
+          setLoading(false);
+          const cachedSug = getPendingSuggestionsCache(hydrated.userId);
+          if (cachedSug) setPendingSuggestionsByDebt(cachedSug.data);
+        }
+      } else {
+        const cachedSug = getPendingSuggestionsCache(initialCache.userId);
+        if (cachedSug) setPendingSuggestionsByDebt(cachedSug.data);
+      }
       void fetchDashboardData();
     }, 0);
 
     const handleRefresh = () => {
+      void fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true });
+    };
+    const handleRtLedger = () => {
       void fetchDashboardData();
     };
-    window.addEventListener('debtsync:refresh', handleRefresh);
+    const handleRtSuggestions = () => {
+      const uid = latestUserIdRef.current;
+      if (uid) void fetchSuggestionsForUserDebts(uid, latestDebtsRef.current, true);
+    };
+    const handleRtGroups = () => {
+      const uid = latestUserIdRef.current;
+      if (uid) void fetchGroupsSummary(uid, latestCurrencyRef.current);
+    };
 
-    const channel = supabase
-      .channel('dashboard-realtime-debts')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        void fetchDashboardData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        void fetchDashboardData();
-      })
-      .subscribe();
+    window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_ledger', handleRtLedger);
+    window.addEventListener('debtsync:rt_suggestions', handleRtSuggestions);
+    window.addEventListener('debtsync:rt_groups', handleRtGroups);
 
     return () => {
       clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      void supabase.removeChannel(channel);
+      window.removeEventListener('debtsync:rt_ledger', handleRtLedger);
+      window.removeEventListener('debtsync:rt_suggestions', handleRtSuggestions);
+      window.removeEventListener('debtsync:rt_groups', handleRtGroups);
     };
-  }, [fetchDashboardData, supabase]);
+  }, [fetchDashboardData, fetchGroupsSummary, fetchSuggestionsForUserDebts, initialCache]);
 
   const visibleDebts = useMemo(
     () => debts.filter((d) => !d.hidden_by?.includes(currentUserId || '')),
     [debts, currentUserId]
   );
+
+  const hasActiveInterest = totalInterestAccrued > 0 || dailyAccrualRate > 0;
+
+  // Precompute balance map ONCE for all debts using O(1) paymentsByDebt lookup
+  const balanceByDebtId = useMemo(() => {
+    const map = new Map<string, DebtBalanceCalculation>();
+    if (!currentUserId || debts.length === 0) return map;
+    const empty: Payment[] = [];
+    for (let i = 0; i < debts.length; i++) {
+      const d = debts[i];
+      if (d.status === 'declined' || d.status === 'purged' || isDebtPurgedByAdmin(d)) {
+        continue;
+      }
+      map.set(
+        d.id,
+        snapshotMs > 0
+          ? calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? empty, snapshotMs)
+          : calculateDebtBalance(d, paymentsByDebt.get(d.id) ?? empty)
+      );
+    }
+    return map;
+  }, [debts, paymentsByDebt, currentUserId, snapshotMs]);
 
   // Per-currency active balance breakdown so INR + USD are never naively summed together
   const currencyBreakdown = useMemo(() => {
@@ -431,9 +555,8 @@ export default function GlobalDashboardPage() {
       ) {
         continue;
       }
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
-      if (calc.currentBalance <= SETTLEMENT_TOLERANCE) continue;
+      const calc = balanceByDebtId.get(d.id);
+      if (!calc || calc.currentBalance <= SETTLEMENT_TOLERANCE) continue;
 
       const code = (d.currency || primaryCode).toLowerCase();
       if (d.lender_id === currentUserId) {
@@ -446,11 +569,11 @@ export default function GlobalDashboardPage() {
     }
 
     return { lentByCurrency, owedByCurrency, netByCurrency };
-  }, [debts, payments, currentUserId, currency, totalLent, totalOwed, netPosition]);
+  }, [debts, balanceByDebtId, currentUserId, currency, totalLent, totalOwed, netPosition]);
 
-  // Top active friends snapshot (used when portfolio has no active interest accrual)
+  // Top active friends snapshot (only computed when portfolio has no active interest accrual)
   const activeFriendsSnapshot = useMemo(() => {
-    if (!currentUserId) return [];
+    if (!currentUserId || hasActiveInterest) return [];
     const friendMap = new Map<
       string,
       {
@@ -464,16 +587,12 @@ export default function GlobalDashboardPage() {
     >();
 
     for (const d of visibleDebts) {
-      if (
-        d.status !== 'active' &&
-        d.status !== 'disputed'
-      ) {
+      if (d.status !== 'active' && d.status !== 'disputed') {
         continue;
       }
       if (isDebtPurgedByAdmin(d)) continue;
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
-      if (calc.currentBalance <= SETTLEMENT_TOLERANCE) continue;
+      const calc = balanceByDebtId.get(d.id);
+      if (!calc || calc.currentBalance <= SETTLEMENT_TOLERANCE) continue;
 
       const isLender = d.lender_id === currentUserId;
       const other = isLender ? d.borrower : d.lender;
@@ -498,7 +617,7 @@ export default function GlobalDashboardPage() {
       .filter((f) => Math.abs(f.net) > SETTLEMENT_TOLERANCE)
       .sort((a, b) => Math.abs(b.net) - Math.abs(a.net))
       .slice(0, 5);
-  }, [visibleDebts, payments, currentUserId, currency]);
+  }, [visibleDebts, balanceByDebtId, currentUserId, currency, hasActiveInterest]);
 
   const incomingPendingDebts = useMemo(
     () =>
@@ -535,26 +654,63 @@ export default function GlobalDashboardPage() {
 
   const debtsWithUnverifiedRepayments = useMemo(() => {
     if (!currentUserId) return [];
+    const empty: Payment[] = [];
     return visibleDebts
       .filter((d) => d.status === 'active' && d.lender_id === currentUserId && !isDebtPurgedByAdmin(d))
       .map((d) => {
-        const unverified = payments.filter(
-          (p) =>
-            p.debt_id === d.id &&
-            !p.is_verified &&
-            !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
+        const unverified = (paymentsByDebt.get(d.id) ?? empty).filter(
+          (p) => !p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
         );
         return { debt: d, unverifiedPayments: unverified };
       })
       .filter((item) => item.unverifiedPayments.length > 0);
-  }, [visibleDebts, payments, currentUserId]);
+  }, [visibleDebts, paymentsByDebt, currentUserId]);
 
   const sortedDebts = useMemo(
-    () => sortDebtsActiveFirst(visibleDebts, payments),
-    [visibleDebts, payments]
+    () => sortDebtsActiveFirst(visibleDebts, paymentsByDebt, balanceByDebtId),
+    [visibleDebts, paymentsByDebt, balanceByDebtId]
   );
 
-  const hasActiveInterest = totalInterestAccrued > 0 || dailyAccrualRate > 0;
+  // Precompute top 8 rows' view-models ONCE for both mobile cards and desktop table
+  const displayedRowModels = useMemo(() => {
+    const empty: Payment[] = [];
+    return sortedDebts.slice(0, 8).map((d) => {
+      const isLender = d.lender_id === currentUserId;
+      const otherPerson = isLender ? d.borrower : d.lender;
+      const isPurged = isDebtPurgedByAdmin(d);
+      const name = otherPerson?.full_name || otherPerson?.email || (isPurged ? 'Purged Account' : 'Unknown');
+      const debtPayments = paymentsByDebt.get(d.id) ?? empty;
+      const unverifiedCount = debtPayments.filter(
+        (p) => !p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
+      ).length;
+      const calc = balanceByDebtId.get(d.id) ?? calculateDebtBalance(d, debtPayments);
+      const effectiveStatus = getEffectiveDebtStatus(d, debtPayments, calc);
+      const dueDateInfo = getDueDateInfo(d.due_date, effectiveStatus, calc.currentBalance);
+      const split = parseSplitDetails(d);
+      const shareMeta = parseShareMetadata(d.notes);
+      const cleanNotes = getCleanDebtNotes(d.notes);
+      const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
+      const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
+      return {
+        debt: d,
+        isLender,
+        otherPerson,
+        isPurged,
+        name,
+        debtPayments,
+        unverifiedCount,
+        calc,
+        effectiveStatus,
+        dueDateInfo,
+        split,
+        shareMeta,
+        cleanNotes,
+        isIncoming,
+        isOutgoing,
+      };
+    });
+  }, [sortedDebts, currentUserId, paymentsByDebt, balanceByDebtId]);
+
   const shouldDisplayFlowGuide =
     showFlowGuide ||
     (hasCompletedFetch && !loading && !isFlowGuideDismissed && visibleDebts.length === 0);
@@ -1140,24 +1296,22 @@ export default function GlobalDashboardPage() {
           <div>
             {/* Mobile Card List (< md) */}
             <div className="md:hidden space-y-3">
-              {sortedDebts.slice(0, 8).map((d) => {
-                const isLender = d.lender_id === currentUserId;
-                const otherPerson = isLender ? d.borrower : d.lender;
-                const isPurged = isDebtPurgedByAdmin(d);
-                const name = otherPerson?.full_name || otherPerson?.email || (isPurged ? 'Purged Account' : 'Unknown');
-                const debtPayments = payments.filter((p) => p.debt_id === d.id);
-                const unverifiedCount = debtPayments.filter(
-                  (p) => !p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
-                ).length;
-                const calc = calculateDebtBalance(d, debtPayments);
-                const effectiveStatus = getEffectiveDebtStatus(d, debtPayments);
-                const dueDateInfo = getDueDateInfo(d.due_date, effectiveStatus, calc.currentBalance);
-                const split = parseSplitDetails(d);
-                const shareMeta = parseShareMetadata(d.notes);
-                const cleanNotes = getCleanDebtNotes(d.notes);
-                const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
-                const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
-
+              {displayedRowModels.map(({
+                debt: d,
+                isLender,
+                otherPerson,
+                isPurged,
+                name,
+                unverifiedCount,
+                calc,
+                effectiveStatus,
+                dueDateInfo,
+                split,
+                shareMeta,
+                cleanNotes,
+                isIncoming,
+                isOutgoing,
+              }) => {
                 return (
                   <div
                     key={d.id}
@@ -1436,24 +1590,22 @@ export default function GlobalDashboardPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--outline-variant)]/10">
-                  {sortedDebts.slice(0, 8).map((d) => {
-                    const isLender = d.lender_id === currentUserId;
-                    const otherPerson = isLender ? d.borrower : d.lender;
-                    const isPurged = isDebtPurgedByAdmin(d);
-                    const name = otherPerson?.full_name || otherPerson?.email || (isPurged ? 'Purged Account' : 'Unknown');
-                    const debtPayments = payments.filter((p) => p.debt_id === d.id);
-                    const unverifiedCount = debtPayments.filter(
-                      (p) => !p.is_verified && !(typeof p.note === 'string' && p.note.includes('[DISPUTED]'))
-                    ).length;
-                    const calc = calculateDebtBalance(d, debtPayments);
-                    const effectiveStatus = getEffectiveDebtStatus(d, debtPayments);
-                    const dueDateInfo = getDueDateInfo(d.due_date, effectiveStatus, calc.currentBalance);
-                    const split = parseSplitDetails(d);
-                    const shareMeta = parseShareMetadata(d.notes);
-                    const cleanNotes = getCleanDebtNotes(d.notes);
-                    const isIncoming = d.status === 'pending' && Boolean(d.created_by) && d.created_by !== currentUserId;
-                    const isOutgoing = d.status === 'pending' && d.created_by === currentUserId;
-
+                  {displayedRowModels.map(({
+                    debt: d,
+                    isLender,
+                    otherPerson,
+                    isPurged,
+                    name,
+                    unverifiedCount,
+                    calc,
+                    effectiveStatus,
+                    dueDateInfo,
+                    split,
+                    shareMeta,
+                    cleanNotes,
+                    isIncoming,
+                    isOutgoing,
+                  }) => {
                     return (
                       <tr
                         key={d.id}
@@ -1804,7 +1956,7 @@ export default function GlobalDashboardPage() {
           debt={activeDebtForPayment.debt}
           currentBalance={activeDebtForPayment.balance}
           onClose={() => setActiveDebtForPayment(null)}
-          onPaymentRecorded={() => void fetchDashboardData()}
+          onPaymentRecorded={() => void fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true })}
         />
       )}
 
@@ -1815,7 +1967,7 @@ export default function GlobalDashboardPage() {
           currentUserId={currentUserId || ''}
           currency={currency}
           onClose={() => setSelectedDebtForDetail(null)}
-          onDebtUpdated={() => void fetchDashboardData()}
+          onDebtUpdated={() => void fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true })}
         />
       )}
 
@@ -1824,7 +1976,7 @@ export default function GlobalDashboardPage() {
           isOpen={Boolean(selectedDebtForEdit)}
           debt={selectedDebtForEdit}
           onClose={() => setSelectedDebtForEdit(null)}
-          onDebtUpdated={() => void fetchDashboardData()}
+          onDebtUpdated={() => void fetchDashboardData({ maxAgeMs: 0, forceSuggestions: true })}
         />
       )}
     </div>

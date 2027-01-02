@@ -8,8 +8,23 @@ import { CURRENCY_SYMBOLS, SUPPORTED_CURRENCIES, formatCurrency } from '@/lib/ut
 import { round2 } from '@/lib/utils/interest';
 import { getCleanDebtNotes } from '@/lib/utils/split-bills';
 import { triggerHaptic } from '@/lib/utils/haptics';
-import { suggestDebtEdit } from '@/lib/utils/debt-edit-suggestions';
-import type { Debt, DebtEditSuggestion } from '@/lib/types/database';
+import {
+  suggestDebtEdit,
+  formatSuggestionDueDate,
+  formatSuggestionInterestLabel,
+  getDebtSuggestionDiffs,
+  getSuggestionDiffsFromRecord,
+  type DebtSuggestionDiffItem,
+} from '@/lib/utils/debt-edit-suggestions';
+import type { Debt } from '@/lib/types/database';
+
+export {
+  formatSuggestionDueDate,
+  formatSuggestionInterestLabel,
+  getDebtSuggestionDiffs,
+  getSuggestionDiffsFromRecord,
+  type DebtSuggestionDiffItem,
+};
 
 type CompoundFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
@@ -26,144 +41,6 @@ function normalizeDateKey(value: string | null | undefined): string {
   const trimmed = value.trim();
   const isoMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
   return isoMatch ? isoMatch[1] : '';
-}
-
-export function formatSuggestionDueDate(value: string | null | undefined): string {
-  const dateKey = normalizeDateKey(value);
-  if (!dateKey) return 'None';
-  const [y, m, d] = dateKey.split('-').map(Number);
-  if (!y || !m || !d) return dateKey;
-  return new Date(y, m - 1, d).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
-export function formatSuggestionInterestLabel(
-  interestType: 'none' | 'simple' | 'compound',
-  interestRate: number | null | undefined,
-  compoundFreq: CompoundFrequency | null | undefined
-): string {
-  if (interestType === 'none') return '0% (None)';
-  const rate = round2(Math.max(0, Number(interestRate) || 0));
-  if (interestType === 'compound') {
-    const freq = normalizeCompoundFreq(compoundFreq);
-    return `${rate}% Compound (${freq})`;
-  }
-  return `${rate}% Simple APR`;
-}
-
-export interface DebtSuggestionDiffItem {
-  field: 'amount' | 'currency' | 'interest' | 'dueDate' | 'notes';
-  label: string;
-  before: string;
-  after: string;
-}
-
-export function getDebtSuggestionDiffs(
-  debt: Debt,
-  proposed: {
-    principal: number;
-    currency: string;
-    interestType: 'none' | 'simple' | 'compound';
-    interestRate: number;
-    compoundFreq: CompoundFrequency | null;
-    dueDate: string | null;
-    notes: string | null;
-  }
-): DebtSuggestionDiffItem[] {
-  const diffs: DebtSuggestionDiffItem[] = [];
-  const currentCurrency = (debt.currency || 'inr').trim().toLowerCase();
-  const proposedCurrency = (proposed.currency || 'inr').trim().toLowerCase();
-  const currentPrincipal = round2(Number(debt.principal) || 0);
-  const proposedPrincipal = round2(Number(proposed.principal) || 0);
-
-  if (currentCurrency !== proposedCurrency) {
-    diffs.push({
-      field: 'currency',
-      label: 'Currency',
-      before: currentCurrency.toUpperCase(),
-      after: proposedCurrency.toUpperCase(),
-    });
-  }
-
-  if (Math.abs(currentPrincipal - proposedPrincipal) > 0.004 || currentCurrency !== proposedCurrency) {
-    const hasDecimals =
-      Math.abs(currentPrincipal % 1) > 0.004 || Math.abs(proposedPrincipal % 1) > 0.004;
-    diffs.push({
-      field: 'amount',
-      label: 'Amount',
-      before: formatCurrency(currentPrincipal, currentCurrency, { showDecimals: hasDecimals }),
-      after: formatCurrency(proposedPrincipal, proposedCurrency, { showDecimals: hasDecimals }),
-    });
-  }
-
-  const currentInterestType = debt.interest_type || 'none';
-  const currentInterestRate =
-    currentInterestType === 'none' ? 0 : round2(Number(debt.interest_rate) || 0);
-  const currentCompoundFreq =
-    currentInterestType === 'compound' ? normalizeCompoundFreq(debt.compound_freq) : null;
-
-  const nextInterestType = proposed.interestType || 'none';
-  const nextInterestRate =
-    nextInterestType === 'none' ? 0 : round2(Math.min(100, Math.max(0, Number(proposed.interestRate) || 0)));
-  const nextCompoundFreq =
-    nextInterestType === 'compound' ? normalizeCompoundFreq(proposed.compoundFreq) : null;
-
-  if (
-    currentInterestType !== nextInterestType ||
-    Math.abs(currentInterestRate - nextInterestRate) > 0.001 ||
-    currentCompoundFreq !== nextCompoundFreq
-  ) {
-    diffs.push({
-      field: 'interest',
-      label: 'Interest',
-      before: formatSuggestionInterestLabel(currentInterestType, currentInterestRate, currentCompoundFreq),
-      after: formatSuggestionInterestLabel(nextInterestType, nextInterestRate, nextCompoundFreq),
-    });
-  }
-
-  const currentDue = normalizeDateKey(debt.due_date);
-  const nextDue = normalizeDateKey(proposed.dueDate);
-  if (currentDue !== nextDue) {
-    diffs.push({
-      field: 'dueDate',
-      label: 'Due',
-      before: formatSuggestionDueDate(currentDue),
-      after: formatSuggestionDueDate(nextDue),
-    });
-  }
-
-  const currentNote = getCleanDebtNotes(debt.notes).trim();
-  const nextNote = getCleanDebtNotes(proposed.notes).trim();
-  if (currentNote !== nextNote) {
-    diffs.push({
-      field: 'notes',
-      label: 'Note',
-      before: currentNote || 'None',
-      after: nextNote || 'None',
-    });
-  }
-
-  return diffs;
-}
-
-export function getSuggestionDiffsFromRecord(
-  debt: Debt,
-  suggestion: DebtEditSuggestion
-): DebtSuggestionDiffItem[] {
-  return getDebtSuggestionDiffs(debt, {
-    principal: Number(suggestion.proposed_principal) || 0,
-    currency: (suggestion.proposed_currency || debt.currency || 'inr').toLowerCase(),
-    interestType: suggestion.proposed_interest_type || 'none',
-    interestRate: Number(suggestion.proposed_interest_rate) || 0,
-    compoundFreq: suggestion.proposed_compound_freq
-      ? normalizeCompoundFreq(suggestion.proposed_compound_freq)
-      : null,
-    dueDate: suggestion.proposed_due_date,
-    notes: suggestion.proposed_notes,
-  });
 }
 
 export interface SuggestDebtEditModalProps {

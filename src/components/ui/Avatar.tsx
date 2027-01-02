@@ -17,6 +17,14 @@ const SIZE_MAP = {
   xl: 'w-20 h-20 text-2xl rounded-3xl',
 };
 
+const SIZE_PX_MAP = {
+  xs: 24,
+  sm: 32,
+  md: 44,
+  lg: 56,
+  xl: 80,
+};
+
 // Curated stylish avatar presets that look sharp on both dark and light modes
 export const AVATAR_PRESETS = [
   // Robot / Tech presets (Bottts)
@@ -76,6 +84,7 @@ export function Avatar({
       .toUpperCase() || 'U';
 
   const sizeClass = SIZE_MAP[size] || SIZE_MAP.md;
+  const sizePx = SIZE_PX_MAP[size] || SIZE_PX_MAP.md;
 
   if (src && !hasError) {
     return (
@@ -86,6 +95,9 @@ export function Avatar({
         <img
           src={src}
           alt={name}
+          width={sizePx}
+          height={sizePx}
+          decoding="async"
           onError={() => setErroredSrc(src)}
           className="w-full h-full object-cover select-none"
           loading="lazy"

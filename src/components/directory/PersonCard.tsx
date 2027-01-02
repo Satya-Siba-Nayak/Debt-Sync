@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useMemo } from 'react';
 import Link from 'next/link';
 import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { Chip } from '../ui/Chip';
@@ -37,7 +37,7 @@ interface PersonCardProps {
   onRecordDebt?: (personId: string) => void;
 }
 
-export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCardProps) {
+export const PersonCard = React.memo(function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCardProps) {
   const primaryCode = (currency || 'inr').toLowerCase();
   const isPendingOnly = person.status === 'pending';
   const hasPendingAmounts =
@@ -50,9 +50,18 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
     ? (person.pendingBalancesByCurrency?.[primaryCode] ?? person.pendingNetBalance ?? 0)
     : (person.balancesByCurrency ? (person.balancesByCurrency[primaryCode] ?? 0) : person.netBalance);
 
-  const balanceSummary = activeBalanceMap
-    ? formatMultiCurrencySummary(activeBalanceMap, primaryCode, true)
-    : { primary: formatCurrency(Math.abs(activePrimaryVal), primaryCode, { showDecimals: true }), secondary: [] };
+  const balanceSummary = useMemo(
+    () =>
+      activeBalanceMap
+        ? formatMultiCurrencySummary(activeBalanceMap, primaryCode, true)
+        : { primary: formatCurrency(Math.abs(activePrimaryVal), primaryCode, { showDecimals: true }), secondary: [] },
+    [activeBalanceMap, activePrimaryVal, primaryCode]
+  );
+
+  const detectedUpi = useMemo(
+    () => (person.upiId ? detectUPIApp(person.upiId) : null),
+    [person.upiId]
+  );
 
   const primaryVal = activePrimaryVal;
 
@@ -131,7 +140,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
                 isNewScore ? 'text-[var(--outline)]' : 'text-[var(--primary)]'
               }`}
             >
-              {isNewScore ? 'sparkle' : 'verified_user'}
+              {isNewScore ? 'auto_awesome' : 'verified_user'}
             </span>
             {isNewScore ? (
               <span>New</span>
@@ -140,18 +149,15 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
             )}
           </span>
 
-          {person.upiId && (() => {
-            const detected = detectUPIApp(person.upiId);
-            return (
-              <span
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 text-[11px] font-semibold text-[var(--primary)]"
-                title={`UPI ID: ${person.upiId} (${detected.name})`}
-              >
-                <span className="material-symbols-outlined text-[13px]">{detected.icon}</span>
-                <span>{detected.isKnownApp ? detected.shortName : 'UPI'}</span>
-              </span>
-            );
-          })()}
+          {person.upiId && detectedUpi && (
+            <span
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--primary)]/10 border border-[var(--primary)]/20 text-[11px] font-semibold text-[var(--primary)]"
+              title={`UPI ID: ${person.upiId} (${detectedUpi.name})`}
+            >
+              <span className="material-symbols-outlined text-[13px]">{detectedUpi.icon}</span>
+              <span>{detectedUpi.isKnownApp ? detectedUpi.shortName : 'UPI'}</span>
+            </span>
+          )}
 
           {person.isShadow && (
             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/25 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
@@ -280,4 +286,4 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
       </div>
     </div>
   );
-}
+});

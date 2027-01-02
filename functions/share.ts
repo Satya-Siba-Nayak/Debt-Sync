@@ -314,6 +314,269 @@ function injectPreviewMetaTags(
   return updated;
 }
 
+const CRAWLER_UA_RE =
+  /WhatsApp|facebookexternalhit|Facebot|Twitterbot|Discordbot|Slackbot|TelegramBot|LinkedInBot|Googlebot|bingbot|Applebot|iMessage|Embedly|SkypeUriPreview|Pinterest|redditbot|vkShare|DuckDuckBot/i;
+
+const EDGE_PREVIEW_CACHE_TTL_SEC = 30;
+
+interface CachedPreviewMeta {
+  title: string;
+  description: string;
+  themeColor: string;
+  siteName: string;
+}
+
+function getDefaultEdgeCache(): Cache | null {
+  try {
+    const cfCaches = (globalThis as unknown as { caches?: { default?: Cache } }).caches;
+    return cfCaches?.default ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function buildSecurityHeaders(sourceHeaders?: Headers): Headers {
+  const headers = new Headers();
+  if (sourceHeaders) {
+    // Copy safe headers from baseResponse avoiding immutable header errors
+    for (const [key, value] of sourceHeaders.entries()) {
+      const k = key.toLowerCase();
+      if (k !== 'content-encoding' && k !== 'content-length' && k !== 'etag' && k !== 'location') {
+        headers.set(key, value);
+      }
+    }
+  }
+  headers.set('Content-Type', 'text/html; charset=utf-8');
+  headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('Content-Security-Policy', "frame-ancestors 'none'");
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('X-Robots-Tag', 'noindex, nofollow');
+  return headers;
+}
+
+async function fetchShareAsset(
+  url: URL,
+  request: Request,
+  env: Env,
+  next: () => Promise<Response>
+): Promise<Response> {
+  if (!env.ASSETS) {
+    return next();
+  }
+  const assetRes = await env.ASSETS.fetch(new Request(`${url.origin}/share.html`, { method: request.method }));
+  if (assetRes.ok) {
+    return assetRes;
+  }
+  return env.ASSETS.fetch(request);
+}
+
+async function fetchCrawlerPreviewMeta(
+  url: URL,
+  debtId: string,
+  token: string,
+  supabaseUrl: string,
+  supabaseAnonKey: string
+): Promise<CachedPreviewMeta> {
+  const fallbackTimeoutMeta: CachedPreviewMeta = {
+    title: 'Shared Transaction Summary — DebtSync',
+    description:
+      'Open this link to view the live debt amount, settlement status, and verified audit trail on DebtSync.',
+    themeColor: '#6366f1',
+    siteName: 'DebtSync • Peer-to-Peer Ledger',
+  };
+
+  const edgeCache = getDefaultEdgeCache();
+  const cacheKey = new Request(
+    `${url.origin}/__edge_share_preview__?id=${encodeURIComponent(debtId)}&token=${encodeURIComponent(token)}`
+  );
+
+  if (edgeCache) {
+    try {
+      const cached = await edgeCache.match(cacheKey);
+      if (cached) {
+        const parsed: unknown = await cached.json();
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          'title' in parsed &&
+          'description' in parsed &&
+          'themeColor' in parsed &&
+          'siteName' in parsed
+        ) {
+          return parsed as CachedPreviewMeta;
+        }
+      }
+    } catch {}
+  }
+
+  let controller: AbortController | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    controller = new AbortController();
+    timeoutId = setTimeout(() => controller?.abort(), 2200);
+
+    const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_debt_for_acceptance`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseAnonKey,
+        Authorization: `Bearer ${supabaseAnonKey}`,
+      },
+      body: JSON.stringify({ p_debt_id: debtId, p_share_token: token }),
+      signal: controller.signal,
+    });
+
+    if (timeoutId) clearTimeout(timeoutId);
+
+    if (!rpcRes.ok) {
+      return fallbackTimeoutMeta;
+    }
+
+    const rows: unknown = await rpcRes.json();
+    const debt: EdgeDebt | null =
+      Array.isArray(rows) && rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null
+        ? (rows[0] as EdgeDebt)
+        : null;
+
+    let result: CachedPreviewMeta;
+    if (!debt) {
+      result = {
+        title: '🔒 Shared Link Unavailable — DebtSync',
+        description: 'This shared transaction record does not exist, was disabled, or the link token has rotated.',
+        themeColor: '#64748b',
+        siteName: 'DebtSync • Peer-to-Peer Ledger',
+      };
+    } else {
+      const shareMeta = parseTagJson<{
+        globalEnabled?: boolean;
+        globalToken?: string | null;
+        snapshot?: { payments?: EdgePayment[] };
+      }>(debt.notes, '[SHARE:');
+
+      const isGlobalValid = Boolean(
+        debt.status !== 'declined' &&
+          shareMeta?.globalEnabled === true &&
+          (!shareMeta.globalToken || shareMeta.globalToken === token)
+      );
+
+      if (!isGlobalValid) {
+        const isRotatedOrExpired = Boolean(token && shareMeta?.globalToken && shareMeta.globalToken !== token);
+        result = {
+          title: isRotatedOrExpired
+            ? '🔒 Public Link Expired or Rotated — DebtSync'
+            : '🔒 Public Link Disabled — DebtSync',
+          description: isRotatedOrExpired
+            ? 'This public link contains an expired or previously rotated token. Participating members can log in on DebtSync to view the active agreement.'
+            : 'Global public sharing is turned off for this transaction. Only participating members can view it.',
+          themeColor: '#64748b',
+          siteName: 'DebtSync • Access Restricted',
+        };
+      } else {
+        const nativeSplit: SplitMeta | null =
+          debt.split_details && typeof debt.split_details === 'object'
+            ? debt.split_details
+            : typeof debt.split_details === 'string'
+            ? (() => {
+                try {
+                  const parsed: unknown = JSON.parse(debt.split_details);
+                  return parsed && typeof parsed === 'object' ? (parsed as SplitMeta) : null;
+                } catch {
+                  return null;
+                }
+              })()
+            : null;
+        const splitMeta =
+          nativeSplit ||
+          parseTagJson<SplitMeta>(debt.notes, '[SPLIT:');
+
+        const snapshotPayments = Array.isArray(shareMeta?.snapshot?.payments)
+          ? shareMeta.snapshot!.payments!
+          : [];
+
+        const calc = computeSnapshotBalance(debt, snapshotPayments);
+        const currency = debt.currency || 'inr';
+        const formattedPrincipal = formatCurrencyEdge(calc.principal, currency);
+        const formattedBalance = formatCurrencyEdge(calc.currentBalance, currency);
+
+        const lenderDisplay =
+          debt.lender_id === SYSTEM_PURGED_USER_ID
+            ? 'Purged Account'
+            : formatSafeDisplayName(debt.lender_name, debt.lender_email);
+        const borrowerDisplay =
+          debt.borrower_id === SYSTEM_PURGED_USER_ID
+            ? 'Purged Account'
+            : formatSafeDisplayName(debt.borrower_name, debt.borrower_email);
+
+        const splitPrefix = splitMeta?.title ? `[Split: ${splitMeta.title}] ` : '';
+        const interestTag =
+          debt.interest_type && debt.interest_type !== 'none' && Number(debt.interest_rate) > 0
+            ? ` • ${debt.interest_rate}% ${debt.interest_type}`
+            : '';
+        const paidTag =
+          calc.totalPaid > 0
+            ? ` • Paid: ${formatCurrencyEdge(calc.totalPaid, currency)}`
+            : '';
+
+        if (calc.isPurged) {
+          result = {
+            title: `${formattedPrincipal} • 🛡️ Purged by Admin — DebtSync`,
+            description: `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • (Transaction purged by admin) • Support: support@satya-nayak.dev`,
+            themeColor: '#ef4444',
+            siteName: 'DebtSync • Purged Ledger Record',
+          };
+        } else if (debt.status === 'settled' || calc.currentBalance <= 0) {
+          result = {
+            title: `${formattedPrincipal} • 🟢 Settled — DebtSync`,
+            description: `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Balance: ${formatCurrencyEdge(0, currency)} (Fully Settled) • Verified Read-Only Ledger`,
+            themeColor: '#10b981',
+            siteName: 'DebtSync • Settled Agreement',
+          };
+        } else if (debt.status === 'pending') {
+          result = {
+            title: `${formattedPrincipal} • ⏳ Pending Acceptance — DebtSync`,
+            description: `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Principal: ${formattedPrincipal}${interestTag} • Awaiting Counterparty Acceptance`,
+            themeColor: '#f59e0b',
+            siteName: 'DebtSync • Pending Agreement',
+          };
+        } else {
+          const amountHeadline =
+            Math.abs(calc.currentBalance - calc.principal) >= 0.01
+              ? `${formattedBalance} Due (of ${formattedPrincipal})`
+              : formattedPrincipal;
+          result = {
+            title: `${amountHeadline} • ⚡ Active — DebtSync`,
+            description: `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Remaining: ${formattedBalance}${paidTag}${interestTag} • Public Read-Only Ledger`,
+            themeColor: '#6366f1',
+            siteName: 'DebtSync • Active Agreement',
+          };
+        }
+      }
+    }
+
+    if (edgeCache) {
+      try {
+        await edgeCache.put(
+          cacheKey,
+          new Response(JSON.stringify(result), {
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': `public, max-age=${EDGE_PREVIEW_CACHE_TTL_SEC}`,
+            },
+          })
+        );
+      } catch {}
+    }
+
+    return result;
+  } catch {
+    if (timeoutId) clearTimeout(timeoutId);
+    return fallbackTimeoutMeta;
+  }
+}
+
 export const onRequest = async (context: {
   request: Request;
   env: Env;
@@ -327,6 +590,7 @@ export const onRequest = async (context: {
 
   try {
     const url = new URL(request.url);
+    const isCrawler = CRAWLER_UA_RE.test(request.headers.get('user-agent') || '');
 
     // Extract debtId with support for standard query params, amp-escaped params, and aliases
     let debtId = (
@@ -397,8 +661,8 @@ export const onRequest = async (context: {
       }
     }
 
-    // If debtId was omitted but a public token is provided, lookup the debt by globalToken
-    if (!debtId && token) {
+    // If debtId was omitted but a public token is provided, lookup the debt by globalToken for crawlers only
+    if (!debtId && token && isCrawler && request.method === 'GET') {
       try {
         const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.trim() || DEFAULT_PUBLIC_SUPABASE_URL;
         const supabaseAnonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || DEFAULT_PUBLIC_SUPABASE_ANON_KEY;
@@ -442,19 +706,44 @@ export const onRequest = async (context: {
 
     const ogImageUrl = `${url.origin}/screenshots/dashboard-desktop.png`;
 
-    // Fetch the underlying static /share.html asset from Cloudflare Pages ASSETS
+    // Handle HEAD cleanly without running HTML rewriting or blocking RPC
+    if (request.method === 'HEAD') {
+      let headRes: Response;
+      try {
+        headRes = await fetchShareAsset(url, request, env, context.next);
+      } catch {
+        return context.next();
+      }
+      const headContentType = headRes.headers.get('content-type') || '';
+      if (!headContentType.includes('text/html')) {
+        return headRes;
+      }
+      return new Response(null, {
+        status: headRes.status || 200,
+        headers: buildSecurityHeaders(headRes.headers),
+      });
+    }
+
+    const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.trim() || DEFAULT_PUBLIC_SUPABASE_URL;
+    const supabaseAnonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || DEFAULT_PUBLIC_SUPABASE_ANON_KEY;
+    const shouldFetchPreview = Boolean(
+      isCrawler && debtId && token && mode !== 'participants' && supabaseUrl && supabaseAnonKey
+    );
+
+    // Fetch static /share.html asset (1 attempt, fallback to request only if non-200)
+    // concurrently with the crawler-only Supabase RPC when applicable.
     let baseResponse: Response;
+    let previewMetaPromise: Promise<CachedPreviewMeta> | null = null;
     try {
-      if (env.ASSETS) {
-        baseResponse = await env.ASSETS.fetch(new Request(`${url.origin}/share.html${url.search}`));
-        if (!baseResponse.ok) {
-          baseResponse = await env.ASSETS.fetch(new Request(`${url.origin}/share.html`));
-        }
-        if (!baseResponse.ok) {
-          baseResponse = await env.ASSETS.fetch(request);
-        }
+      if (shouldFetchPreview) {
+        previewMetaPromise = fetchCrawlerPreviewMeta(url, debtId, token, supabaseUrl, supabaseAnonKey);
+        const [assetResponse] = await Promise.all([
+          fetchShareAsset(url, request, env, context.next),
+          previewMetaPromise,
+        ]);
+        baseResponse = assetResponse;
       } else {
-        baseResponse = await context.next();
+        baseResponse = await fetchShareAsset(url, request, env, context.next);
       }
     } catch {
       return context.next();
@@ -467,7 +756,7 @@ export const onRequest = async (context: {
 
     const rawHtml = await baseResponse.text();
 
-    // Default preview (when no ID is provided)
+    // Default preview (when no ID is provided or non-crawler request)
     let previewTitle = 'Shared Transaction Ledger — DebtSync';
     let previewDescription =
       'Peer-to-peer ledger record with verified repayment tracking and cryptographic audit history.';
@@ -484,143 +773,12 @@ export const onRequest = async (context: {
         : 'Peer-to-peer ledger record with verified repayment tracking and cryptographic audit history.';
       themeColor = '#6366f1';
       siteName = debtId ? 'DebtSync • Participants-Only Ledger' : siteName;
-    } else if (debtId && token) {
-      const supabaseUrl = env.NEXT_PUBLIC_SUPABASE_URL?.trim() || DEFAULT_PUBLIC_SUPABASE_URL;
-      const supabaseAnonKey = env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || DEFAULT_PUBLIC_SUPABASE_ANON_KEY;
-
-      if (supabaseUrl && supabaseAnonKey) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2200);
-
-        const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_debt_for_acceptance`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            apikey: supabaseAnonKey,
-            Authorization: `Bearer ${supabaseAnonKey}`,
-          },
-          body: JSON.stringify({ p_debt_id: debtId, p_share_token: token }),
-          signal: controller.signal,
-        });
-
-        clearTimeout(timeoutId);
-
-        if (rpcRes.ok) {
-          const rows: unknown = await rpcRes.json();
-          const debt: EdgeDebt | null =
-            Array.isArray(rows) && rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null
-              ? (rows[0] as EdgeDebt)
-              : null;
-
-          if (!debt) {
-            previewTitle = '🔒 Shared Link Unavailable — DebtSync';
-            previewDescription = 'This shared transaction record does not exist, was disabled, or the link token has rotated.';
-            themeColor = '#64748b';
-          } else {
-            const shareMeta = parseTagJson<{
-              globalEnabled?: boolean;
-              globalToken?: string | null;
-              snapshot?: { payments?: EdgePayment[] };
-            }>(debt.notes, '[SHARE:');
-
-            const isGlobalValid = Boolean(
-              debt.status !== 'declined' &&
-                shareMeta?.globalEnabled === true &&
-                (!shareMeta.globalToken || shareMeta.globalToken === token)
-            );
-
-            if (!isGlobalValid) {
-              const isRotatedOrExpired = Boolean(token && shareMeta?.globalToken && shareMeta.globalToken !== token);
-              previewTitle = isRotatedOrExpired
-                ? '🔒 Public Link Expired or Rotated — DebtSync'
-                : '🔒 Public Link Disabled — DebtSync';
-              previewDescription = isRotatedOrExpired
-                ? 'This public link contains an expired or previously rotated token. Participating members can log in on DebtSync to view the active agreement.'
-                : 'Global public sharing is turned off for this transaction. Only participating members can view it.';
-              themeColor = '#64748b';
-              siteName = 'DebtSync • Access Restricted';
-            } else {
-              const nativeSplit: SplitMeta | null =
-                debt.split_details && typeof debt.split_details === 'object'
-                  ? debt.split_details
-                  : typeof debt.split_details === 'string'
-                  ? (() => {
-                      try {
-                        const parsed: unknown = JSON.parse(debt.split_details);
-                        return parsed && typeof parsed === 'object' ? (parsed as SplitMeta) : null;
-                      } catch {
-                        return null;
-                      }
-                    })()
-                  : null;
-              const splitMeta =
-                nativeSplit ||
-                parseTagJson<SplitMeta>(debt.notes, '[SPLIT:');
-
-              const snapshotPayments = Array.isArray(shareMeta?.snapshot?.payments)
-                ? shareMeta.snapshot!.payments!
-                : [];
-
-              const calc = computeSnapshotBalance(debt, snapshotPayments);
-              const currency = debt.currency || 'inr';
-              const formattedPrincipal = formatCurrencyEdge(calc.principal, currency);
-              const formattedBalance = formatCurrencyEdge(calc.currentBalance, currency);
-
-              const lenderDisplay =
-                debt.lender_id === SYSTEM_PURGED_USER_ID
-                  ? 'Purged Account'
-                  : formatSafeDisplayName(debt.lender_name, debt.lender_email);
-              const borrowerDisplay =
-                debt.borrower_id === SYSTEM_PURGED_USER_ID
-                  ? 'Purged Account'
-                  : formatSafeDisplayName(debt.borrower_name, debt.borrower_email);
-
-              const splitPrefix = splitMeta?.title ? `[Split: ${splitMeta.title}] ` : '';
-              const interestTag =
-                debt.interest_type && debt.interest_type !== 'none' && Number(debt.interest_rate) > 0
-                  ? ` • ${debt.interest_rate}% ${debt.interest_type}`
-                  : '';
-              const paidTag =
-                calc.totalPaid > 0
-                  ? ` • Paid: ${formatCurrencyEdge(calc.totalPaid, currency)}`
-                  : '';
-
-              if (calc.isPurged) {
-                previewTitle = `${formattedPrincipal} • 🛡️ Purged by Admin — DebtSync`;
-                previewDescription = `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • (Transaction purged by admin) • Support: support@satya-nayak.dev`;
-                themeColor = '#ef4444';
-                siteName = 'DebtSync • Purged Ledger Record';
-              } else if (debt.status === 'settled' || calc.currentBalance <= 0) {
-                previewTitle = `${formattedPrincipal} • 🟢 Settled — DebtSync`;
-                previewDescription = `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Balance: ${formatCurrencyEdge(0, currency)} (Fully Settled) • Verified Read-Only Ledger`;
-                themeColor = '#10b981';
-                siteName = 'DebtSync • Settled Agreement';
-              } else if (debt.status === 'pending') {
-                previewTitle = `${formattedPrincipal} • ⏳ Pending Acceptance — DebtSync`;
-                previewDescription = `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Principal: ${formattedPrincipal}${interestTag} • Awaiting Counterparty Acceptance`;
-                themeColor = '#f59e0b';
-                siteName = 'DebtSync • Pending Agreement';
-              } else {
-                const amountHeadline =
-                  Math.abs(calc.currentBalance - calc.principal) >= 0.01
-                    ? `${formattedBalance} Due (of ${formattedPrincipal})`
-                    : formattedPrincipal;
-                previewTitle = `${amountHeadline} • ⚡ Active — DebtSync`;
-                previewDescription = `${splitPrefix}${lenderDisplay} → ${borrowerDisplay} • Remaining: ${formattedBalance}${paidTag}${interestTag} • Public Read-Only Ledger`;
-                themeColor = '#6366f1';
-                siteName = 'DebtSync • Active Agreement';
-              }
-            }
-          }
-        }
-      } catch {
-        // Fallback gracefully if edge fetch times out
-        previewTitle = 'Shared Transaction Summary — DebtSync';
-        previewDescription =
-          'Open this link to view the live debt amount, settlement status, and verified audit trail on DebtSync.';
-      }
-      }
+    } else if (previewMetaPromise) {
+      const resolvedMeta = await previewMetaPromise;
+      previewTitle = resolvedMeta.title;
+      previewDescription = resolvedMeta.description;
+      themeColor = resolvedMeta.themeColor;
+      siteName = resolvedMeta.siteName;
     }
 
     const queryParts: string[] = [];
@@ -640,23 +798,9 @@ export const onRequest = async (context: {
       siteName,
     });
 
-    const headers = new Headers();
-    // Copy safe headers from baseResponse avoiding immutable header errors
-    for (const [key, value] of baseResponse.headers.entries()) {
-      const k = key.toLowerCase();
-      if (k !== 'content-encoding' && k !== 'content-length' && k !== 'etag' && k !== 'location') {
-        headers.set(key, value);
-      }
-    }
-    headers.set('Content-Type', 'text/html; charset=utf-8');
-    headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
-    headers.set('X-Frame-Options', 'DENY');
-    headers.set('Content-Security-Policy', "frame-ancestors 'none'");
-    headers.set('X-Content-Type-Options', 'nosniff');
-    headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
-    headers.set('X-Robots-Tag', 'noindex, nofollow');
+    const headers = buildSecurityHeaders(baseResponse.headers);
 
-    return new Response(request.method === 'HEAD' ? null : enrichedHtml, {
+    return new Response(enrichedHtml, {
       status: 200,
       headers,
     });

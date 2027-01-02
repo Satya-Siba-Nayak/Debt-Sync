@@ -75,13 +75,12 @@ export function generateUPILink(
   return `upi://pay?${parts.join('&')}`;
 }
 
-import QRCode from 'qrcode';
-
 /**
  * Generate a QR code as a data URL (PNG) for the given UPI link.
  */
 export async function generateUPIQRCodeDataURL(upiLink: string, size: number = 240): Promise<string> {
   try {
+    const { default: QRCode } = await import('qrcode');
     return await QRCode.toDataURL(upiLink, {
       width: size,
       margin: 1.5,

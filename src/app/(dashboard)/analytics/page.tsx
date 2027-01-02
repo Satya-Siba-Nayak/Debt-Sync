@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment } from '@/lib/types/database';
 import {
   calculateDebtBalance,
+  groupPaymentsByDebt,
   isDebtPurgedByAdmin,
   isVerifiedEffectivePayment,
   round2,
@@ -13,9 +15,14 @@ import {
 } from '@/lib/utils/interest';
 import { formatCurrency, formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { getDueDateInfo } from '@/lib/utils/due-date';
-import { CashflowChart } from '@/components/dashboard/CashflowChart';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
-import { getLedgerCache, setLedgerCache } from '@/lib/stores/ledger-store';
+import {
+  ensureRealtimeManager,
+  fetchLedgerShared,
+  fetchUserSettingsShared,
+  getMemoryLedgerCache,
+  hydrateLedgerFromSession,
+} from '@/lib/stores/ledger-store';
 import { SkeletonBalanceCards } from '@/components/ui/Skeleton';
 import {
   calculateTrustScore,
@@ -28,6 +35,16 @@ import { exportUserDataToCSV } from '@/lib/utils/export-csv';
 import { useToast } from '@/components/ui/ToastProvider';
 import { triggerHaptic } from '@/lib/utils/haptics';
 import { acquireScrollLock, releaseScrollLock } from '@/lib/utils/scroll-lock';
+
+const CashflowChart = dynamic(
+  () => import('@/components/dashboard/CashflowChart').then((m) => m.CashflowChart),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 shadow-sm h-[340px] animate-pulse" />
+    ),
+  }
+);
 
 /**
  * Parses a YYYY-MM-DD (or ISO timestamp) into a local calendar midnight Date
@@ -47,18 +64,16 @@ function parseLocalCalendarDate(dateStr: string): Date | null {
 export default function AnalyticsPage() {
   const supabase = useMemo(() => createClient(), []);
   const { toast } = useToast();
-  const [nowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(0);
 
-  const initialCache = getLedgerCache();
+  const [initialCache] = useState(() => getMemoryLedgerCache());
   const [loading, setLoading] = useState(!initialCache);
   const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
   const [currentUserId, setCurrentUserId] = useState<string | null>(initialCache?.userId || null);
   const [debts, setDebts] = useState<Debt[]>(initialCache?.debts || []);
   const [payments, setPayments] = useState<Payment[]>(initialCache?.payments || []);
   const [userFlags, setUserFlags] = useState<{ isIsolated?: boolean; isVerified?: boolean }>({});
-  const [serverTrustBreakdown, setServerTrustBreakdown] = useState<TrustScoreBreakdown | null>(
-    () => getCachedServerTrustScore(initialCache?.userId)
-  );
+  const [serverTrustBreakdown, setServerTrustBreakdown] = useState<TrustScoreBreakdown | null>(null);
   const [showTrustDetails, setShowTrustDetails] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
@@ -94,106 +109,94 @@ export default function AnalyticsPage() {
     };
   }, [isMoreMenuOpen]);
 
-  const fetchAnalyticsData = useCallback(async () => {
-    try {
-      const user = await getCurrentUserFast(supabase);
-      if (!user) return;
-      setCurrentUserId(user.id);
+  const fetchAnalyticsData = useCallback(
+    async (options?: { maxAgeMs?: number }) => {
+      try {
+        const user = await getCurrentUserFast(supabase);
+        if (!user) return;
+        setCurrentUserId(user.id);
+        ensureRealtimeManager(supabase, user.id);
 
-      const [settingsRes, profileRes, debtRowsRes] = await Promise.all([
-        supabase
-          .from('user_settings')
-          .select('default_currency')
-          .eq('user_id', user.id)
-          .single(),
-        supabase
-          .from('profiles')
-          .select('is_isolated, is_verified')
-          .eq('id', user.id)
-          .maybeSingle(),
-        supabase
-          .from('debts')
-          .select(`
-            *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, avatar_url, is_purged),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, avatar_url, is_purged)
-          `)
-          .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`),
-      ]);
+        const sharedOpts = options?.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : undefined;
 
-      const activeCurrency = (settingsRes.data?.default_currency || 'inr').toLowerCase();
-      setCurrency(activeCurrency);
+        // Run trust score RPC in parallel with shared ledger, settings, and profile flags
+        const [settingsData, profileRes, ledgerData, srvTrust] = await Promise.all([
+          fetchUserSettingsShared(supabase, user.id, sharedOpts).catch(() => ({
+            default_currency: 'inr',
+          })),
+          supabase.from('profiles').select('is_isolated, is_verified').eq('id', user.id).maybeSingle(),
+          fetchLedgerShared(supabase, user.id, sharedOpts),
+          fetchServerTrustScore(supabase, user.id).catch(() => null),
+        ]);
 
-      const flags = {
-        isIsolated: Boolean(profileRes.data?.is_isolated),
-        isVerified: Boolean(profileRes.data?.is_verified),
-      };
-      setUserFlags(flags);
+        const activeCurrency = (settingsData?.default_currency || ledgerData.currency || 'inr').toLowerCase();
+        setCurrency(activeCurrency);
 
-      const allDebts: Debt[] = (debtRowsRes.data as Debt[] | null) || [];
-      const debtIds = allDebts.map((d) => d.id);
-      let allPayments: Payment[] = [];
+        const flags = {
+          isIsolated: Boolean(profileRes.data?.is_isolated),
+          isVerified: Boolean(profileRes.data?.is_verified),
+        };
+        setUserFlags(flags);
 
-      if (debtIds.length > 0) {
-        const { data: paymentRows } = await supabase
-          .from('payments')
-          .select('*')
-          .in('debt_id', debtIds);
-        allPayments = (paymentRows as Payment[] | null) || [];
+        const allDebts: Debt[] = ledgerData.debts;
+        const allPayments: Payment[] = ledgerData.payments;
+        setDebts(allDebts);
+        setPayments(allPayments);
+
+        const hasConfirmedDebt = allDebts.some(
+          (d) => d.status === 'active' || d.status === 'settled' || d.status === 'disputed'
+        );
+        if (srvTrust && (srvTrust.isCalibrated || srvTrust.score !== -1 || !hasConfirmedDebt)) {
+          setServerTrustBreakdown(srvTrust);
+        } else {
+          setServerTrustBreakdown(calculateTrustScore(allDebts, allPayments, user.id, flags));
+        }
+      } catch (err) {
+        console.error('Error loading analytics:', err);
+      } finally {
+        setLoading(false);
       }
-
-      setDebts(allDebts);
-      setPayments(allPayments);
-
-      setLedgerCache({
-        userId: user.id,
-        debts: allDebts,
-        payments: allPayments,
-        currency: activeCurrency,
-        timestamp: Date.now(),
-      });
-
-      const srvTrust = await fetchServerTrustScore(
-        supabase,
-        user.id,
-        allDebts,
-        allPayments,
-        flags
-      );
-      setServerTrustBreakdown(srvTrust);
-    } catch (err) {
-      console.error('Error loading analytics:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [supabase]);
+    },
+    [supabase]
+  );
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
+      setNowMs(Date.now());
+      if (!initialCache) {
+        const hydrated = hydrateLedgerFromSession();
+        if (hydrated) {
+          setCurrentUserId(hydrated.userId);
+          setCurrency(hydrated.currency);
+          setDebts(hydrated.debts);
+          setPayments(hydrated.payments);
+          setLoading(false);
+          const cachedTrust = getCachedServerTrustScore(hydrated.userId);
+          if (cachedTrust) setServerTrustBreakdown(cachedTrust);
+        }
+      } else {
+        const cachedTrust = getCachedServerTrustScore(initialCache.userId);
+        if (cachedTrust) setServerTrustBreakdown(cachedTrust);
+      }
       void fetchAnalyticsData();
     }, 0);
 
     const handleRefresh = () => {
+      void fetchAnalyticsData({ maxAgeMs: 0 });
+    };
+    const handleRtLedger = () => {
       void fetchAnalyticsData();
     };
-    window.addEventListener('debtsync:refresh', handleRefresh);
 
-    const channel = supabase
-      .channel('analytics-realtime-updates')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        void fetchAnalyticsData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        void fetchAnalyticsData();
-      })
-      .subscribe();
+    window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_ledger', handleRtLedger);
 
     return () => {
       clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      void supabase.removeChannel(channel);
+      window.removeEventListener('debtsync:rt_ledger', handleRtLedger);
     };
-  }, [fetchAnalyticsData, supabase]);
+  }, [fetchAnalyticsData, initialCache]);
 
   const handleExportCSV = async () => {
     if (!currentUserId || exportingCsv) return;
@@ -208,11 +211,16 @@ export default function AnalyticsPage() {
     }
   };
 
-  // Core analytics computations aligned strictly with /dash:
+  const paymentsByDebt = useMemo(() => groupPaymentsByDebt(payments), [payments]);
+
+  // Core analytics computations collapsed into a SINGLE O(D + P) pass aligned strictly with /dash:
   // - Includes 'active' and 'disputed' in active totals
   // - Excludes 'pending', 'declined', and 'purged' from interest, volume, and counterparty stats
   const analytics = useMemo(() => {
     const primaryCode = (currency || 'inr').toLowerCase();
+    const emptyPayments: Payment[] = [];
+    const hasClientClock = nowMs > 0;
+    const asOfMs = hasClientClock ? nowMs : 0;
 
     const lentByCurr: Record<string, number> = {};
     const owedByCurr: Record<string, number> = {};
@@ -232,6 +240,23 @@ export default function AnalyticsPage() {
     let pendingCount = 0;
     let lifetimeLentPrincipal = 0;
     let lifetimeBorrowedPrincipal = 0;
+    let undatedLentTotal = 0;
+    let undatedOwedTotal = 0;
+
+    const ageBuckets: Record<string, { amount: number; count: number }> = {
+      '0-30d': { amount: 0, count: 0 },
+      '31-60d': { amount: 0, count: 0 },
+      '61-90d': { amount: 0, count: 0 },
+      '91-120d': { amount: 0, count: 0 },
+      '>120d': { amount: 0, count: 0 },
+    };
+
+    const datedActivePrimary: Array<{
+      isLender: boolean;
+      balance: number;
+      due: Date;
+      isOverdue: boolean;
+    }> = [];
 
     const counterpartyMap = new Map<
       string,
@@ -250,7 +275,9 @@ export default function AnalyticsPage() {
 
     const confirmedDebtIds = new Set<string>();
 
-    for (const d of debts) {
+    // Single pass computing each debt's balance ONCE and populating KPI, Age Distribution, Undated, and Forecast inputs
+    for (let i = 0; i < debts.length; i++) {
+      const d = debts[i];
       if (d.status === 'declined' || d.status === 'purged' || isDebtPurgedByAdmin(d)) {
         continue;
       }
@@ -264,8 +291,16 @@ export default function AnalyticsPage() {
       const isActiveOrDisputed = d.status === 'active' || d.status === 'disputed';
       if (isSettled) settledDebtsCount += 1;
 
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const calc = calculateDebtBalance(d, debtPayments);
+      const debtPayments = paymentsByDebt.get(d.id) ?? emptyPayments;
+      const calc = hasClientClock
+        ? calculateDebtBalance(d, debtPayments, asOfMs)
+        : {
+            principal: round2(Number(d.principal) || 0),
+            totalAccruedInterest: 0,
+            rawAccruedInterest: 0,
+            totalPaid: 0,
+            currentBalance: 0,
+          };
       const isLender = d.lender_id === currentUserId;
       const code = (d.currency || primaryCode).toLowerCase();
 
@@ -279,7 +314,6 @@ export default function AnalyticsPage() {
         }
       }
 
-      // Primary-currency detailed metrics
       if (code === primaryCode) {
         if (isLender) {
           lifetimeLentPrincipal += Number(d.principal) || 0;
@@ -301,6 +335,38 @@ export default function AnalyticsPage() {
 
         if (d.interest_type === 'simple') simpleInterestTotal += calc.totalAccruedInterest;
         if (d.interest_type === 'compound') compoundInterestTotal += calc.totalAccruedInterest;
+
+        if (hasClientClock && isActiveOrDisputed && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+          const days = Math.floor((asOfMs - Date.parse(d.created_at)) / (1000 * 60 * 60 * 24));
+          const key =
+            days <= 30
+              ? '0-30d'
+              : days <= 60
+              ? '31-60d'
+              : days <= 90
+              ? '61-90d'
+              : days <= 120
+              ? '91-120d'
+              : '>120d';
+          ageBuckets[key].amount = round2(ageBuckets[key].amount + calc.currentBalance);
+          ageBuckets[key].count += 1;
+
+          if (!d.due_date) {
+            if (isLender) undatedLentTotal += calc.currentBalance;
+            else undatedOwedTotal += calc.currentBalance;
+          } else {
+            const due = parseLocalCalendarDate(d.due_date);
+            if (due) {
+              const dueInfo = getDueDateInfo(d.due_date, d.status);
+              datedActivePrimary.push({
+                isLender,
+                balance: calc.currentBalance,
+                due,
+                isOverdue: Boolean(dueInfo?.isOverdue),
+              });
+            }
+          }
+        }
 
         const otherParty = isLender ? d.borrower : d.lender;
         const cpId = otherParty?.id || (isLender ? d.borrower_id : d.lender_id) || d.id;
@@ -377,7 +443,8 @@ export default function AnalyticsPage() {
       other_upi: { label: 'BHIM & Bank UPI', count: 0, volume: 0 },
     };
 
-    for (const p of payments) {
+    for (let i = 0; i < payments.length; i++) {
+      const p = payments[i];
       if (!isVerifiedEffectivePayment(p) || !confirmedDebtIds.has(p.debt_id)) continue;
       const mode = (p.payment_method || 'other').toLowerCase();
       const amount = Number(p.amount) || 0;
@@ -425,129 +492,63 @@ export default function AnalyticsPage() {
       }
     }
 
-    // Debt Age Distribution (active + disputed in primary currency)
-    const ageBuckets: Record<string, { amount: number; count: number }> = {
-      '0-30d': { amount: 0, count: 0 },
-      '31-60d': { amount: 0, count: 0 },
-      '61-90d': { amount: 0, count: 0 },
-      '91-120d': { amount: 0, count: 0 },
-      '>120d': { amount: 0, count: 0 },
-    };
-    for (const d of debts) {
-      if ((d.status !== 'active' && d.status !== 'disputed') || isDebtPurgedByAdmin(d)) continue;
-      if ((d.currency || primaryCode).toLowerCase() !== primaryCode) continue;
-      const debtPayments = payments.filter((p) => p.debt_id === d.id);
-      const remBal = calculateDebtBalance(d, debtPayments).currentBalance;
-      if (remBal <= SETTLEMENT_TOLERANCE) continue;
-      const days = Math.floor((nowMs - new Date(d.created_at).getTime()) / (1000 * 60 * 60 * 24));
-      const key =
-        days <= 30
-          ? '0-30d'
-          : days <= 60
-          ? '31-60d'
-          : days <= 90
-          ? '61-90d'
-          : days <= 120
-          ? '91-120d'
-          : '>120d';
-      ageBuckets[key].amount = round2(ageBuckets[key].amount + remBal);
-      ageBuckets[key].count += 1;
-    }
-
     const bucketAmounts = Object.values(ageBuckets).map((b) => b.amount);
     const totalAgeExposure = round2(bucketAmounts.reduce((s, v) => s + v, 0));
     const maxBucketVal = Math.max(...bucketAmounts, 1);
 
-    // 6-Month Maturity & Liquidity Forecast using local YYYY-MM-DD calendar parsing
+    // 6-Month Maturity & Liquidity Forecast reusing precomputed balances (no nested calculateDebtBalance!)
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const nowDate = new Date();
-    const undatedLentTotal = debts
-      .filter(
-        (d) =>
-          (d.status === 'active' || d.status === 'disputed') &&
-          d.lender_id === currentUserId &&
-          !d.due_date &&
-          !isDebtPurgedByAdmin(d) &&
-          (d.currency || primaryCode).toLowerCase() === primaryCode
-      )
-      .reduce((sum, d) => {
-        const p = payments.filter((pay) => pay.debt_id === d.id);
-        return sum + calculateDebtBalance(d, p).currentBalance;
-      }, 0);
-    const undatedOwedTotal = debts
-      .filter(
-        (d) =>
-          (d.status === 'active' || d.status === 'disputed') &&
-          d.borrower_id === currentUserId &&
-          !d.due_date &&
-          !isDebtPurgedByAdmin(d) &&
-          (d.currency || primaryCode).toLowerCase() === primaryCode
-      )
-      .reduce((sum, d) => {
-        const p = payments.filter((pay) => pay.debt_id === d.id);
-        return sum + calculateDebtBalance(d, p).currentBalance;
-      }, 0);
+    const liquidityForecast = hasClientClock
+      ? (() => {
+          const nowDate = new Date(asOfMs);
+          const projectedOpenInflow = undatedLentTotal > 0 ? undatedLentTotal / 6 : 0;
+          const projectedOpenOutflow = undatedOwedTotal > 0 ? undatedOwedTotal / 6 : 0;
 
-    const liquidityForecast = Array.from({ length: 6 }).map((_, idx) => {
-      const targetDate = new Date(nowDate.getFullYear(), nowDate.getMonth() + idx, 1);
-      const targetYear = targetDate.getFullYear();
-      const targetMonth = targetDate.getMonth();
-      const label = `${monthNames[targetMonth]} ${targetYear}`;
+          return Array.from({ length: 6 }).map((_, idx) => {
+            const targetDate = new Date(nowDate.getFullYear(), nowDate.getMonth() + idx, 1);
+            const targetYear = targetDate.getFullYear();
+            const targetMonth = targetDate.getMonth();
+            const label = `${monthNames[targetMonth]} ${targetYear}`;
+            const targetTime = targetDate.getTime();
 
-      let scheduledReceivable = 0;
-      let scheduledPayable = 0;
-      let dueCount = 0;
+            let scheduledReceivable = 0;
+            let scheduledPayable = 0;
+            let dueCount = 0;
 
-      for (const d of debts) {
-        if (
-          (d.status !== 'active' && d.status !== 'disputed') ||
-          !d.due_date ||
-          isDebtPurgedByAdmin(d) ||
-          (d.currency || primaryCode).toLowerCase() !== primaryCode
-        ) {
-          continue;
-        }
-        const due = parseLocalCalendarDate(d.due_date);
-        if (!due) continue;
+            for (let j = 0; j < datedActivePrimary.length; j++) {
+              const item = datedActivePrimary[j];
+              const isDueThisMonth =
+                item.due.getFullYear() === targetYear && item.due.getMonth() === targetMonth;
+              const isOverdueIntoCurrentMonth =
+                idx === 0 && (item.isOverdue || item.due.getTime() < targetTime);
 
-        const isDueThisMonth =
-          due.getFullYear() === targetYear && due.getMonth() === targetMonth;
-        const dueInfo = getDueDateInfo(d.due_date, d.status);
-        const isOverdueIntoCurrentMonth =
-          idx === 0 && (Boolean(dueInfo?.isOverdue) || due.getTime() < targetDate.getTime());
+              if (isDueThisMonth || isOverdueIntoCurrentMonth) {
+                dueCount += 1;
+                if (item.isLender) scheduledReceivable += item.balance;
+                else scheduledPayable += item.balance;
+              }
+            }
 
-        if (isDueThisMonth || isOverdueIntoCurrentMonth) {
-          const p = payments.filter((pay) => pay.debt_id === d.id);
-          const bal = calculateDebtBalance(d, p).currentBalance;
-          if (bal > SETTLEMENT_TOLERANCE) {
-            dueCount += 1;
-            if (d.lender_id === currentUserId) scheduledReceivable += bal;
-            else scheduledPayable += bal;
-          }
-        }
-      }
+            const totalExpectedInflow = round2(scheduledReceivable + projectedOpenInflow);
+            const totalExpectedOutflow = round2(scheduledPayable + projectedOpenOutflow);
+            const netFlow = round2(totalExpectedInflow - totalExpectedOutflow);
 
-      const projectedOpenInflow = undatedLentTotal > 0 ? undatedLentTotal / 6 : 0;
-      const projectedOpenOutflow = undatedOwedTotal > 0 ? undatedOwedTotal / 6 : 0;
-
-      const totalExpectedInflow = round2(scheduledReceivable + projectedOpenInflow);
-      const totalExpectedOutflow = round2(scheduledPayable + projectedOpenOutflow);
-      const netFlow = round2(totalExpectedInflow - totalExpectedOutflow);
-
-      return {
-        month: label,
-        inflow: totalExpectedInflow,
-        outflow: totalExpectedOutflow,
-        netFlow,
-        dueCount,
-        status:
-          dueCount > 0
-            ? `${dueCount} Scheduled`
-            : totalExpectedInflow > 0 || totalExpectedOutflow > 0
-            ? 'Projected'
-            : 'Clear',
-      };
-    });
+            return {
+              month: label,
+              inflow: totalExpectedInflow,
+              outflow: totalExpectedOutflow,
+              netFlow,
+              dueCount,
+              status:
+                dueCount > 0
+                  ? `${dueCount} Scheduled`
+                  : totalExpectedInflow > 0 || totalExpectedOutflow > 0
+                  ? 'Projected'
+                  : 'Clear',
+            };
+          });
+        })()
+      : [];
 
     return {
       totalLent,
@@ -577,7 +578,7 @@ export default function AnalyticsPage() {
       maxBucketVal,
       liquidityForecast,
     };
-  }, [debts, payments, currentUserId, currency, nowMs]);
+  }, [debts, payments, paymentsByDebt, currentUserId, currency, nowMs]);
 
   const trustBreakdown = useMemo(
     () =>
@@ -653,7 +654,7 @@ export default function AnalyticsPage() {
                   onClick={() => {
                     triggerHaptic('light');
                     setIsMoreMenuOpen(false);
-                    void fetchAnalyticsData();
+                    void fetchAnalyticsData({ maxAgeMs: 0 });
                     toast.info('Analytics refreshed.');
                   }}
                   className="w-full min-h-[44px] md:min-h-[38px] px-3 rounded-xl hover:bg-[var(--surface-container)] text-xs font-semibold text-[var(--on-surface)] flex items-center gap-2.5 transition-colors cursor-pointer active:scale-[0.98] native-tap"
@@ -936,7 +937,7 @@ export default function AnalyticsPage() {
             <div className="md:hidden min-w-0 flex-1 space-y-1">
               <div className="flex items-center gap-1.5">
                 <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">
-                  {isNewScore ? 'sparkle' : 'verified_user'}
+                  {isNewScore ? 'auto_awesome' : 'verified_user'}
                 </span>
                 <span className="text-xs uppercase tracking-wider font-bold text-[var(--on-surface)]">
                   Network Trust Score
@@ -956,7 +957,7 @@ export default function AnalyticsPage() {
               <div>
                 <div className="flex items-center gap-2">
                   <span className="material-symbols-outlined text-[18px] text-[var(--primary)]">
-                    {isNewScore ? 'sparkle' : 'verified_user'}
+                    {isNewScore ? 'auto_awesome' : 'verified_user'}
                   </span>
                   <h2 className="font-heading text-base font-bold text-[var(--on-surface)]">
                     Network Trust Score

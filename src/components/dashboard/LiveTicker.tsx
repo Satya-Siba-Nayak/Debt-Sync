@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { CURRENCY_SYMBOLS, formatCurrency } from '@/lib/utils/currency';
 
 interface LiveTickerProps {
@@ -11,7 +11,7 @@ interface LiveTickerProps {
   borrowingInterestTotal?: number;
 }
 
-export function LiveTicker({
+export const LiveTicker = React.memo(function LiveTicker({
   totalInterestAccrued,
   dailyRate = 0,
   currency = 'inr',
@@ -21,11 +21,15 @@ export function LiveTicker({
   const code = (currency || 'inr').toLowerCase();
   const currencySymbol = CURRENCY_SYMBOLS[code] || `${code.toUpperCase()} `;
   const numberLocale = code === 'inr' ? 'en-IN' : code === 'jpy' ? 'ja-JP' : code === 'krw' ? 'ko-KR' : 'en-US';
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(numberLocale), [numberLocale]);
 
   // Financial rule: Sub-cent fractional interest (< 0.01) is strictly 0 in base ledger calculation
   const sanitizedBase = totalInterestAccrued < 0.01 ? 0 : totalInterestAccrued;
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const wholeRef = useRef<HTMLSpanElement | null>(null);
   const fracRef = useRef<HTMLSpanElement | null>(null);
+  const prevWholeRef = useRef<number | null>(null);
+  const isInViewRef = useRef<boolean>(true);
   const animFrameRef = useRef<number | null>(null);
   const initialBaseRef = useRef<number>(sanitizedBase);
   const startTimeRef = useRef<number>(0);
@@ -38,15 +42,16 @@ export function LiveTicker({
     const whole = Math.floor(base);
     const frac = (base - whole).toFixed(4).substring(2);
 
-    if (wholeRef.current) {
-      wholeRef.current.textContent = whole.toLocaleString(numberLocale);
+    if (wholeRef.current && prevWholeRef.current !== whole) {
+      prevWholeRef.current = whole;
+      wholeRef.current.textContent = numberFormatter.format(whole);
     }
     if (fracRef.current) {
       fracRef.current.textContent = frac;
     }
-  }, [totalInterestAccrued, numberLocale]);
+  }, [totalInterestAccrued, numberFormatter]);
 
-  // Continuous micro-accrual ticker that pauses cleanly when the tab is hidden
+  // Continuous micro-accrual ticker that pauses cleanly when off-screen or tab is hidden
   useEffect(() => {
     if (dailyRate <= 0) {
       if (animFrameRef.current) {
@@ -67,16 +72,28 @@ export function LiveTicker({
       const whole = Math.floor(currentVal);
       const frac = (currentVal - whole).toFixed(4).substring(2);
 
-      if (wholeRef.current) {
-        wholeRef.current.textContent = whole.toLocaleString(numberLocale);
+      if (wholeRef.current && prevWholeRef.current !== whole) {
+        prevWholeRef.current = whole;
+        wholeRef.current.textContent = numberFormatter.format(whole);
       }
       if (fracRef.current) {
         fracRef.current.textContent = frac;
       }
     };
 
+    const stopLoop = () => {
+      if (animFrameRef.current) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+    };
+
     const tick = () => {
-      if (!isActive || (typeof document !== 'undefined' && document.hidden)) {
+      if (
+        !isActive ||
+        !isInViewRef.current ||
+        (typeof document !== 'undefined' && document.hidden)
+      ) {
         animFrameRef.current = null;
         return;
       }
@@ -88,43 +105,55 @@ export function LiveTicker({
       animFrameRef.current = requestAnimationFrame(tick);
     };
 
-    const handleVisibilityChange = () => {
-      if (typeof document === 'undefined') return;
-      if (document.hidden) {
-        if (animFrameRef.current) {
-          cancelAnimationFrame(animFrameRef.current);
-          animFrameRef.current = null;
-        }
-      } else if (isActive) {
+    const startOrStop = () => {
+      const canRun =
+        isActive &&
+        isInViewRef.current &&
+        (typeof document === 'undefined' || !document.hidden);
+      if (canRun) {
         renderFrame();
         if (!animFrameRef.current) {
           animFrameRef.current = requestAnimationFrame(tick);
         }
+      } else {
+        stopLoop();
       }
     };
 
-    if (typeof document === 'undefined' || !document.hidden) {
-      animFrameRef.current = requestAnimationFrame(tick);
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined' && containerRef.current) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          isInViewRef.current = entry.isIntersecting;
+          startOrStop();
+        },
+        { threshold: 0 }
+      );
+      observer.observe(containerRef.current);
     }
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('visibilitychange', startOrStop);
+    startOrStop();
 
     return () => {
       isActive = false;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-        animFrameRef.current = null;
-      }
+      document.removeEventListener('visibilitychange', startOrStop);
+      observer?.disconnect();
+      stopLoop();
     };
-  }, [dailyRate, numberLocale]);
+  }, [dailyRate, numberFormatter]);
 
-  const initialWhole = Math.floor(sanitizedBase).toLocaleString(numberLocale);
+  const initialWhole = numberFormatter.format(Math.floor(sanitizedBase));
   const initialFrac = (sanitizedBase - Math.floor(sanitizedBase)).toFixed(4).substring(2);
   const monthlyRate = dailyRate * 30.4375;
 
   return (
-    <div className="hero-accent-card rounded-2xl p-6 md:p-7 flex flex-col justify-between items-center relative overflow-hidden shadow-lg h-full min-h-[300px] lg:min-h-[360px]">
+    <div
+      ref={containerRef}
+      className="hero-accent-card rounded-2xl p-6 md:p-7 flex flex-col justify-between items-center relative overflow-hidden shadow-lg h-full min-h-[300px] lg:min-h-[360px]"
+    >
       {/* Subtle radial dot texture */}
       <div
         className="absolute inset-0 opacity-10 pointer-events-none"
@@ -225,4 +254,4 @@ export function LiveTicker({
       </div>
     </div>
   );
-}
+});

@@ -124,7 +124,7 @@ export async function uploadGroupReceiptImage(
     .from(BUCKET_NAME)
     .upload(path, compressed, {
       contentType: 'image/jpeg',
-      cacheControl: '3600',
+      cacheControl: '31536000',
       upsert: false,
     });
 

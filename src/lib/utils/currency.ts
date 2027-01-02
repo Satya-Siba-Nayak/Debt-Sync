@@ -38,10 +38,42 @@ function getApiUrls(baseCurrency: string): string[] {
 }
 
 const ratesCache: Record<string, { timestamp: number; rates: Record<string, number> }> = {};
+const inflightRates = new Map<string, Promise<Record<string, number>>>();
 const CACHE_TTL_MS = 60 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 5000;
+
+const numberFormatterCache = new Map<string, Intl.NumberFormat>();
+
+function getCachedNumberFormatter(locale: string, useDecimals: boolean): Intl.NumberFormat {
+  const key = `${locale}|${useDecimals ? '2' : '0'}`;
+  let formatter = numberFormatterCache.get(key);
+  if (!formatter) {
+    formatter = useDecimals
+      ? new Intl.NumberFormat(locale, {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })
+      : new Intl.NumberFormat(locale, {
+          maximumFractionDigits: 0,
+        });
+    numberFormatterCache.set(key, formatter);
+  }
+  return formatter;
+}
+
+async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
- * Fetches exchange rates for a given base currency with local caching.
+ * Fetches exchange rates for a given base currency with local caching,
+ * in-flight promise deduplication, and 5s fetch timeouts.
  */
 export async function fetchExchangeRates(baseCurrency: string = 'inr'): Promise<Record<string, number>> {
   const base = baseCurrency.toLowerCase();
@@ -63,52 +95,66 @@ export async function fetchExchangeRates(baseCurrency: string = 'inr'): Promise<
     } catch {}
   }
 
-  const urls = getApiUrls(base);
-  let data: Record<string, unknown> | null = null;
+  const existing = inflightRates.get(base);
+  if (existing) return existing;
 
-  for (const url of urls) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        data = await res.json();
-        break;
-      }
-    } catch {}
-  }
+  const request = (async () => {
+    const urls = getApiUrls(base);
+    let data: Record<string, unknown> | null = null;
 
-  if (data && typeof data[base] === 'object' && data[base] !== null) {
-    const rates = data[base] as Record<string, number>;
-    ratesCache[base] = { timestamp: Date.now(), rates };
-    if (typeof window !== 'undefined') {
+    for (const url of urls) {
       try {
-        localStorage.setItem(`rates_${base}`, JSON.stringify(ratesCache[base]));
+        const res = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
+        if (res.ok) {
+          data = await res.json();
+          break;
+        }
       } catch {}
     }
-    return rates;
-  }
 
-  // Approximate fallback rates anchored to INR
-  const inrFallback: Record<string, number> = {
-    inr: 1,
-    usd: 0.012,
-    eur: 0.011,
-    gbp: 0.0094,
-    jpy: 1.82,
-    krw: 16.4,
-    cad: 0.016,
-    aud: 0.018,
-    sgd: 0.016,
-    aed: 0.044,
-  };
+    if (data && typeof data[base] === 'object' && data[base] !== null) {
+      const rates = data[base] as Record<string, number>;
+      ratesCache[base] = { timestamp: Date.now(), rates };
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(`rates_${base}`, JSON.stringify(ratesCache[base]));
+        } catch {}
+      }
+      return rates;
+    }
 
-  if (base === 'inr') return inrFallback;
-  const baseFactor = inrFallback[base];
-  if (!baseFactor || baseFactor <= 0) return inrFallback;
-  const converted: Record<string, number> = {};
-  for (const [code, rate] of Object.entries(inrFallback)) {
-    converted[code] = rate / baseFactor;
+    // Approximate fallback rates anchored to INR
+    const inrFallback: Record<string, number> = {
+      inr: 1,
+      usd: 0.012,
+      eur: 0.011,
+      gbp: 0.0094,
+      jpy: 1.82,
+      krw: 16.4,
+      cad: 0.016,
+      aud: 0.018,
+      sgd: 0.016,
+      aed: 0.044,
+    };
+
+    if (base === 'inr') return inrFallback;
+    const baseFactor = inrFallback[base];
+    if (!baseFactor || baseFactor <= 0) return inrFallback;
+    const converted: Record<string, number> = {};
+    for (const [code, rate] of Object.entries(inrFallback)) {
+      converted[code] = rate / baseFactor;
+    }
+    return converted;
+  })();
+
+  inflightRates.set(base, request);
+  try {
+    return await request;
+  } finally {
+    if (inflightRates.get(base) === request) {
+      inflightRates.delete(base);
+    }
   }
-  return converted;
 }
 
 /**
@@ -156,14 +202,10 @@ export function formatCurrency(
   const locale =
     code === 'inr' ? 'en-IN' : code === 'jpy' ? 'ja-JP' : code === 'krw' ? 'ko-KR' : 'en-US';
 
+  const formatter = getCachedNumberFormatter(locale, useDecimals);
   const formattedNumber = useDecimals
-    ? absNum.toLocaleString(locale, {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      })
-    : Math.round(absNum).toLocaleString(locale, {
-        maximumFractionDigits: 0,
-      });
+    ? formatter.format(absNum)
+    : formatter.format(Math.round(absNum));
 
   const sign = isNegative ? '-' : '';
   return includeSymbol ? `${sign}${symbol}${formattedNumber}` : `${sign}${formattedNumber}`;

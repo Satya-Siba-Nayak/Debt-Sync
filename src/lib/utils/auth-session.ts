@@ -3,11 +3,12 @@
  */
 
 import type { SupabaseClient, User } from '@supabase/supabase-js';
-import { invalidateLedgerCache } from '@/lib/stores/ledger-store';
+import { invalidateLedgerCache, teardownRealtimeManager } from '@/lib/stores/ledger-store';
 import { clearTrustScoreCache } from '@/lib/utils/trust-score';
 import { clearCooldownCache } from '@/lib/utils/debt-cooldown';
 
 const PROFILE_CACHE_KEY = 'debtsync_cached_profile';
+const USER_CACHE_TTL_MS = 15_000;
 
 export interface CachedProfile {
   id: string;
@@ -18,26 +19,115 @@ export interface CachedProfile {
   is_admin?: boolean;
 }
 
+let cachedUserEntry: { user: User; timestamp: number } | null = null;
+let inflightUserPromise: Promise<User | null> | null = null;
+let userCacheGeneration = 0;
+let clearListenerAttached = false;
+let authListenerClient: SupabaseClient | null = null;
+let authListenerUnsubscribe: (() => void) | null = null;
+
+function clearCachedUserState(): void {
+  userCacheGeneration++;
+  cachedUserEntry = null;
+  inflightUserPromise = null;
+}
+
+function ensureUserCacheListeners(supabase?: SupabaseClient): void {
+  if (typeof window === 'undefined') return;
+
+  if (!clearListenerAttached) {
+    clearListenerAttached = true;
+    window.addEventListener('debtsync:clear_memory_caches', () => {
+      clearCachedUserState();
+    });
+  }
+
+  if (
+    supabase &&
+    authListenerClient !== supabase &&
+    typeof supabase.auth?.onAuthStateChange === 'function'
+  ) {
+    try {
+      authListenerUnsubscribe?.();
+    } catch {}
+    authListenerClient = supabase;
+    try {
+      const { data } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'INITIAL_SESSION') return;
+        if (event === 'SIGNED_OUT') {
+          clearCachedUserState();
+        } else if (
+          event === 'SIGNED_IN' ||
+          event === 'TOKEN_REFRESHED' ||
+          event === 'USER_UPDATED'
+        ) {
+          userCacheGeneration++;
+          inflightUserPromise = null;
+          cachedUserEntry = session?.user
+            ? { user: session.user, timestamp: Date.now() }
+            : null;
+        }
+      });
+      authListenerUnsubscribe = () => {
+        try {
+          data?.subscription?.unsubscribe?.();
+        } catch {}
+      };
+    } catch {}
+  }
+}
+
 /**
  * Resolves the authenticated user as fast as possible on page loads and reloads.
+ * Uses a 15s in-memory TTL cache (authenticated users only) and in-flight promise deduplication.
  */
 export async function getCurrentUserFast(supabase: SupabaseClient): Promise<User | null> {
-  try {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    if (session?.user) {
-      return session.user;
-    }
-  } catch {}
+  ensureUserCacheListeners(supabase);
 
+  if (cachedUserEntry && Date.now() - cachedUserEntry.timestamp < USER_CACHE_TTL_MS) {
+    return cachedUserEntry.user;
+  }
+
+  if (inflightUserPromise) {
+    return inflightUserPromise;
+  }
+
+  const genAtStart = userCacheGeneration;
+  const resolveUser = (async (): Promise<User | null> => {
+    let resolved: User | null = null;
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (session?.user) {
+        resolved = session.user;
+      }
+    } catch {}
+
+    if (!resolved) {
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
+        resolved = user || null;
+      } catch {
+        resolved = null;
+      }
+    }
+
+    if (userCacheGeneration === genAtStart && resolved) {
+      cachedUserEntry = { user: resolved, timestamp: Date.now() };
+    }
+    return resolved;
+  })();
+
+  inflightUserPromise = resolveUser;
   try {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    return user || null;
-  } catch {
-    return null;
+    return await resolveUser;
+  } finally {
+    if (inflightUserPromise === resolveUser) {
+      inflightUserPromise = null;
+    }
   }
 }
 
@@ -78,10 +168,12 @@ function removeKeysByPrefix(storage: Storage, prefixes: string[]): void {
  * Clears ALL auth, ledger, trust score, cooldown, draft, and Service Worker dynamic caches on sign-out.
  */
 export function clearAuthSessionData(): void {
+  clearCachedUserState();
   if (typeof window === 'undefined') return;
 
-  // 1. Clear module-level in-memory caches
+  // 1. Clear module-level in-memory caches and tear down singleton realtime channel
   try {
+    teardownRealtimeManager();
     invalidateLedgerCache();
     clearTrustScoreCache();
     clearCooldownCache();

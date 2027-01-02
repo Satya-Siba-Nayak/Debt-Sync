@@ -1,16 +1,32 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useDeferredValue, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Debt, Payment, Profile } from '@/lib/types/database';
-import { calculateDebtBalance, isDebtPurgedByAdmin, round2, SETTLEMENT_TOLERANCE } from '@/lib/utils/interest';
+import {
+  calculateDebtBalance,
+  groupPaymentsByDebt,
+  isDebtPurgedByAdmin,
+  round2,
+  SETTLEMENT_TOLERANCE,
+} from '@/lib/utils/interest';
 import { formatMultiCurrencySummary } from '@/lib/utils/currency';
 import { PersonCard, PersonSummary } from '@/components/directory/PersonCard';
 import { isSameEmail } from '@/lib/utils/email-normalize';
 import { claimUserProfile } from '@/lib/utils/claim-profile';
 import { getCurrentUserFast } from '@/lib/utils/auth-session';
-import { getLedgerCache, setLedgerCache } from '@/lib/stores/ledger-store';
+import {
+  ensureRealtimeManager,
+  fetchLedgerShared,
+  fetchUserSettingsShared,
+  getContactsCache,
+  getMemoryLedgerCache,
+  hydrateLedgerFromSession,
+  isContactsCacheFresh,
+  setContactsCache,
+  setLedgerCache,
+} from '@/lib/stores/ledger-store';
 import { SkeletonDirectoryGrid } from '@/components/ui/Skeleton';
 import {
   calculateTrustScore,
@@ -34,15 +50,16 @@ interface ContactJoinRow {
 const SYSTEM_PURGED_ID = '00000000-0000-0000-0000-000000000001';
 
 function PeopleDirectoryContent() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const searchParams = useSearchParams();
   const { toast } = useToast();
 
-  const initialCache = getLedgerCache();
+  const [initialCache] = useState(() => getMemoryLedgerCache());
   const [loading, setLoading] = useState(!initialCache?.people);
   const [currency, setCurrency] = useState(initialCache?.currency || 'inr');
   const [people, setPeople] = useState<PersonSummary[]>(initialCache?.people || []);
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [filterTab, setFilterTab] = useState<'all' | 'active' | 'settled'>('all');
   const [sortBy, setSortBy] = useState<SortOption>('recent');
 
@@ -67,300 +84,343 @@ function PeopleDirectoryContent() {
     } catch {}
   };
 
-  const fetchDirectoryData = useCallback(async () => {
-    try {
-      const user = await getCurrentUserFast(supabase);
-      if (!user) return;
+  const fetchDirectoryData = useCallback(
+    async (options?: { maxAgeMs?: number; forceContacts?: boolean }) => {
+      try {
+        const user = await getCurrentUserFast(supabase);
+        if (!user) return;
+        ensureRealtimeManager(supabase, user.id);
 
-      await claimUserProfile(user);
+        const sharedOpts = options?.maxAgeMs !== undefined ? { maxAgeMs: options.maxAgeMs } : undefined;
+        const shouldUseCachedContacts =
+          !options?.forceContacts &&
+          options?.maxAgeMs !== 0 &&
+          isContactsCacheFresh(user.id);
+        const cachedContacts = shouldUseCachedContacts
+          ? getContactsCache<ContactJoinRow>(user.id)
+          : null;
 
-      const [settingsRes, contactRowsRes, debtRowsRes] = await Promise.all([
-        supabase
-          .from('user_settings')
-          .select('default_currency')
-          .eq('user_id', user.id)
-          .single(),
-        supabase
-          .from('contacts')
-          .select(`
-            contact_id, nickname, created_at,
-            profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
-          `)
-          .eq('owner_id', user.id),
-        supabase
-          .from('debts')
-          .select(`
-            *,
-            lender:profiles!debts_lender_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url),
-            borrower:profiles!debts_borrower_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
-          `)
-          .or(`lender_id.eq.${user.id},borrower_id.eq.${user.id}`),
-      ]);
+        // Parallelize profile claim, user settings, contacts, and shared ledger fetch
+        const [, settingsData, contactRows, ledgerData] = await Promise.all([
+          claimUserProfile(user),
+          fetchUserSettingsShared(supabase, user.id, sharedOpts).catch(() => ({
+            default_currency: 'inr',
+          })),
+          cachedContacts
+            ? Promise.resolve(cachedContacts.data)
+            : supabase
+                .from('contacts')
+                .select(`
+                  contact_id, nickname, created_at,
+                  profile:profiles!contacts_contact_id_fkey(id, email, full_name, phone, upi_id, is_shadow, is_purged, is_isolated, is_verified, secondary_emails, avatar_url)
+                `)
+                .eq('owner_id', user.id)
+                .then((res: { data: unknown[] | null }) => {
+                  const rows = (res.data as unknown as ContactJoinRow[] | null) || [];
+                  setContactsCache(user.id, rows);
+                  return rows;
+                }),
+          fetchLedgerShared(supabase, user.id, sharedOpts),
+        ]);
 
-      const activeCurrency = (settingsRes.data?.default_currency || 'inr').toLowerCase();
-      setCurrency(activeCurrency);
+        const activeCurrency = (settingsData?.default_currency || ledgerData.currency || 'inr').toLowerCase();
+        setCurrency(activeCurrency);
 
-      const contactRows = (contactRowsRes.data as unknown as ContactJoinRow[] | null) || [];
-      const allDebts: Debt[] = (debtRowsRes.data as Debt[] | null) || [];
-      const debtIds = allDebts.map((d) => d.id);
-      let allPayments: Payment[] = [];
+        const allDebts: Debt[] = ledgerData.debts;
+        const allPayments: Payment[] = ledgerData.payments;
+        const paymentsByDebt = ledgerData.paymentsByDebt ?? groupPaymentsByDebt(allPayments);
 
-      if (debtIds.length > 0) {
-        const { data: paymentRows } = await supabase
-          .from('payments')
-          .select('*')
-          .in('debt_id', debtIds);
-        allPayments = (paymentRows as Payment[] | null) || [];
-      }
-
-      const peopleMap = new Map<string, PersonSummary>();
-      const profileFlagsMap = new Map<string, { isIsolated?: boolean; isVerified?: boolean }>();
-
-      for (const c of contactRows) {
-        const prof = Array.isArray(c.profile) ? c.profile[0] : c.profile;
-        if (!prof || c.contact_id === SYSTEM_PURGED_ID || Boolean(prof.is_purged)) {
-          continue;
+        // Collect all unique counterparty IDs upfront so batch trust RPC starts in parallel with aggregation
+        const candidatePersonIds = new Set<string>();
+        for (let i = 0; i < contactRows.length; i++) {
+          const c = contactRows[i];
+          const prof = Array.isArray(c.profile) ? c.profile[0] : c.profile;
+          if (prof && c.contact_id !== SYSTEM_PURGED_ID && !Boolean(prof.is_purged)) {
+            candidatePersonIds.add(c.contact_id);
+          }
         }
-        profileFlagsMap.set(c.contact_id, {
-          isIsolated: Boolean(prof.is_isolated),
-          isVerified: Boolean(prof.is_verified),
-        });
-        const contactCreated = c.created_at ? new Date(c.created_at).getTime() : 0;
-        peopleMap.set(c.contact_id, {
-          id: c.contact_id,
-          name: c.nickname || prof.full_name || prof.email,
-          email: prof.email,
-          phone: prof.phone,
-          avatarUrl: prof.avatar_url || null,
-          upiId: prof.upi_id || null,
-          secondaryEmails: prof.secondary_emails || [],
-          netBalance: 0,
-          lentAmount: 0,
-          owedAmount: 0,
-          historicalVolume: 0,
-          balancesByCurrency: {},
-          status: prof.is_shadow ? 'pending' : 'settled',
-          isShadow: prof.is_shadow,
-          notes: [],
-          lastInteractionAt: contactCreated,
-        });
-      }
-
-      for (const d of allDebts) {
-        if (d.status === 'declined' || isDebtPurgedByAdmin(d)) {
-          continue;
+        for (let i = 0; i < allDebts.length; i++) {
+          const d = allDebts[i];
+          if (d.status === 'declined' || isDebtPurgedByAdmin(d)) continue;
+          const otherParty = d.lender_id === user.id ? d.borrower : d.lender;
+          if (otherParty && otherParty.id !== SYSTEM_PURGED_ID && !Boolean(otherParty.is_purged)) {
+            candidatePersonIds.add(otherParty.id);
+          }
         }
+        const candidateIdList = Array.from(candidatePersonIds);
+        const batchScoresPromise =
+          candidateIdList.length > 0
+            ? fetchBatchServerTrustScores(supabase, candidateIdList, allDebts, allPayments)
+            : Promise.resolve({} as Record<string, { score: number; rating: string }>);
 
-        const isLender = d.lender_id === user.id;
-        const otherParty = isLender ? d.borrower : d.lender;
-        if (!otherParty || otherParty.id === SYSTEM_PURGED_ID || Boolean(otherParty.is_purged)) {
-          continue;
-        }
+        const peopleMap = new Map<string, PersonSummary>();
+        const profileFlagsMap = new Map<string, { isIsolated?: boolean; isVerified?: boolean }>();
+        const debtsByPerson = new Map<string, Debt[]>();
+        const emptyPayments: Payment[] = [];
+        const nowMs = Date.now();
 
-        if (!profileFlagsMap.has(otherParty.id)) {
-          profileFlagsMap.set(otherParty.id, {
-            isIsolated: Boolean(otherParty.is_isolated),
-            isVerified: Boolean(otherParty.is_verified),
+        for (const c of contactRows) {
+          const prof = Array.isArray(c.profile) ? c.profile[0] : c.profile;
+          if (!prof || c.contact_id === SYSTEM_PURGED_ID || Boolean(prof.is_purged)) {
+            continue;
+          }
+          profileFlagsMap.set(c.contact_id, {
+            isIsolated: Boolean(prof.is_isolated),
+            isVerified: Boolean(prof.is_verified),
           });
-        }
-
-        if (!peopleMap.has(otherParty.id)) {
-          peopleMap.set(otherParty.id, {
-            id: otherParty.id,
-            name: otherParty.full_name || otherParty.email,
-            email: otherParty.email,
-            phone: otherParty.phone,
-            avatarUrl: otherParty.avatar_url || null,
-            upiId: otherParty.upi_id || null,
-            secondaryEmails: otherParty.secondary_emails || [],
+          const contactCreated = c.created_at ? new Date(c.created_at).getTime() : 0;
+          peopleMap.set(c.contact_id, {
+            id: c.contact_id,
+            name: c.nickname || prof.full_name || prof.email,
+            email: prof.email,
+            phone: prof.phone,
+            avatarUrl: prof.avatar_url || null,
+            upiId: prof.upi_id || null,
+            secondaryEmails: prof.secondary_emails || [],
             netBalance: 0,
             lentAmount: 0,
             owedAmount: 0,
             historicalVolume: 0,
-            pendingNetBalance: 0,
-            pendingBalancesByCurrency: {},
             balancesByCurrency: {},
-            status: otherParty.is_shadow ? 'pending' : 'settled',
-            isShadow: otherParty.is_shadow,
+            status: prof.is_shadow ? 'pending' : 'settled',
+            isShadow: prof.is_shadow,
             notes: [],
-            lastInteractionAt: 0,
+            lastInteractionAt: contactCreated,
           });
         }
 
-        const person = peopleMap.get(otherParty.id)!;
-        if (!person.upiId && otherParty.upi_id) {
-          person.upiId = otherParty.upi_id;
-        }
-
-        const debtCreatedTime = d.created_at ? new Date(d.created_at).getTime() : 0;
-        const debtAcceptedTime = d.accepted_at ? new Date(d.accepted_at).getTime() : 0;
-        const debtSettledTime = d.settled_at ? new Date(d.settled_at).getTime() : 0;
-        const maxDebtTime = Math.max(debtCreatedTime, debtAcceptedTime, debtSettledTime);
-        if (maxDebtTime > (person.lastInteractionAt || 0)) {
-          person.lastInteractionAt = maxDebtTime;
-        }
-
-        const splitInfo = parseSplitDetails(d);
-        const cleanNote = getCleanDebtNotes(d.notes);
-        const searchableNote = splitInfo?.title
-          ? (cleanNote ? `Split: ${splitInfo.title} - ${cleanNote}` : `Split: ${splitInfo.title}`)
-          : cleanNote;
-        if (searchableNote && !person.notes?.includes(searchableNote)) {
-          person.notes = person.notes ? [...person.notes, searchableNote] : [searchableNote];
-        }
-        if (d.counterparty_notes && !person.notes?.includes(d.counterparty_notes)) {
-          person.notes = person.notes ? [...person.notes, d.counterparty_notes] : [d.counterparty_notes];
-        }
-
-        const debtPayments = allPayments.filter((p) => p.debt_id === d.id);
-        for (const pm of debtPayments) {
-          const pmTime = pm.created_at ? new Date(pm.created_at).getTime() : 0;
-          if (pmTime > (person.lastInteractionAt || 0)) {
-            person.lastInteractionAt = pmTime;
+        for (const d of allDebts) {
+          if (d.status === 'declined' || isDebtPurgedByAdmin(d)) {
+            continue;
           }
-        }
 
-        // Accumulate historical lifetime volume across ALL non-declined/non-purged agreements
-        const debtCode = (d.currency || activeCurrency).toLowerCase();
-        if (debtCode === activeCurrency) {
-          person.historicalVolume = round2((person.historicalVolume || 0) + (Number(d.principal) || 0));
-        } else if (!person.historicalVolume) {
-          person.historicalVolume = round2(Number(d.principal) || 0);
-        }
+          const isLender = d.lender_id === user.id;
+          const otherParty = isLender ? d.borrower : d.lender;
+          if (!otherParty || otherParty.id === SYSTEM_PURGED_ID || Boolean(otherParty.is_purged)) {
+            continue;
+          }
 
-        const calc = calculateDebtBalance(d, debtPayments);
+          let pDebts = debtsByPerson.get(otherParty.id);
+          if (!pDebts) {
+            pDebts = [];
+            debtsByPerson.set(otherParty.id, pDebts);
+          }
+          pDebts.push(d);
 
-        if ((d.status === 'active' || d.status === 'disputed') && calc.currentBalance > SETTLEMENT_TOLERANCE) {
-          person.status = 'active';
-        } else if (d.status === 'pending' && person.status !== 'active') {
-          person.status = 'pending';
-        }
+          if (!profileFlagsMap.has(otherParty.id)) {
+            profileFlagsMap.set(otherParty.id, {
+              isIsolated: Boolean(otherParty.is_isolated),
+              isVerified: Boolean(otherParty.is_verified),
+            });
+          }
 
-        if (d.status === 'active' || d.status === 'disputed') {
-          const balMap = person.balancesByCurrency || {};
-          if (isLender) {
-            balMap[debtCode] = round2((balMap[debtCode] || 0) + calc.currentBalance);
-            if (debtCode === activeCurrency) {
-              person.lentAmount = round2(person.lentAmount + calc.currentBalance);
-              person.netBalance = round2(person.netBalance + calc.currentBalance);
-            }
-          } else {
-            balMap[debtCode] = round2((balMap[debtCode] || 0) - calc.currentBalance);
-            if (debtCode === activeCurrency) {
-              person.owedAmount = round2(person.owedAmount + calc.currentBalance);
-              person.netBalance = round2(person.netBalance - calc.currentBalance);
+          if (!peopleMap.has(otherParty.id)) {
+            peopleMap.set(otherParty.id, {
+              id: otherParty.id,
+              name: otherParty.full_name || otherParty.email,
+              email: otherParty.email,
+              phone: otherParty.phone,
+              avatarUrl: otherParty.avatar_url || null,
+              upiId: otherParty.upi_id || null,
+              secondaryEmails: otherParty.secondary_emails || [],
+              netBalance: 0,
+              lentAmount: 0,
+              owedAmount: 0,
+              historicalVolume: 0,
+              pendingNetBalance: 0,
+              pendingBalancesByCurrency: {},
+              balancesByCurrency: {},
+              status: otherParty.is_shadow ? 'pending' : 'settled',
+              isShadow: otherParty.is_shadow,
+              notes: [],
+              lastInteractionAt: 0,
+            });
+          }
+
+          const person = peopleMap.get(otherParty.id)!;
+          if (!person.upiId && otherParty.upi_id) {
+            person.upiId = otherParty.upi_id;
+          }
+
+          const debtCreatedTime = d.created_at ? new Date(d.created_at).getTime() : 0;
+          const debtAcceptedTime = d.accepted_at ? new Date(d.accepted_at).getTime() : 0;
+          const debtSettledTime = d.settled_at ? new Date(d.settled_at).getTime() : 0;
+          const maxDebtTime = Math.max(debtCreatedTime, debtAcceptedTime, debtSettledTime);
+          if (maxDebtTime > (person.lastInteractionAt || 0)) {
+            person.lastInteractionAt = maxDebtTime;
+          }
+
+          const splitInfo = parseSplitDetails(d);
+          const cleanNote = getCleanDebtNotes(d.notes);
+          const searchableNote = splitInfo?.title
+            ? cleanNote
+              ? `Split: ${splitInfo.title} - ${cleanNote}`
+              : `Split: ${splitInfo.title}`
+            : cleanNote;
+          if (searchableNote && !person.notes?.includes(searchableNote)) {
+            person.notes = person.notes ? [...person.notes, searchableNote] : [searchableNote];
+          }
+          if (d.counterparty_notes && !person.notes?.includes(d.counterparty_notes)) {
+            person.notes = person.notes ? [...person.notes, d.counterparty_notes] : [d.counterparty_notes];
+          }
+
+          const debtPayments = paymentsByDebt.get(d.id) ?? emptyPayments;
+          for (const pm of debtPayments) {
+            const pmTime = pm.created_at ? new Date(pm.created_at).getTime() : 0;
+            if (pmTime > (person.lastInteractionAt || 0)) {
+              person.lastInteractionAt = pmTime;
             }
           }
-          person.balancesByCurrency = balMap;
-        } else if (d.status === 'pending') {
-          const pendingMap = person.pendingBalancesByCurrency || {};
-          const pendingPrincipal = round2(Number(d.principal) || 0);
-          const signedPending = isLender ? pendingPrincipal : -pendingPrincipal;
-          pendingMap[debtCode] = round2((pendingMap[debtCode] || 0) + signedPending);
-          person.pendingBalancesByCurrency = pendingMap;
+
+          // Accumulate historical lifetime volume across ALL non-declined/non-purged agreements
+          const debtCode = (d.currency || activeCurrency).toLowerCase();
           if (debtCode === activeCurrency) {
-            person.pendingNetBalance = round2((person.pendingNetBalance || 0) + signedPending);
+            person.historicalVolume = round2((person.historicalVolume || 0) + (Number(d.principal) || 0));
+          } else if (!person.historicalVolume) {
+            person.historicalVolume = round2(Number(d.principal) || 0);
+          }
+
+          const calc = calculateDebtBalance(d, debtPayments, nowMs);
+
+          if ((d.status === 'active' || d.status === 'disputed') && calc.currentBalance > SETTLEMENT_TOLERANCE) {
+            person.status = 'active';
+          } else if (d.status === 'pending' && person.status !== 'active') {
+            person.status = 'pending';
+          }
+
+          if (d.status === 'active' || d.status === 'disputed') {
+            const balMap = person.balancesByCurrency || {};
+            if (isLender) {
+              balMap[debtCode] = round2((balMap[debtCode] || 0) + calc.currentBalance);
+              if (debtCode === activeCurrency) {
+                person.lentAmount = round2(person.lentAmount + calc.currentBalance);
+                person.netBalance = round2(person.netBalance + calc.currentBalance);
+              }
+            } else {
+              balMap[debtCode] = round2((balMap[debtCode] || 0) - calc.currentBalance);
+              if (debtCode === activeCurrency) {
+                person.owedAmount = round2(person.owedAmount + calc.currentBalance);
+                person.netBalance = round2(person.netBalance - calc.currentBalance);
+              }
+            }
+            person.balancesByCurrency = balMap;
+          } else if (d.status === 'pending') {
+            const pendingMap = person.pendingBalancesByCurrency || {};
+            const pendingPrincipal = round2(Number(d.principal) || 0);
+            const signedPending = isLender ? pendingPrincipal : -pendingPrincipal;
+            pendingMap[debtCode] = round2((pendingMap[debtCode] || 0) + signedPending);
+            person.pendingBalancesByCurrency = pendingMap;
+            if (debtCode === activeCurrency) {
+              person.pendingNetBalance = round2((person.pendingNetBalance || 0) + signedPending);
+            }
           }
         }
-      }
 
-      const updatedPeople = Array.from(peopleMap.values());
-      for (const p of updatedPeople) {
-        const cachedSrv = getCachedServerTrustScore(p.id);
-        if (cachedSrv) {
-          p.trustScore = cachedSrv.score;
-          p.trustRating = cachedSrv.rating;
+        const updatedPeople = Array.from(peopleMap.values());
+        for (const p of updatedPeople) {
+          const cachedSrv = getCachedServerTrustScore(p.id);
+          if (cachedSrv) {
+            p.trustScore = cachedSrv.score;
+            p.trustRating = cachedSrv.rating;
+          } else {
+            const personDebts = debtsByPerson.get(p.id) ?? [];
+            const personPayments: Payment[] = [];
+            for (let i = 0; i < personDebts.length; i++) {
+              const dp = paymentsByDebt.get(personDebts[i].id);
+              if (dp && dp.length > 0) {
+                for (let j = 0; j < dp.length; j++) personPayments.push(dp[j]);
+              }
+            }
+            const trust = calculateTrustScore(
+              personDebts,
+              personPayments,
+              p.id,
+              profileFlagsMap.get(p.id)
+            );
+            p.trustScore = trust.score;
+            p.trustRating = trust.rating;
+          }
+        }
+        setPeople(updatedPeople);
+
+        if (candidateIdList.length > 0) {
+          const batchScores = await batchScoresPromise;
+          const serverSyncedPeople = updatedPeople.map((p) => {
+            const srv = batchScores[p.id];
+            if (srv && (srv.score !== p.trustScore || srv.rating !== p.trustRating)) {
+              return {
+                ...p,
+                trustScore: srv.score,
+                trustRating: srv.rating,
+              };
+            }
+            return p;
+          });
+          setPeople(serverSyncedPeople);
+
+          setLedgerCache({
+            userId: user.id,
+            debts: allDebts,
+            payments: allPayments,
+            paymentsByDebt,
+            people: serverSyncedPeople,
+            currency: activeCurrency,
+            timestamp: Date.now(),
+          });
         } else {
-          const personDebts = allDebts.filter((d) => d.lender_id === p.id || d.borrower_id === p.id);
-          const personDebtIds = new Set(personDebts.map((d) => d.id));
-          const personPayments = allPayments.filter((pm) => personDebtIds.has(pm.debt_id));
-          const trust = calculateTrustScore(
-            personDebts,
-            personPayments,
-            p.id,
-            profileFlagsMap.get(p.id)
-          );
-          p.trustScore = trust.score;
-          p.trustRating = trust.rating;
+          setLedgerCache({
+            userId: user.id,
+            debts: allDebts,
+            payments: allPayments,
+            paymentsByDebt,
+            people: updatedPeople,
+            currency: activeCurrency,
+            timestamp: Date.now(),
+          });
         }
+      } catch (err) {
+        console.error('Error loading directory:', err);
+      } finally {
+        setLoading(false);
       }
-      setPeople(updatedPeople);
-
-      const personIds = updatedPeople.map((p) => p.id);
-      if (personIds.length > 0) {
-        const batchScores = await fetchBatchServerTrustScores(
-          supabase,
-          personIds,
-          allDebts,
-          allPayments
-        );
-        const serverSyncedPeople = updatedPeople.map((p) => {
-          const srv = batchScores[p.id];
-          if (srv) {
-            return {
-              ...p,
-              trustScore: srv.score,
-              trustRating: srv.rating,
-            };
-          }
-          return p;
-        });
-        setPeople(serverSyncedPeople);
-
-        setLedgerCache({
-          userId: user.id,
-          debts: allDebts,
-          payments: allPayments,
-          people: serverSyncedPeople,
-          currency: activeCurrency,
-          timestamp: Date.now(),
-        });
-      } else {
-        setLedgerCache({
-          userId: user.id,
-          debts: allDebts,
-          payments: allPayments,
-          people: updatedPeople,
-          currency: activeCurrency,
-          timestamp: Date.now(),
-        });
-      }
-    } catch (err) {
-      console.error('Error loading directory:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [supabase]);
+    },
+    [supabase]
+  );
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
+      if (!initialCache?.people) {
+        const hydrated = hydrateLedgerFromSession();
+        if (hydrated?.people) {
+          setPeople(hydrated.people as PersonSummary[]);
+          setCurrency(hydrated.currency);
+          setLoading(false);
+        }
+      }
       void fetchDirectoryData();
     }, 0);
 
     const handleRefresh = () => {
+      void fetchDirectoryData({ maxAgeMs: 0, forceContacts: true });
+    };
+    const handleRtLedger = () => {
       void fetchDirectoryData();
     };
-    window.addEventListener('debtsync:refresh', handleRefresh);
+    const handleRtContacts = () => {
+      void fetchDirectoryData({ forceContacts: true });
+    };
 
-    const channel = supabase
-      .channel('directory-realtime-updates')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'debts' }, () => {
-        void fetchDirectoryData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, () => {
-        void fetchDirectoryData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'contacts' }, () => {
-        void fetchDirectoryData();
-      })
-      .subscribe();
+    window.addEventListener('debtsync:refresh', handleRefresh);
+    window.addEventListener('debtsync:rt_ledger', handleRtLedger);
+    window.addEventListener('debtsync:rt_contacts', handleRtContacts);
 
     return () => {
       clearTimeout(initTimer);
       window.removeEventListener('debtsync:refresh', handleRefresh);
-      void supabase.removeChannel(channel);
+      window.removeEventListener('debtsync:rt_ledger', handleRtLedger);
+      window.removeEventListener('debtsync:rt_contacts', handleRtContacts);
     };
-  }, [fetchDirectoryData, supabase]);
+  }, [fetchDirectoryData, initialCache]);
 
   const handleConfirmInvite = async () => {
     if (!pendingInviteToken || acceptingInvite) return;
@@ -375,7 +435,7 @@ function PeopleDirectoryContent() {
         );
         setPendingInviteToken(null);
         stripInviteParamFromUrl();
-        await fetchDirectoryData();
+        await fetchDirectoryData({ maxAgeMs: 0, forceContacts: true });
       } else {
         toast.error(res.error || 'Could not accept invite link.');
         setPendingInviteToken(null);
@@ -432,99 +492,109 @@ function PeopleDirectoryContent() {
     }, [people, currency]);
 
   const filteredPeople = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    return people
-      .map((p) => {
-        if (!q) return { ...p, matchingNote: undefined };
-        const foundNote = p.notes?.find((n) => n.toLowerCase().includes(q));
-        return { ...p, matchingNote: foundNote };
-      })
-      .filter((p) => {
-        if (filterTab === 'active') return p.status === 'active';
-        if (filterTab === 'settled') return p.status === 'settled';
-        return true;
-      })
-      .filter((p) => {
-        if (!q) return true;
-        const qDigits = q.replace(/[^\d]/g, '');
-        const phoneDigits = p.phone ? p.phone.replace(/[^\d]/g, '') : '';
-        const phoneMatches = Boolean(
-          (p.phone && p.phone.toLowerCase().includes(q)) ||
-            (qDigits.length >= 3 &&
-              (phoneDigits.includes(qDigits) ||
-                qDigits.includes(phoneDigits) ||
-                (qDigits.length >= 10 &&
-                  phoneDigits.length >= 10 &&
-                  qDigits.slice(-10) === phoneDigits.slice(-10))))
-        );
-        const emailMatches = Boolean(
-          (p.email && p.email.toLowerCase().includes(q)) ||
-            (q.includes('@') && p.email && isSameEmail(p.email, q))
-        );
-        const secondaryMatches = Boolean(
-          p.secondaryEmails &&
-            p.secondaryEmails.some(
-              (sec) =>
-                (sec && sec.toLowerCase().includes(q)) || (q.includes('@') && sec && isSameEmail(sec, q))
-            )
-        );
-        return (
-          (p.name || '').toLowerCase().includes(q) ||
-          emailMatches ||
-          secondaryMatches ||
-          phoneMatches ||
-          Boolean(p.matchingNote)
-        );
-      })
-      .sort((a, b) => {
-        if (sortBy === 'recent') {
-          const timeA = a.lastInteractionAt || 0;
-          const timeB = b.lastInteractionAt || 0;
-          if (timeA !== timeB) return timeB - timeA;
-          return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-        }
-        if (sortBy === 'alpha_asc') {
-          return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
-        }
-        if (sortBy === 'alpha_desc') {
-          return (b.name || '').localeCompare(a.name || '', undefined, { sensitivity: 'base' });
-        }
-        if (sortBy === 'balance_desc') {
-          return Math.abs(b.netBalance) - Math.abs(a.netBalance);
-        }
-        if (sortBy === 'trust_score') {
-          return (b.trustScore ?? -1) - (a.trustScore ?? -1);
-        }
-        return 0;
-      });
-  }, [people, searchQuery, filterTab, sortBy]);
+    const q = deferredSearchQuery.toLowerCase().trim();
+    const qDigits = q ? q.replace(/[^\d]/g, '') : '';
+    const matchingNotes = q ? new Map<string, string>() : null;
 
-  const openAddPersonModal = () => {
+    const matched = people.filter((p) => {
+      if (filterTab === 'active' && p.status !== 'active') return false;
+      if (filterTab === 'settled' && p.status !== 'settled') return false;
+      if (!q) return true;
+
+      const foundNote = p.notes?.find((n) => n.toLowerCase().includes(q));
+      if (foundNote && matchingNotes) {
+        matchingNotes.set(p.id, foundNote);
+      }
+
+      const phoneDigits = p.phone ? p.phone.replace(/[^\d]/g, '') : '';
+      const phoneMatches = Boolean(
+        (p.phone && p.phone.toLowerCase().includes(q)) ||
+          (qDigits.length >= 3 &&
+            (phoneDigits.includes(qDigits) ||
+              qDigits.includes(phoneDigits) ||
+              (qDigits.length >= 10 &&
+                phoneDigits.length >= 10 &&
+                qDigits.slice(-10) === phoneDigits.slice(-10))))
+      );
+      const emailMatches = Boolean(
+        (p.email && p.email.toLowerCase().includes(q)) ||
+          (q.includes('@') && p.email && isSameEmail(p.email, q))
+      );
+      const secondaryMatches = Boolean(
+        p.secondaryEmails &&
+          p.secondaryEmails.some(
+            (sec) =>
+              (sec && sec.toLowerCase().includes(q)) || (q.includes('@') && sec && isSameEmail(sec, q))
+          )
+      );
+      return (
+        (p.name || '').toLowerCase().includes(q) ||
+        emailMatches ||
+        secondaryMatches ||
+        phoneMatches ||
+        Boolean(foundNote)
+      );
+    });
+
+    matched.sort((a, b) => {
+      if (sortBy === 'recent') {
+        const timeA = a.lastInteractionAt || 0;
+        const timeB = b.lastInteractionAt || 0;
+        if (timeA !== timeB) return timeB - timeA;
+        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+      }
+      if (sortBy === 'alpha_asc') {
+        return (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+      }
+      if (sortBy === 'alpha_desc') {
+        return (b.name || '').localeCompare(a.name || '', undefined, { sensitivity: 'base' });
+      }
+      if (sortBy === 'balance_desc') {
+        return Math.abs(b.netBalance) - Math.abs(a.netBalance);
+      }
+      if (sortBy === 'trust_score') {
+        return (b.trustScore ?? -1) - (a.trustScore ?? -1);
+      }
+      return 0;
+    });
+
+    // Preserve stable PersonSummary object references; only attach matchingNote when a note actually matched
+    if (!matchingNotes || matchingNotes.size === 0) return matched;
+    return matched.map((p) => {
+      const note = matchingNotes.get(p.id);
+      return note && note !== p.matchingNote ? { ...p, matchingNote: note } : p;
+    });
+  }, [people, deferredSearchQuery, filterTab, sortBy]);
+
+  const openAddPersonModal = useCallback(() => {
     window.dispatchEvent(new CustomEvent('debtsync:open_add_person'));
-  };
+  }, []);
 
-  const openRecordDebtForPerson = (id: string) => {
-    const p = people.find((item) => item.id === id);
-    window.dispatchEvent(
-      new CustomEvent('debtsync:open_record_modal', {
-        detail: {
-          contactId: id,
-          person: p
-            ? {
-                id: p.id,
-                name: p.name,
-                email: p.email,
-                phone: p.phone,
-                avatar_url: p.avatarUrl,
-                trustScore: p.trustScore,
-                trustRating: p.trustRating,
-                isShadow: p.isShadow,
-              }
-            : null,
-        },
-      })
-    );
-  };
+  const openRecordDebtForPerson = useCallback(
+    (id: string) => {
+      const p = people.find((item) => item.id === id);
+      window.dispatchEvent(
+        new CustomEvent('debtsync:open_record_modal', {
+          detail: {
+            contactId: id,
+            person: p
+              ? {
+                  id: p.id,
+                  name: p.name,
+                  email: p.email,
+                  phone: p.phone,
+                  avatar_url: p.avatarUrl,
+                  trustScore: p.trustScore,
+                  trustRating: p.trustRating,
+                  isShadow: p.isShadow,
+                }
+              : null,
+          },
+        })
+      );
+    },
+    [people]
+  );
 
   return (
     <div className="page-enter space-y-5 md:space-y-6">

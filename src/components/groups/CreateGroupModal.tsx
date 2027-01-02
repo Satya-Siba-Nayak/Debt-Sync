@@ -30,7 +30,12 @@ const GROUP_CATEGORIES: Array<{
   { value: 'other', label: 'Other', icon: 'workspaces' },
 ];
 
-export function CreateGroupModal({
+export function CreateGroupModal(props: CreateGroupModalProps) {
+  if (!props.isOpen) return null;
+  return <CreateGroupModalInner {...props} />;
+}
+
+function CreateGroupModalInner({
   isOpen,
   onClose,
   onCreated,
