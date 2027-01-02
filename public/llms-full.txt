@@ -1,0 +1,194 @@
+# DebtSync — Full Technical & Product Reference
+
+> Free, open-source shared expense splitter, collaborative consensus group ledger, and personal loan tracker built on mutual two-sided confirmation, counterparty edit suggestions, optional simple or compound APR calculation, and privacy-first contacts.
+
+- **Canonical URL**: https://debt-sync.satya-nayak.dev
+- **Repository**: https://github.com/Satya-Siba-Nayak/Debt-Sync
+- **License**: MIT License ($0 forever, zero ads, no paid tiers, no subscriptions)
+- **Maintainers**: Satya Siba Nayak & Sneha Jaiswal
+- **Support Email**: support@satya-nayak.dev
+- **General Inquiries**: contact@satya-nayak.dev
+- **Last Updated**: January 2, 2027
+
+---
+
+## 1. Overview & Non-Custodial Positioning
+
+DebtSync is an informational peer-to-peer ledger, collaborative group expense tracker, and mathematical interest-calculation platform.
+
+- DebtSync is **NOT** a bank, NBFC, money transmitter, lender, escrow service, credit bureau, or payment gateway.
+- DebtSync requires **zero bank login credentials**, does **not** hold or transmit real money, and never originates loans.
+- All real-world payments (UPI, cash, bank transfer, etc.) occur directly between participants; DebtSync records and verifies mutual receipts and balances.
+
+---
+
+## 2. Detailed Feature Specifications
+
+### 2.1 Collaborative Groups & Projects (>50% Majority Consensus)
+Designed for shared trips, roommates, flats, events, and team projects. Accessed at `/groups` and `/groups/detail?id=<uuid>` (plus instant join links at `/groups?join=<code>`).
+
+- **Majority Consensus Threshold Formula (`group_required_approvals`)**:
+  - Solo group (`1` member): `0` approvals required (auto-approved).
+  - Pair group (`2` members): `1` teammate approval required.
+  - Group of `3+` members: at least **2 teammates AND strictly >50%** of non-spender teammates:
+    `required = min(n - 1, max(2, floor((n - 1) / 2) + 1))`
+  - Concrete table by group size (`n` members):
+    - `1` member → `0` (auto-approved)
+    - `2` members → `1`
+    - `3` members → `2`
+    - `4` members → `2`
+    - `5` members → `3`
+    - `6` members → `3`
+    - `7` members → `4`
+  - Pending expenses are **automatically rejected** as soon as reaching the required approval threshold becomes mathematically impossible.
+- **Receipt Photo Proofs**:
+  - Attach up to **4 receipt photos** per expense.
+  - Client-side compression (max 1400px JPEG) before upload.
+  - Storage limit: **5 MB** per file; accepted formats: `JPEG`, `PNG`, `WebP`, `HEIC`.
+  - Stored inside Supabase Storage bucket `group-receipts`, protected by UUID-guarded, member-scoped PostgreSQL RLS policies.
+  - Built-in full-screen lightbox photo viewer.
+- **Minimum-Transfer "Who Pays Whom" Equalizer**:
+  - Integer-cent math (`computeGroupMemberBalances` + `simplifyGroupDebts`) calculates exact per-member net balances and produces the fewest direct transfers needed to settle the entire group.
+  - **Only approved expenses and verified settlements** enter the equalizer; pending or rejected items are excluded.
+  - Supports optional INR UPI QR settlement plus manual cash/bank reference recording and receiver verification.
+- **Invites & Group Management**:
+  - Shareable invite code and QR code links (`/groups?join=<code>`) with mobile share sheet immunity (URL embedded directly in `text` for WhatsApp/chat apps).
+  - Add existing private contacts directly from the contact picker; remove members safely.
+  - Real-time updates via Supabase Realtime subscriptions.
+- **Backend RPCs**: `create_group`, `join_group_by_invite`, `add_group_member`, `remove_group_member`, `create_group_expense`, `vote_group_expense`, `record_group_settlement`, `verify_group_settlement`.
+
+### 2.2 Counterparty Edit Suggestions
+When a receiver notices an error in a pending loan or split bill (amount, currency, due date, interest settings, or note), they can suggest a correction instead of rejecting and starting over.
+
+- **Workflow**:
+  1. Counterparty opens the pending agreement and taps **Suggest Edit**.
+  2. `SuggestDebtEditModal` displays a live side-by-side diff preview of changed fields with timezone-safe due dates and collapsible interest controls.
+  3. Owner receives an instant notification (including 1-tap **Accept** / **Reject** inside `NotificationCenter`, `/dash`, `/transactions`, and `DebtDetailModal`).
+  4. When approved, the pending record updates cleanly while preserving `[SPLIT:...]` / `[SHARE:...]` metadata tags.
+  5. Counterparty reviews the updated terms and completes final acceptance.
+- **Backend Schema & RPCs**: `public.debt_edit_suggestions` (scoped RLS), `suggest_debt_edit`, `respond_to_debt_edit_suggestion`, and activity notification triggers via the `notify` Edge Function.
+
+### 2.3 Two-Sided Peer Ledger & Group Bill Splitting
+- **Mutual Confirmation**: Every loan or split bill starts as `pending` until both lender and borrower confirm the exact terms. Creators can edit or cancel pending proposals before acceptance.
+- **Equal & Custom Split Bills**: Split dinners, trips, and rent equally or by custom amounts across multiple participants with individual confirmation per person.
+- **Reciprocal Net Offsetting**: Automatically consolidates mutual IOUs between the same two friends into one signed net balance (with separate `pendingNetBalance` / `pendingBalancesByCurrency` tracking for pending-only contacts).
+- **Smart Avalanche Bulk Settlement**: Allocate lump-sum repayments across multiple active loans with a peer, prioritizing highest-APR obligations first.
+- **Shadow / Placeholder Contacts**: Record agreements with friends not yet registered; their history automatically merges into their verified account when they join.
+- **Payment Disputes**: Contested repayment receipts are flagged `Disputed` so both parties retain an accurate record.
+
+### 2.4 Optional Simple & Compound APR Engine
+- **Interest Modes**:
+  - `0%` Interest-Free Peer Ledger
+  - **Simple Interest**: `A = P * (1 + r * t)`
+  - **Compound Interest**: `A = P * (1 + r / n)^(n * t)` with `daily`, `weekly`, `monthly`, or `yearly` compounding frequencies.
+- **Live Accrual**: Continuous accrual calculations ensure both sides always view identical up-to-date balances.
+- **Important Note**: Interest calculations are mathematical estimates provided strictly for informational convenience.
+
+### 2.5 Multi-Currency Support (9 Currencies)
+DebtSync supports 9 currencies with live exchange rate caching (fallback rates included) and strict per-currency balance separation (never improperly summing unlike currencies):
+
+| Code | Currency | Symbol | Decimals |
+| :--- | :--- | :--- | :--- |
+| `inr` | Indian Rupee (default) | `₹` | 2 (Indian grouping) |
+| `usd` | US Dollar | `$` | 2 |
+| `eur` | Euro | `€` | 2 |
+| `gbp` | British Pound | `£` | 2 |
+| `jpy` | Japanese Yen | `¥` | 0 (zero-decimal) |
+| `cad` | Canadian Dollar | `C$` | 2 |
+| `aud` | Australian Dollar | `A$` | 2 |
+| `sgd` | Singapore Dollar | `S$` | 2 |
+| `aed` | UAE Dirham | `AED` | 2 |
+
+### 2.6 Privacy-First Invite-Only Contacts
+DebtSync prevents global user directory scraping and friend-graph leakage:
+- **Discovery Modes**: `exact_match` (lookup requires an exact identifier) and `invite_only` (strangers cannot discover the profile by phone or email).
+- **Private Placeholders**: Unregistered contact placeholders are scoped strictly per owner and invisible to other users.
+- **Revocable Invite Tokens**: Invite links can be regenerated or revoked anytime.
+- **Shared Group Visibility**: `can_view_profile` grants visibility strictly to confirmed counterparties and fellow members of a shared group—never globally.
+
+### 2.7 Server-Calibrated Network Trust Score (300–850)
+- Computed server-side via PostgreSQL `SECURITY DEFINER` RPCs (`calculate_user_trust_score`, `get_batch_trust_scores`) using UTC calendar dates so every device and counterparty sees the exact same value without leaking private loan rows.
+- New accounts remain unrated until their first confirmed agreement, then start from a **650 baseline** on a **300–850** scale.
+- **4 Weighted Pillars**:
+  1. **Repayment Punctuality (`38%`)**: On-time settlements, verified repayments, good-standing bonus, and graduated UTC overdue penalties.
+  2. **Principal Clearance & Capital Velocity (`27%`)**: Verified principal repaid vs. borrowed volume plus settled lending liquidity.
+  3. **Verified Peer Network Breadth (`15%`)**: Unique confirmed counterparties and verified status.
+  4. **Dispute-Free Consensus (`20%`)**: Deductions for active disputes and outbound spam protection.
+
+### 2.8 UPI QR Settlement, Balance Privacy Blur & Dual Cryptographic Share Links
+- **UPI QR & Reference Tracking**: Pay directly via UPI QR, cash, or bank transfer with payment method tags and reference IDs; lenders verify receipts in 1 tap.
+- **Balance Privacy Blur**: One-tap toggle obscures balances and transaction figures across dashboards, cards, and lists when opening DebtSync in public.
+- **Dual Sharing Systems**:
+  1. **Participants-Only Link**: `/share?id=<uuid>&mode=participants` — Restricted to verified agreement participants (lender, borrower, or split group members). Unauthenticated visitors see a verification gate.
+  2. **Global Public Share Link**: `/share?id=<uuid>&token=gsh_<token>` — Read-only link viewable without signing in. Emails are masked (e.g. `s***k@domain.com`), private notes are hidden, and mutation controls are disabled. Participants opening the link still see their full unmasked controls. Either participant can revoke the link at any time.
+  - Sample live link: `https://debt-sync.satya-nayak.dev/share?id=81d9115e-d237-49eb-8be5-16bb3a9ea408&token=gsh_hitjra5bqn7dy2tsdf`
+  - **Mobile Share Sheet Immunity**: `navigator.share` embeds `\n${targetUrl}` directly inside `text` so WhatsApp and similar chat apps preserve links.
+
+### 2.9 Native Mobile PWA, Precision Desktop UI & Weekly-Capped Reminders
+- **Mobile (`< 768px`)**: Installable standalone PWA (`manifest.json` + `sw.js`), 5-item bottom navigation with safe-area insets (`env(safe-area-inset-bottom)`), swipe-to-dismiss bottom sheets (`92dvh`, `overscroll-contain`), `44x44px` minimum touch targets, `>= 16px` inputs (prevents iOS auto-zoom), haptic feedback, and pinch-to-zoom accessibility.
+- **Desktop (`>= 768px`)**: Fixed left sidebar (`Home`, `Groups`, `Transactions`, `People`, `Analytics`, `Settings`) + compact top bar with `Split Bill` and `+ New Entry` quick actions, refined slate-teal Dark (`#0d1117`/`#38d9d9`) & Light (`#f8f9ff`/`#004349`) palettes, `Hanken Grotesk` + `JetBrains Mono` variable fonts with full `latin-ext` (`₹`) glyph parity and layered Material Symbols.
+- **Strict Admin vs. User Partitioning**: Admin moderation controls and telemetry feeds live strictly in Admin View mode and never leak into regular user views or personal groups.
+- **Polite Weekly-Capped Reminders**: Rate-limited to **Email 2/week** and **Web Push 3/week** per agreement, plus due-date reminders sent 1 day prior via scheduled Cloudflare Cron Worker.
+- **Data Portability & Erasure**: Export ledger history to CSV anytime; permanently delete account and records instantaneously inside **Settings → Account** once open balances are zero (email fallback at `support@satya-nayak.dev`, processed within 48 hours).
+
+---
+
+## 3. Route Map
+
+### Public Indexable Pages (Listed in `sitemap.xml`)
+- `/` — Landing page, release spotlight, feature specs, interactive browser demo (8 tabs including Groups & Split Bills), workflow, sample receipt CTA, and FAQ.
+- `/signup` — Free account creation (email, password, optional phone number).
+- `/contact` — Public support inquiry form (rate-limited to `2 inquiries / 24h` per device), email addresses, and GitHub Issues link.
+- `/privacy` — Privacy Policy, sub-processors, dual sharing guarantees, receipt storage, and India DPDP Act 2023 compliance.
+- `/terms` — Terms of Service, non-custodial disclaimer, consensus/edit suggestion terms, and MIT license.
+
+### Dynamic Share & Auth Routes (Excluded from Index via `noindex, nofollow`)
+- `/share` — Dual-mode share receipt page (handled at edge by `functions/share.ts` for social OpenGraph unfurling; intentionally allowed in `robots.txt` for link previews).
+- `/accept` — Review, suggest edits, or accept pending bilateral agreements.
+- `/login` — Sign in with password or Magic Link (`robots: noindex, follow`).
+- `/auth/callback` — OAuth/Magic Link callback preserving redirect query params (`?id=`, `?token=`, `?debt=`).
+
+### Authenticated Application Routes (Disallowed in `robots.txt`, `noindex, nofollow`)
+- `/dash` — Home command center (balances, live APR ticker, edit suggestion strip, Groups & Projects summary, privacy blur).
+- `/groups` — Collaborative Groups & Projects list, manual join code, and auto `?join=<code>` handler.
+- `/groups/detail?id=<uuid>` — Group workspace (`Expenses`, `Settle Up` equalizer, `Members`, QR invites, receipt lightbox).
+- `/transactions` — Searchable ledger, history, repayment verification, and edit suggestions.
+- `/directory` & `/directory/detail` — Private invite-only contacts and per-person net balances.
+- `/analytics` — Repayment velocity, cashflow projections, and 300–850 Network Trust Score breakdown.
+- `/settings` — Profile, privacy lookup mode, currency, UPI/bank details, notifications, CSV export, and self-service deletion.
+- `/admin` — Strict privilege-partitioned admin observatory (unavailable in regular user mode).
+
+---
+
+## 4. Technical Architecture & Stack
+
+- **Frontend**: Next.js 16.3 (App Router, Turbopack, static export `output: 'export'`), React 19, Tailwind CSS v4, TypeScript.
+- **Hosting & Edge**: Cloudflare Pages (static bundle + Pages Functions in `functions/` for `/share` OG injection, `/api/contact`, `/api/bug-report`, and `/api/reminders/due-date`).
+- **Database, Auth, Storage & Realtime**: Supabase (PostgreSQL with strict Row-Level Security across migrations `001`–`033`, Magic Link & password auth, `group-receipts` Storage bucket, Realtime channels, and Deno Edge Function `notify`).
+- **Scheduled Workers & Messaging**: Cloudflare Cron Worker (`workers/debtsync-reminders-cron`), Brevo (primary transactional email), Resend (fallback transactional email), Web Push (`public/sw.js`), optional Fast2SMS / Meta WhatsApp/RCS opt-in notifications, and server-only Discord webhook triage for contact/bug reports.
+- **Testing & Verification**: Zero-dependency `node:test` unit test suite (`47/47` tests covering interest accrual, currency/split/UPI helpers, and group consensus/equalizer math) plus headless Chromium CDP end-to-end verification (`scripts/capture-and-verify.mjs`).
+
+---
+
+## 5. Privacy, Security & India DPDP Act 2023 Compliance
+
+- **Zero Selling / Zero Ads**: No personal data sales and no third-party ad trackers.
+- **Sub-Processors**: Supabase Inc. (database, auth, RLS, storage, edge functions), Brevo & Resend (transactional email), Cloudflare / Vercel (edge hosting, TLS, DNS, cron worker), Discord webhook (internal triage of submitted bug reports/inquiries), and optional Fast2SMS / Meta gateways (opt-in phone alerts).
+- **India DPDP Act 2023**: Consent-based specific purpose processing, right to access all linked records, right to correction & erasure, and grievance redressal at `support@satya-nayak.dev`.
+- **Technical Safeguards**: PostgreSQL RLS, TLS in transit, salted password hashing, API rate limiting, strict security headers (`X-Frame-Options: DENY`, `CSP frame-ancestors 'none'`, `HSTS`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and zero global user directory enumeration.
+
+---
+
+## 6. Frequently Asked Questions
+
+- **Is DebtSync free to use?** Yes — completely free and open source under the MIT License ($0, zero ads, no bank login, no subscriptions).
+- **Does DebtSync move real money or require bank login?** No. It is a non-custodial shared ledger. Participants pay directly via UPI QR, cash, or bank transfer and confirm receipts inside DebtSync.
+- **How do Collaborative Groups and >50% majority approval work?** Solo groups auto-approve, pairs need 1 teammate, and groups of 3+ require `min(n-1, max(2, floor((n-1)/2) + 1))` teammate approvals (at least 2 and strictly >50%). Unreachable expenses auto-reject, and only approved expenses and verified settlements feed the minimum-transfer equalizer.
+- **What if a pending transaction or split bill has a mistake?** Receivers tap **Suggest Edit** to propose changes to amount, currency, due date, interest, or notes with a live diff preview. The owner gets notified and accepts or rejects in one tap before final acceptance.
+- **Can strangers search for my friends, phone number, or email?** No. Contacts support `exact_match` and `invite_only` privacy modes, per-owner private placeholders, revocable invite links, and PostgreSQL RLS policies that prevent directory enumeration.
+- **Which currencies and payment methods are supported?** 9 currencies (`INR`, `USD`, `EUR`, `GBP`, `JPY`, `CAD`, `AUD`, `SGD`, `AED`) with separate per-currency totals, plus UPI QR, cash, and bank transfer reference logging.
+- **How does optional interest calculation work?** Choose 0% interest-free, Simple APR, or Compound APR (`daily`, `weekly`, `monthly`, `yearly`).
+- **How is the Network Trust Score (300–850) calculated?** Unrated until the first confirmed agreement, then calibrated server-side from a 650 baseline across punctuality (38%), clearance pace (27%), peer breadth (15%), and dispute cleanliness (20%).
+- **How do public and private share links differ?** Participants-Only links require signing in as a party on the transaction; Global Public links are read-only, mask emails (`s***k@domain.com`), hide private notes, and can be revoked anytime.
+- **Can I install DebtSync on my phone?** Yes — iOS Safari (Share → Add to Home Screen) and Android Chrome (Install App).
+- **How can I delete my account and data?** Instantly inside **Settings → Account** once open balances are zero, or via email fallback to `support@satya-nayak.dev` from your registered email (processed within 48 hours).

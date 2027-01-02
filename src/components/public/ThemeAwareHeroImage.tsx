@@ -6,22 +6,22 @@ export function ThemeAwareHeroImage() {
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         src="/screenshots/dashboard-desktop.png"
-        alt="DebtSync dashboard showing active shared loans, net balance, and live interest tracker"
-        width={1901}
-        height={1063}
+        alt="DebtSync dashboard showing active shared loans, net balance, live interest tracker, and groups strip"
+        width={2880}
+        height={1800}
         fetchPriority="high"
         loading="eager"
-        className="w-full h-auto aspect-[1901/1063] object-cover hidden dark:block"
+        className="w-full h-auto aspect-[16/10] object-cover hidden dark:block"
       />
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         src="/screenshots/dashboard-light.png"
-        alt="DebtSync dashboard showing active shared loans, net balance, and live interest tracker"
-        width={1901}
-        height={1063}
+        alt="DebtSync light theme dashboard showing active shared loans, net balance, live interest tracker, and groups strip"
+        width={2880}
+        height={1800}
         fetchPriority="high"
         loading="eager"
-        className="w-full h-auto aspect-[1901/1063] object-cover block dark:hidden"
+        className="w-full h-auto aspect-[16/10] object-cover block dark:hidden"
       />
     </>
   );

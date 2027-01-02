@@ -21,7 +21,7 @@ export const metadata: Metadata = {
     default: 'DebtSync | Free Shared Debt & Personal Loan Tracker',
     template: '%s • DebtSync',
   },
-  description: 'Free, open-source shared debt tracker for personal loans and group expenses. Both people confirm terms and repayments, with optional simple or compound APR.',
+  description: 'Free, open-source shared expense splitter, consensus group ledger with receipt proofs, and personal loan tracker. Mutual confirmation, edit suggestions, optional APR, and privacy-first contacts.',
   applicationName: 'DebtSync',
   authors: [{ name: 'Satya Nayak', url: 'https://debt-sync.satya-nayak.dev' }],
   keywords: [
@@ -30,6 +30,13 @@ export const metadata: Metadata = {
     'personal loan tracker',
     'peer-to-peer ledger',
     'IOU tracker',
+    'consensus groups',
+    'group expense tracker',
+    'counterparty edit suggestions',
+    'private contacts',
+    'UPI QR settlement',
+    'multi-currency expense splitter',
+    'network trust score',
     'interest calculator',
     'split bills',
     'shared expenses',
@@ -55,20 +62,21 @@ export const metadata: Metadata = {
     url: 'https://debt-sync.satya-nayak.dev',
     siteName: 'DebtSync',
     title: 'DebtSync | Free Shared Debt & Personal Loan Tracker',
-    description: 'Free, open-source shared debt tracker for personal loans and group expenses. Both people confirm terms and repayments, with optional APR.',
+    description: 'Free, open-source shared expense splitter, consensus group ledger with receipts, and personal loan tracker with mutual confirmation, edit suggestions, and optional APR.',
     images: [
       {
         url: '/screenshots/dashboard-desktop.png',
-        width: 1200,
-        height: 630,
-        alt: 'DebtSync — Shared Debt & Personal Loan Tracker Dashboard',
+        width: 2880,
+        height: 1800,
+        type: 'image/png',
+        alt: 'DebtSync — Shared Debt, Consensus Groups & Personal Loan Tracker Dashboard',
       },
     ],
   },
   twitter: {
     card: 'summary_large_image',
     title: 'DebtSync | Free Shared Debt & Personal Loan Tracker',
-    description: 'Free, open-source shared debt tracker for personal loans and group expenses. Both people confirm terms and repayments, with optional APR.',
+    description: 'Free, open-source shared expense splitter, consensus group ledger with receipts, and personal loan tracker with mutual confirmation, edit suggestions, and optional APR.',
     images: ['/screenshots/dashboard-desktop.png'],
   },
   manifest: '/manifest.json',
@@ -91,17 +99,40 @@ export const metadata: Metadata = {
 
 const jsonLd = {
   '@context': 'https://schema.org',
-  '@type': 'WebApplication',
+  '@type': ['WebApplication', 'SoftwareApplication'],
   name: 'DebtSync',
   url: 'https://debt-sync.satya-nayak.dev',
-  description: 'Free, open-source shared debt tracker for personal loans and group expenses with mutual agreement confirmation and optional simple or compound APR.',
+  description: 'Free, open-source shared expense splitter, collaborative consensus group ledger, and personal loan tracker with mutual agreement confirmation, counterparty edit suggestions, privacy-first contacts, and optional simple or compound APR.',
   applicationCategory: 'FinanceApplication',
   operatingSystem: 'All',
+  isAccessibleForFree: true,
+  license: 'https://github.com/Satya-Siba-Nayak/Debt-Sync/blob/main/LICENSE',
+  codeRepository: 'https://github.com/Satya-Siba-Nayak/Debt-Sync',
   offers: {
     '@type': 'Offer',
     price: '0',
     priceCurrency: 'USD',
   },
+  featureList: [
+    'Collaborative Groups & Projects with >50% majority teammate consensus',
+    'Compressed receipt photo proofs (up to 4 photos, 5 MB limit) with RLS storage',
+    'Automatic minimum-transfer Who Pays Whom settlement equalizer',
+    'Counterparty Edit Suggestions on pending loans and split bills with live diff preview',
+    'Mutual two-sided confirmation for loans, bill splits, and repayments',
+    'Optional 0%, Simple, and Compound APR (daily, weekly, monthly, yearly)',
+    'Multi-currency support across 9 currencies (INR, USD, EUR, GBP, JPY, CAD, AUD, SGD, AED)',
+    'Privacy-first invite-only contacts with exact_match and invite_only lookup',
+    'Server-calibrated Network Trust Score (300–850 from 650 baseline)',
+    'UPI QR settlement, Balance Privacy Blur, and Dual Cryptographic Share Links',
+    'Installable PWA with native mobile bottom sheets, haptics, and weekly-capped reminders',
+    'CSV export and instant self-service account deletion',
+  ],
+  screenshot: [
+    'https://debt-sync.satya-nayak.dev/screenshots/dashboard-desktop.png',
+    'https://debt-sync.satya-nayak.dev/screenshots/groups-desktop.png',
+    'https://debt-sync.satya-nayak.dev/screenshots/directory-desktop.png',
+    'https://debt-sync.satya-nayak.dev/screenshots/debt-detail-upscroll-desktop.png',
+  ],
   author: {
     '@type': 'Person',
     name: 'Satya Nayak',
@@ -122,6 +153,7 @@ export default function RootLayout({
       <head>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
+        <link rel="alternate" type="text/plain" title="LLMs.txt" href="/llms.txt" />
         <script
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}

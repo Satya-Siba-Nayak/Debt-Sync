@@ -1,30 +1,35 @@
 # DebtSync
 
-> Free, open-source shared expense splitter and personal loan tracker with mutual two-sided confirmation, optional simple or compound APR calculation, and privacy-first contacts.
+> Free, open-source shared expense splitter, consensus group ledger, and personal loan tracker with mutual two-sided confirmation, counterparty edit suggestions, optional simple or compound APR calculation, and privacy-first contacts.
 
-DebtSync (https://debt-sync.satya-nayak.dev) is a non-custodial peer-to-peer ledger and record-keeping platform licensed under MIT. It requires zero bank login, does not hold funds, and does not process real-money transfers; participants settle directly via UPI QR, cash, or bank transfer and record verified repayments inside DebtSync.
+DebtSync (https://debt-sync.satya-nayak.dev) is a non-custodial peer-to-peer ledger and record-keeping platform licensed under the MIT License ($0 forever, zero ads, zero bank login). It does not hold funds or process real-money transfers; participants settle directly via UPI QR, cash, or bank transfer and record verified repayments inside DebtSync across 9 supported currencies (`INR`, `USD`, `EUR`, `GBP`, `JPY`, `CAD`, `AUD`, `SGD`, `AED`).
 
 ## Core Capabilities
 
-- **Two-Sided Agreement Consensus**: Loans start as pending proposals; both lender and borrower review terms, optional interest, and due dates before an agreement becomes active.
-- **Optional Simple & Compound APR**: Supports 0% friendly IOUs as well as Simple or Compound interest (daily, weekly, monthly, yearly) calculated continuously.
-- **UPI QR Settlement & Verified Receipts**: Pay directly via UPI QR, cash, or bank transfer with payment-method tags and reference IDs; lenders confirm receipt with 1 tap.
-- **Group Expense Splitting & Automatic Net Balances**: Split group bills equally or by custom shares across multiple participants and consolidate mutual IOUs with the same friend into one net balance.
-- **Privacy-First Invite-Only Contacts**: Supports `exact_match` and `invite_only` contact lookup, private per-owner contact placeholders, and revocable invite tokens with zero public directory enumeration.
-- **Balance Privacy Blur**: One-tap toggle to mask balances and transaction amounts across dashboards and lists when viewing in public.
-- **Dual Share Links (Public & Private)**: Read-only public receipt links mask emails and hide private notes; private links restrict access to verified participants.
-- **Data Ownership & Self-Service Deletion**: Export ledger history to CSV anytime and permanently delete your account instantly inside Settings → Account once open balances are zero (with email support fallback).
-- **Progressive Web App (PWA)**: Installable on iOS and Android with offline shell support and quota-limited reminders (Email 2/wk & Web Push 3/wk).
+- **Collaborative Groups & Projects (>50% Majority Consensus)**: Run shared trips, flats, or team projects at `/groups`. Attach up to 4 compressed receipt photos per expense (5 MB limit, RLS-protected `group-receipts` storage), require strictly >50% teammate approval (at least 2 of 3+ members), auto-reject unreachable expenses, invite peers via QR code or `/groups?join=<code>`, and auto-calculate minimum "Who Pays Whom" settlement transfers with verified settlement receipts.
+- **Counterparty Edit Suggestions**: Receivers who spot an error in a pending loan or split bill can propose changes (amount, currency, due date, interest terms, or notes) with a live diff preview instead of rejecting; the owner receives a notification and approves or rejects in one tap before final acceptance.
+- **Two-Sided Peer Ledger & Group Bill Splitting**: Loans and bills start as pending proposals until both sides confirm. Split dinners, trips, and rent equally or by custom shares, automatically offset reciprocal IOUs into one net balance, auto-merge shadow/placeholder contacts on signup, and settle multi-loan balances using smart avalanche bulk settlement.
+- **Optional Simple & Compound APR Engine**: Supports 0% interest-free IOUs as well as Simple or Compound interest (`daily`, `weekly`, `monthly`, `yearly`) with live continuous accrual breakdowns.
+- **Multi-Currency Support (9 Currencies)**: Native support for `INR (₹)`, `USD ($)`, `EUR (€)`, `GBP (£)`, `JPY (¥)`, `CAD (C$)`, `AUD (A$)`, `SGD (S$)`, and `AED` with live exchange rate lookup and strict per-currency balance separation.
+- **Privacy-First Invite-Only Contacts**: Supports `exact_match` and `invite_only` lookup modes, private per-owner contact placeholders, revocable invite tokens, and PostgreSQL Row-Level Security (RLS) with zero global directory enumeration.
+- **Server-Calibrated Network Trust Score (300–850)**: Built from a 650 baseline after the first confirmed agreement across 4 weighted pillars (Repayment Punctuality 38%, Principal Clearance 27%, Peer Breadth 15%, Dispute-Free Consensus 20%) without exposing private debt amounts.
+- **UPI QR Settlement, Balance Privacy Blur & Dual Share Links**: Settle directly via UPI QR, cash, or bank transfer with 1-tap verification. Toggle Balance Privacy Blur to mask amounts in public. Share either Participants-Only links (`/share?id=<uuid>&mode=participants`) or read-only Global Public links (`/share?id=<uuid>&token=gsh_<token>`) with masked emails and hidden private notes.
+- **Native Mobile PWA, Reminders & Full Data Ownership**: Installable on iOS and Android with swipe-to-dismiss bottom sheets, haptics, offline shell support, refined slate-teal desktop precision UI, weekly-capped reminders (Email 2/wk & Web Push 3/wk), CSV export, and instant self-service account deletion in Settings → Account.
 
 ## Pricing
 
 - Completely free and open source (MIT License): $0, zero ads, no bank login, no paid tiers.
 
+## Full Documentation
+
+- [LLMs Full Reference](https://debt-sync.satya-nayak.dev/llms-full.txt): Complete self-contained specification covering consensus formulas, edit suggestions, APR math, currencies, Trust Score pillars, route map, security/RLS architecture, India DPDP Act 2023 compliance, and FAQ.
+
 ## Public Pages
 
-- [Home](https://debt-sync.satya-nayak.dev/): Product overview, interactive feature previews, workflow, and FAQ.
+- [Home](https://debt-sync.satya-nayak.dev/): Product overview, release spotlight, feature specs, interactive browser demo, workflow, and FAQ.
 - [Create Account](https://debt-sync.satya-nayak.dev/signup): Free account registration (email, password, and optional phone number).
 - [Contact & Support](https://debt-sync.satya-nayak.dev/contact): Support channels, issue tracker, and account deletion assistance.
-- [Privacy Policy](https://debt-sync.satya-nayak.dev/privacy): Data handling, privacy-first contact rules, self-service deletion, and India DPDP Act compliance.
-- [Terms of Service](https://debt-sync.satya-nayak.dev/terms): Informational record-keeping disclaimers and MIT license terms.
-- [GitHub Repository](https://github.com/Satya-Siba-Nayak/Debt-Sync): Source code and issue tracker.
+- [Privacy Policy](https://debt-sync.satya-nayak.dev/privacy): Data handling, privacy-first contact rules, receipt storage, self-service deletion, and India DPDP Act 2023 compliance.
+- [Terms of Service](https://debt-sync.satya-nayak.dev/terms): Informational record-keeping disclaimers, consensus rules, and MIT license terms.
+- [Sample Public Receipt](https://debt-sync.satya-nayak.dev/share?id=81d9115e-d237-49eb-8be5-16bb3a9ea408&token=gsh_hitjra5bqn7dy2tsdf): Live read-only Global Public share receipt demonstrating email masking and hidden private notes.
+- [GitHub Repository](https://github.com/Satya-Siba-Nayak/Debt-Sync): Open-source code, migrations, and issue tracker.

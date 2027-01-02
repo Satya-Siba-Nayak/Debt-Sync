@@ -66,10 +66,26 @@ export function PublicFooter() {
             <ul className="space-y-2">
               <li>
                 <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#whats-new' : '/#whats-new'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  What&apos;s New
+                </Link>
+              </li>
+              <li>
+                <Link
                   href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'}
                   className="hover:text-[var(--primary)] transition-colors"
                 >
                   Features &amp; Split Bills
+                </Link>
+              </li>
+              <li>
+                <Link
+                  href={shouldKeepHomeQuery ? '/?home=true#screenshots-groups' : '/#screenshots-groups'}
+                  className="hover:text-[var(--primary)] transition-colors"
+                >
+                  Groups &amp; Consensus
                 </Link>
               </li>
               <li>
@@ -240,6 +256,13 @@ export function PublicFooter() {
             <Link href={contactHref} className="hover:text-[var(--primary)] hover:underline">
               Contact
             </Link>
+            <span>&bull;</span>
+            <a
+              href="/llms.txt"
+              className="hover:text-[var(--primary)] hover:underline"
+            >
+              llms.txt
+            </a>
             <span>&bull;</span>
             <a
               href="https://debt-sync.satya-nayak.dev/share?id=81d9115e-d237-49eb-8be5-16bb3a9ea408&token=gsh_hitjra5bqn7dy2tsdf"

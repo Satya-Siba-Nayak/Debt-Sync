@@ -1,13 +1,24 @@
 # https://www.robotstxt.org/robotstxt.html
+# LLM discovery:
+# https://debt-sync.satya-nayak.dev/llms.txt
+# https://debt-sync.satya-nayak.dev/llms-full.txt
+
 User-agent: *
 Allow: /
+Allow: /llms.txt
+Allow: /llms-full.txt
 Disallow: /api/
+Disallow: /auth/
 Disallow: /dash
-Disallow: /admin
-Disallow: /settings
+Disallow: /groups
 Disallow: /transactions
 Disallow: /directory
 Disallow: /analytics
-Disallow: /auth/
+Disallow: /settings
+Disallow: /admin
+Disallow: /accept
+
+# Note: /share is intentionally NOT disallowed so social crawlers can fetch
+# dynamic OpenGraph previews from functions/share.ts (the page itself emits noindex, nofollow).
 
 Sitemap: https://debt-sync.satya-nayak.dev/sitemap.xml

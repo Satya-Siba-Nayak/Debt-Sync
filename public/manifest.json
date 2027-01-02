@@ -1,14 +1,14 @@
 {
   "name": "DebtSync — Synced Ledgers. Zero Friction.",
   "short_name": "DebtSync",
-  "description": "Smart peer-to-peer ledger, interest engine, and debt management portal",
+  "description": "Free shared expense splitter, collaborative consensus groups with receipts, personal loan tracker, optional APR engine, and privacy-first contacts.",
   "start_url": "/dash",
   "scope": "/",
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "portrait",
-  "background_color": "#0b0f14",
-  "theme_color": "#0b0f14",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
   "categories": ["finance", "productivity", "utilities"],
   "icons": [
     {
@@ -45,9 +45,16 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
+      "name": "Groups & Projects",
+      "short_name": "Groups",
+      "description": "Manage consensus groups, receipts, and settlements",
+      "url": "/groups",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "Contacts Directory",
       "short_name": "Directory",
-      "description": "View peer ledgers and contacts",
+      "description": "View private peer ledgers and net balances",
       "url": "/directory",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },

@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPolicyPage() {
-  const lastUpdated = 'December 29, 2026';
+  const lastUpdated = 'January 2, 2027';
 
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col selection:bg-[var(--primary)] selection:text-[var(--on-primary)] transition-colors">
@@ -64,6 +64,9 @@ export default function PrivacyPolicyPage() {
                 <strong className="text-[var(--on-surface)]">Transaction &amp; Ledger Records:</strong> Amounts, currency, optional interest rules (Simple or Compound APR), dates, due dates, settlement status, and two-sided notes between participants. Zero bank login credentials are ever collected.
               </li>
               <li>
+                <strong className="text-[var(--on-surface)]">Collaborative Groups, Receipt Photos &amp; Edit Suggestions:</strong> Group expenses, consensus votes, and settlement records are visible strictly to fellow members of that group. Uploaded receipt photos (up to 4 per expense, 5 MB limit) are stored in the member-scoped <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">group-receipts</code> bucket protected by PostgreSQL Row-Level Security. Pending edit suggestion history is visible only to the participants on that transaction.
+              </li>
+              <li>
                 <strong className="text-[var(--on-surface)]">Repayment Receipts:</strong> Recorded repayment amounts, timestamps, verification status, dispute records, and optional payment method tags (UPI, Cash, Bank Transfer, or reference IDs).
               </li>
               <li>
@@ -110,7 +113,7 @@ export default function PrivacyPolicyPage() {
             <p>To operate reliably and securely, we use the following infrastructure sub-processors:</p>
             <ul className="list-disc pl-5 space-y-2">
               <li>
-                <strong className="text-[var(--on-surface)]">Supabase Inc.:</strong> Cloud PostgreSQL database, user authentication, Row-Level Security (RLS), and Edge Functions.
+                <strong className="text-[var(--on-surface)]">Supabase Inc.:</strong> Cloud PostgreSQL database, user authentication, Row-Level Security (RLS), Supabase Storage (avatars and member-scoped <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">group-receipts</code>), Realtime, and Edge Functions.
               </li>
               <li>
                 <strong className="text-[var(--on-surface)]">Brevo (formerly Sendinblue):</strong> Primary transactional email delivery for account authentication, invitations, and payment reminders.

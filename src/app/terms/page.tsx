@@ -12,7 +12,7 @@ export const metadata: Metadata = {
 };
 
 export default function TermsOfServicePage() {
-  const lastUpdated = 'December 29, 2026';
+  const lastUpdated = 'January 2, 2027';
 
   return (
     <div className="min-h-screen bg-[var(--surface)] text-[var(--on-surface)] flex flex-col selection:bg-[var(--primary)] selection:text-[var(--on-primary)] transition-colors">
@@ -78,6 +78,8 @@ export default function TermsOfServicePage() {
             </h2>
             <ul className="list-disc pl-5 space-y-2">
               <li>Proposed agreements remain <strong>Pending</strong> until the counterparty reviews and confirms the terms.</li>
+              <li><strong>Counterparty Edit Suggestions:</strong> Receivers may propose edits to a pending agreement (amount, currency, due date, interest terms, or notes); proposed changes require approval by the agreement creator before updating the pending record.</li>
+              <li><strong>Collaborative Groups &amp; Consensus Approvals:</strong> Group expenses require strictly &gt;50% teammate majority approval (at least 2 teammates in groups of 3+) before entering the group settlement equalizer. Expenses that can no longer reach majority are automatically rejected, and verified settlements require receiver confirmation.</li>
               <li>Contacts remain private through <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">exact_match</code> and <code className="font-mono text-xs bg-[var(--surface-container-high)] px-1.5 py-0.5 rounded">invite_only</code> discovery controls, private per-owner placeholder contacts, and revocable invite tokens.</li>
               <li>The creator of a pending agreement may edit or cancel it before acceptance.</li>
               <li>Logged repayments require lender verification. Contested receipts are marked <strong>Disputed</strong> to keep mutual records accurate.</li>

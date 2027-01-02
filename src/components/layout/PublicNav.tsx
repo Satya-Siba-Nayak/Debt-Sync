@@ -151,6 +151,12 @@ export function PublicNav({ currentPath }: PublicNavProps) {
           {/* Desktop Navigation Links */}
           <nav className="hidden md:flex items-center gap-6 text-sm" aria-label="Main navigation">
             <Link
+              href={shouldKeepHomeQuery ? '/?home=true#whats-new' : '/#whats-new'}
+              className={navLinkClass()}
+            >
+              What&apos;s New
+            </Link>
+            <Link
               href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'}
               className={navLinkClass()}
             >
@@ -250,6 +256,13 @@ export function PublicNav({ currentPath }: PublicNavProps) {
             className="md:hidden relative z-50 border-t border-[var(--outline-variant)]/20 bg-[var(--surface)] px-4 pt-3 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] space-y-3 text-sm shadow-lg max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain"
           >
             <div className="flex flex-col space-y-1">
+              <Link
+                href={shouldKeepHomeQuery ? '/?home=true#whats-new' : '/#whats-new'}
+                onClick={() => setIsMobileMenuOpen(false)}
+                className={mobileLinkClass()}
+              >
+                What&apos;s New
+              </Link>
               <Link
                 href={shouldKeepHomeQuery ? '/?home=true#features' : '/#features'}
                 onClick={() => setIsMobileMenuOpen(false)}
