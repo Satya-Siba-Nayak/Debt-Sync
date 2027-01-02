@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import type { Debt, SplitBillDetails } from '@/lib/types/database';
 import {
   SUPPORTED_CURRENCIES,
@@ -60,77 +61,81 @@ const SAMPLE_SHARE: TransactionShareMetadata = {
 
 describe('currency utilities', () => {
   it('exposes SUPPORTED_CURRENCIES with unique lowercase codes, names, and symbols', () => {
-    expect(SUPPORTED_CURRENCIES.length).toBeGreaterThanOrEqual(9);
+    assert.ok(SUPPORTED_CURRENCIES.length >= 9);
     const codes = SUPPORTED_CURRENCIES.map((c) => c.code);
-    expect(codes).toEqual(expect.arrayContaining(['inr', 'usd', 'eur', 'gbp', 'jpy', 'cad', 'aud', 'sgd', 'aed']));
-    expect(new Set(codes).size).toBe(codes.length);
+    for (const code of ['inr', 'usd', 'eur', 'gbp', 'jpy', 'cad', 'aud', 'sgd', 'aed']) {
+      assert.ok(codes.includes(code), `Missing currency code ${code}`);
+    }
+    assert.equal(new Set(codes).size, codes.length);
 
     for (const currency of SUPPORTED_CURRENCIES) {
-      expect(currency.code).toBe(currency.code.toLowerCase());
-      expect(currency.name.trim().length).toBeGreaterThan(0);
-      expect(currency.symbol.trim().length).toBeGreaterThan(0);
+      assert.equal(currency.code, currency.code.toLowerCase());
+      assert.ok(currency.name.trim().length > 0);
+      assert.ok(currency.symbol.trim().length > 0);
     }
   });
 
   it('formats currencies with Indian grouping for INR, minus sign before symbol, and zero decimals for JPY/KRW', () => {
-    expect(formatCurrency(1234567, 'inr')).toBe('₹12,34,567');
-    expect(formatCurrency(1234.5, 'inr', { showDecimals: true })).toBe('₹1,234.50');
-    expect(formatCurrency(-500, 'inr')).toBe('-₹500');
-    expect(formatCurrency(-500.25, 'USD', { showDecimals: true })).toBe('-$500.25');
-    expect(formatCurrency(1500.75, 'jpy', { showDecimals: true })).toBe('¥1,501');
-    expect(formatCurrency(5000.4, 'krw', { showDecimals: true })).toBe('₩5,000');
-    expect(formatCurrency(-1200, 'usd', { includeSymbol: false, showDecimals: true })).toBe('-1,200.00');
-    expect(formatCurrency(42, 'xyz')).toBe('XYZ 42');
-    expect(formatCurrency(Number.NaN, 'inr')).toBe('₹0');
-    expect(formatCurrency(Number.POSITIVE_INFINITY, 'usd')).toBe('$0');
+    assert.equal(formatCurrency(1234567, 'inr'), '₹12,34,567');
+    assert.equal(formatCurrency(1234.5, 'inr', { showDecimals: true }), '₹1,234.50');
+    assert.equal(formatCurrency(-500, 'inr'), '-₹500');
+    assert.equal(formatCurrency(-500.25, 'USD', { showDecimals: true }), '-$500.25');
+    assert.equal(formatCurrency(1500.75, 'jpy', { showDecimals: true }), '¥1,501');
+    assert.equal(formatCurrency(5000.4, 'krw', { showDecimals: true }), '₩5,000');
+    assert.equal(formatCurrency(-1200, 'usd', { includeSymbol: false, showDecimals: true }), '-1,200.00');
+    assert.equal(formatCurrency(42, 'xyz'), 'XYZ 42');
+    assert.equal(formatCurrency(Number.NaN, 'inr'), '₹0');
+    assert.equal(formatCurrency(Number.POSITIVE_INFINITY, 'usd'), '$0');
   });
 
   it('formats multi-currency summaries without summing unlike currencies', () => {
-    expect(
-      formatMultiCurrencySummary({ inr: 125000, usd: 45.5, eur: 0.005, gbp: -20 }, 'INR')
-    ).toEqual({
-      primary: '₹1,25,000',
-      secondary: ['$46', '-£20'],
-    });
+    assert.deepEqual(
+      formatMultiCurrencySummary({ inr: 125000, usd: 45.5, eur: 0.005, gbp: -20 }, 'INR'),
+      {
+        primary: '₹1,25,000',
+        secondary: ['$46', '-£20'],
+      }
+    );
 
-    expect(
-      formatMultiCurrencySummary({ usd: 12.34 }, 'inr', true)
-    ).toEqual({
-      primary: '₹0.00',
-      secondary: ['$12.34'],
-    });
+    assert.deepEqual(
+      formatMultiCurrencySummary({ usd: 12.34 }, 'inr', true),
+      {
+        primary: '₹0.00',
+        secondary: ['$12.34'],
+      }
+    );
   });
 });
 
 describe('split-bills metadata utilities', () => {
   it('strips [SPLIT:...], [SHARE:...], admin purge tags, and legacy prefixes from notes', () => {
     const complexNotes = `[SPLIT:${JSON.stringify(SAMPLE_SPLIT)}] [SHARE:${JSON.stringify(SAMPLE_SHARE)}] Seafood platter & drinks`;
-    expect(getCleanDebtNotes(complexNotes)).toBe('Seafood platter & drinks');
+    assert.equal(getCleanDebtNotes(complexNotes), 'Seafood platter & drinks');
 
     const withPurgeTag = `[SPLIT:${JSON.stringify(SAMPLE_SPLIT)}] [ADMIN_PURGED: duplicate] Team lunch`;
-    expect(getCleanDebtNotes(withPurgeTag)).toBe('Team lunch');
+    assert.equal(getCleanDebtNotes(withPurgeTag), 'Team lunch');
 
     const withLegacyPrefix = 'Group Split Bill - Cab to airport';
-    expect(getCleanDebtNotes(withLegacyPrefix)).toBe('Cab to airport');
+    assert.equal(getCleanDebtNotes(withLegacyPrefix), 'Cab to airport');
 
-    expect(getCleanDebtNotes('[TRANSACTION PURGED BY ADMIN: policy]')).toBe('');
-    expect(getCleanDebtNotes(null)).toBe('');
-    expect(getCleanDebtNotes(undefined)).toBe('');
-    expect(getCleanDebtNotes('')).toBe('');
+    assert.equal(getCleanDebtNotes('[TRANSACTION PURGED BY ADMIN: policy]'), '');
+    assert.equal(getCleanDebtNotes(null), '');
+    assert.equal(getCleanDebtNotes(undefined), '');
+    assert.equal(getCleanDebtNotes(''), '');
   });
 
   it('parses SplitBillDetails from JSONB objects, JSON strings, and [SPLIT:...] note fallbacks', () => {
-    expect(parseSplitDetails({ split_details: SAMPLE_SPLIT })).toEqual(SAMPLE_SPLIT);
-    expect(parseSplitDetails({ split_details: JSON.stringify(SAMPLE_SPLIT) })).toEqual(SAMPLE_SPLIT);
+    assert.deepEqual(parseSplitDetails({ split_details: SAMPLE_SPLIT }), SAMPLE_SPLIT);
+    assert.deepEqual(parseSplitDetails({ split_details: JSON.stringify(SAMPLE_SPLIT) }), SAMPLE_SPLIT);
 
     const combinedNotes = `[SPLIT:${JSON.stringify(SAMPLE_SPLIT)}] [SHARE:${JSON.stringify(SAMPLE_SHARE)}] Dinner share`;
-    expect(parseSplitDetails({ notes: combinedNotes })).toEqual(SAMPLE_SPLIT);
+    assert.deepEqual(parseSplitDetails({ notes: combinedNotes }), SAMPLE_SPLIT);
 
-    expect(parseSplitDetails(null)).toBeNull();
-    expect(parseSplitDetails(undefined)).toBeNull();
-    expect(parseSplitDetails('plain string')).toBeNull();
-    expect(parseSplitDetails({ split_details: '{broken json' })).toBeNull();
-    expect(parseSplitDetails({ notes: '[SPLIT:{"unrelated":true}] note' })).toBeNull();
+    assert.equal(parseSplitDetails(null), null);
+    assert.equal(parseSplitDetails(undefined), null);
+    assert.equal(parseSplitDetails('plain string'), null);
+    assert.equal(parseSplitDetails({ split_details: '{broken json' }), null);
+    assert.equal(parseSplitDetails({ notes: '[SPLIT:{"unrelated":true}] note' }), null);
   });
 
   it('preserves both [SPLIT:...] and [SHARE:...] tags cleanly in buildDebtNotesWithMetadata', () => {
@@ -140,27 +145,27 @@ describe('split-bills metadata utilities', () => {
       userNote: 'Original note',
     });
 
-    expect(initial).toContain('[SPLIT:');
-    expect(initial).toContain('[SHARE:');
-    expect(parseSplitDetails({ notes: initial })).toEqual(SAMPLE_SPLIT);
-    expect(parseShareMetadata({ notes: initial })).toEqual(SAMPLE_SHARE);
-    expect(getCleanDebtNotes(initial)).toBe('Original note');
+    assert.ok(initial.includes('[SPLIT:'));
+    assert.ok(initial.includes('[SHARE:'));
+    assert.deepEqual(parseSplitDetails({ notes: initial }), SAMPLE_SPLIT);
+    assert.deepEqual(parseShareMetadata({ notes: initial }), SAMPLE_SHARE);
+    assert.equal(getCleanDebtNotes(initial), 'Original note');
 
     // Updating only userNote preserves both metadata tags intact
     const updatedUserNote = buildDebtNotesWithMetadata(initial, {
       userNote: 'Updated dinner note',
     });
-    expect(parseSplitDetails({ notes: updatedUserNote })).toEqual(SAMPLE_SPLIT);
-    expect(parseShareMetadata({ notes: updatedUserNote })).toEqual(SAMPLE_SHARE);
-    expect(getCleanDebtNotes(updatedUserNote)).toBe('Updated dinner note');
+    assert.deepEqual(parseSplitDetails({ notes: updatedUserNote }), SAMPLE_SPLIT);
+    assert.deepEqual(parseShareMetadata({ notes: updatedUserNote }), SAMPLE_SHARE);
+    assert.equal(getCleanDebtNotes(updatedUserNote), 'Updated dinner note');
 
     // Explicitly clearing one tag preserves the other tag and the user note
     const withoutShare = buildDebtNotesWithMetadata(updatedUserNote, {
       shareMetadata: null,
     });
-    expect(parseSplitDetails({ notes: withoutShare })).toEqual(SAMPLE_SPLIT);
-    expect(parseShareMetadata({ notes: withoutShare })).toBeNull();
-    expect(getCleanDebtNotes(withoutShare)).toBe('Updated dinner note');
+    assert.deepEqual(parseSplitDetails({ notes: withoutShare }), SAMPLE_SPLIT);
+    assert.equal(parseShareMetadata({ notes: withoutShare }), null);
+    assert.equal(getCleanDebtNotes(withoutShare), 'Updated dinner note');
 
     // Works with full Debt object having native split_details column
     const debtObj: Partial<Debt> = {
@@ -169,33 +174,33 @@ describe('split-bills metadata utilities', () => {
       notes: `[SHARE:${JSON.stringify(SAMPLE_SHARE)}] Keep me`,
     };
     const rebuilt = buildDebtNotesWithMetadata(debtObj as Debt, { userNote: 'Synced note' });
-    expect(parseSplitDetails({ notes: rebuilt })).toEqual(SAMPLE_SPLIT);
-    expect(parseShareMetadata({ notes: rebuilt })).toEqual(SAMPLE_SHARE);
-    expect(getCleanDebtNotes(rebuilt)).toBe('Synced note');
+    assert.deepEqual(parseSplitDetails({ notes: rebuilt }), SAMPLE_SPLIT);
+    assert.deepEqual(parseShareMetadata({ notes: rebuilt }), SAMPLE_SHARE);
+    assert.equal(getCleanDebtNotes(rebuilt), 'Synced note');
   });
 });
 
 describe('upi-link utilities', () => {
   it('validates UPI VPA formats accurately', () => {
-    expect(isValidUPIId('satya@upi')).toBe(true);
-    expect(isValidUPIId('user.name-1_2@okhdfcbank')).toBe(true);
-    expect(isValidUPIId('  alice@ybl  ')).toBe(true);
+    assert.equal(isValidUPIId('satya@upi'), true);
+    assert.equal(isValidUPIId('user.name-1_2@okhdfcbank'), true);
+    assert.equal(isValidUPIId('  alice@ybl  '), true);
 
-    expect(isValidUPIId('')).toBe(false);
-    expect(isValidUPIId('invalid')).toBe(false);
-    expect(isValidUPIId('user@')).toBe(false);
-    expect(isValidUPIId('@upi')).toBe(false);
-    expect(isValidUPIId('user@123bank')).toBe(false);
-    expect(isValidUPIId('user name@upi')).toBe(false);
-    expect(isValidUPIId('a@b@c')).toBe(false);
+    assert.equal(isValidUPIId(''), false);
+    assert.equal(isValidUPIId('invalid'), false);
+    assert.equal(isValidUPIId('user@'), false);
+    assert.equal(isValidUPIId('@upi'), false);
+    assert.equal(isValidUPIId('user@123bank'), false);
+    assert.equal(isValidUPIId('user name@upi'), false);
+    assert.equal(isValidUPIId('a@b@c'), false);
   });
 
   it('returns empty string for empty VPA or non-INR currencies', () => {
-    expect(generateUPILink('', 'Aarav', 500, 'INR')).toBe('');
-    expect(generateUPILink('aarav@upi', 'Aarav', 500, 'USD')).toBe('');
-    expect(generateUPILink('aarav@upi', 'Aarav', 500, 'eur')).toBe('');
-    expect(generateUPILink('aarav@upi', 'Aarav', 500, 'GBP')).toBe('');
-    expect(generateUPILink('aarav@upi', 'Aarav', 500, 'jpy')).toBe('');
+    assert.equal(generateUPILink('', 'Aarav', 500, 'INR'), '');
+    assert.equal(generateUPILink('aarav@upi', 'Aarav', 500, 'USD'), '');
+    assert.equal(generateUPILink('aarav@upi', 'Aarav', 500, 'eur'), '');
+    assert.equal(generateUPILink('aarav@upi', 'Aarav', 500, 'GBP'), '');
+    assert.equal(generateUPILink('aarav@upi', 'Aarav', 500, 'jpy'), '');
   });
 
   it('encodes compliant INR UPI URIs with sanitized payee name, amount, and transaction note', () => {
@@ -207,22 +212,23 @@ describe('upi-link utilities', () => {
       'DebtSync #42 — Goa Split!'
     );
 
-    expect(link).toBe(
+    assert.equal(
+      link,
       'upi://pay?pa=aarav.kumar%40okhdfcbank&pn=Aarav%20Cafe&am=1234.50&cu=INR&tn=DebtSync%2042%20Goa%20Split'
     );
   });
 
   it('omits am for missing/non-positive amounts and handles fallback payee name and 50-char truncation', () => {
     const noAmount = generateUPILink('meera@ybl', '', 0, 'INR');
-    expect(noAmount).toBe('upi://pay?pa=meera%40ybl&pn=Counterparty&cu=INR');
+    assert.equal(noAmount, 'upi://pay?pa=meera%40ybl&pn=Counterparty&cu=INR');
 
     const negativeAmount = generateUPILink('meera@ybl', '!!!', -25, 'INR', '   ');
-    expect(negativeAmount).toBe('upi://pay?pa=meera%40ybl&pn=Counterparty&cu=INR');
+    assert.equal(negativeAmount, 'upi://pay?pa=meera%40ybl&pn=Counterparty&cu=INR');
 
     const longText = 'A'.repeat(75);
     const truncated = generateUPILink('meera@ybl', longText, 99.9, 'INR', longText);
-    expect(truncated).toContain(`pn=${'A'.repeat(50)}`);
-    expect(truncated).toContain(`tn=${'A'.repeat(50)}`);
-    expect(truncated).toContain('am=99.90');
+    assert.ok(truncated.includes(`pn=${'A'.repeat(50)}`));
+    assert.ok(truncated.includes(`tn=${'A'.repeat(50)}`));
+    assert.ok(truncated.includes('am=99.90'));
   });
 });

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import {
   calculateRequiredApprovals,
   computeEqualSplitShares,
@@ -19,7 +20,7 @@ const balanceById = (
   Object.fromEntries(balances.map((b) => [b.userId, b]));
 
 describe('calculateRequiredApprovals', () => {
-  it.each([
+  const cases: Array<[number, number]> = [
     [0, 0],
     [1, 0],
     [2, 1],
@@ -29,36 +30,40 @@ describe('calculateRequiredApprovals', () => {
     [6, 3],
     [7, 4],
     [10, 5],
-  ])('returns %i required approvals for %i members', (memberCount, expected) => {
-    expect(calculateRequiredApprovals(memberCount)).toBe(expected);
-  });
+  ];
+
+  for (const [memberCount, expected] of cases) {
+    it(`returns ${expected} required approvals for ${memberCount} members`, () => {
+      assert.equal(calculateRequiredApprovals(memberCount), expected);
+    });
+  }
 });
 
 describe('computeEqualSplitShares', () => {
   it('splits ₹100 three ways so shares sum strictly to 100.00', () => {
     const shares = computeEqualSplitShares(100, ['u1', 'u2', 'u3']);
 
-    expect(Object.keys(shares)).toEqual(['u1', 'u2', 'u3']);
-    expect(shares.u1).toBe(33.34);
-    expect(shares.u2).toBe(33.33);
-    expect(shares.u3).toBe(33.33);
-    expect(sumValues(shares)).toBe(100);
+    assert.deepEqual(Object.keys(shares), ['u1', 'u2', 'u3']);
+    assert.equal(shares.u1, 33.34);
+    assert.equal(shares.u2, 33.33);
+    assert.equal(shares.u3, 33.33);
+    assert.equal(sumValues(shares), 100);
   });
 
   it('returns an empty object for an empty participant list or non-positive amount', () => {
-    expect(computeEqualSplitShares(100, [])).toEqual({});
-    expect(computeEqualSplitShares(0, ['u1', 'u2'])).toEqual({});
-    expect(computeEqualSplitShares(-50, ['u1', 'u2'])).toEqual({});
+    assert.deepEqual(computeEqualSplitShares(100, []), {});
+    assert.deepEqual(computeEqualSplitShares(0, ['u1', 'u2']), {});
+    assert.deepEqual(computeEqualSplitShares(-50, ['u1', 'u2']), {});
   });
 
   it('deduplicates participant IDs and handles uneven remainders cleanly', () => {
-    expect(computeEqualSplitShares(250.5, ['u1'])).toEqual({ u1: 250.5 });
+    assert.deepEqual(computeEqualSplitShares(250.5, ['u1']), { u1: 250.5 });
 
     const deduped = computeEqualSplitShares(100, ['u1', ' u1 ', 'u2']);
-    expect(deduped).toEqual({ u1: 50, u2: 50 });
+    assert.deepEqual(deduped, { u1: 50, u2: 50 });
 
     const sevenWay = computeEqualSplitShares(10, ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
-    expect(sumValues(sevenWay)).toBe(10);
+    assert.equal(sumValues(sevenWay), 10);
   });
 });
 
@@ -70,14 +75,14 @@ describe('getExpenseConsensusProgress', () => {
       3
     );
 
-    expect(progress.approveCount).toBe(0);
-    expect(progress.rejectCount).toBe(0);
-    expect(progress.requiredApprovals).toBe(2);
-    expect(progress.otherMembers).toBe(2);
-    expect(progress.isApproved).toBe(false);
-    expect(progress.isRejected).toBe(false);
-    expect(progress.remainingApprovals).toBe(2);
-    expect(progress.progressPct).toBe(0);
+    assert.equal(progress.approveCount, 0);
+    assert.equal(progress.rejectCount, 0);
+    assert.equal(progress.requiredApprovals, 2);
+    assert.equal(progress.otherMembers, 2);
+    assert.equal(progress.isApproved, false);
+    assert.equal(progress.isRejected, false);
+    assert.equal(progress.remainingApprovals, 2);
+    assert.equal(progress.progressPct, 0);
   });
 
   it('deduplicates repeated voter entries keeping the latest vote', () => {
@@ -91,12 +96,12 @@ describe('getExpenseConsensusProgress', () => {
       3
     );
 
-    expect(progress.approveCount).toBe(1);
-    expect(progress.rejectCount).toBe(0);
-    expect(progress.isApproved).toBe(false);
-    expect(progress.isRejected).toBe(false);
-    expect(progress.remainingApprovals).toBe(1);
-    expect(progress.progressPct).toBe(50);
+    assert.equal(progress.approveCount, 1);
+    assert.equal(progress.rejectCount, 0);
+    assert.equal(progress.isApproved, false);
+    assert.equal(progress.isRejected, false);
+    assert.equal(progress.remainingApprovals, 1);
+    assert.equal(progress.progressPct, 50);
 
     // Out-of-order timestamps: later timestamp wins even if earlier in array
     const switched = getExpenseConsensusProgress(
@@ -107,9 +112,9 @@ describe('getExpenseConsensusProgress', () => {
       ],
       3
     );
-    expect(switched.approveCount).toBe(0);
-    expect(switched.rejectCount).toBe(1);
-    expect(switched.isRejected).toBe(true);
+    assert.equal(switched.approveCount, 0);
+    assert.equal(switched.rejectCount, 1);
+    assert.equal(switched.isRejected, true);
   });
 
   it('marks approved when approveCount >= requiredApprovals', () => {
@@ -122,12 +127,12 @@ describe('getExpenseConsensusProgress', () => {
       3
     );
 
-    expect(progress.approveCount).toBe(2);
-    expect(progress.requiredApprovals).toBe(2);
-    expect(progress.isApproved).toBe(true);
-    expect(progress.isRejected).toBe(false);
-    expect(progress.remainingApprovals).toBe(0);
-    expect(progress.progressPct).toBe(100);
+    assert.equal(progress.approveCount, 2);
+    assert.equal(progress.requiredApprovals, 2);
+    assert.equal(progress.isApproved, true);
+    assert.equal(progress.isRejected, false);
+    assert.equal(progress.remainingApprovals, 0);
+    assert.equal(progress.progressPct, 100);
   });
 
   it('marks rejected immediately when rejectCount > (otherMembers - requiredApprovals)', () => {
@@ -139,13 +144,13 @@ describe('getExpenseConsensusProgress', () => {
       3
     );
 
-    expect(threeMemberReject.approveCount).toBe(0);
-    expect(threeMemberReject.rejectCount).toBe(1);
-    expect(threeMemberReject.otherMembers).toBe(2);
-    expect(threeMemberReject.requiredApprovals).toBe(2);
-    expect(threeMemberReject.maxRejectsBeforeReject).toBe(0);
-    expect(threeMemberReject.isApproved).toBe(false);
-    expect(threeMemberReject.isRejected).toBe(true);
+    assert.equal(threeMemberReject.approveCount, 0);
+    assert.equal(threeMemberReject.rejectCount, 1);
+    assert.equal(threeMemberReject.otherMembers, 2);
+    assert.equal(threeMemberReject.requiredApprovals, 2);
+    assert.equal(threeMemberReject.maxRejectsBeforeReject, 0);
+    assert.equal(threeMemberReject.isApproved, false);
+    assert.equal(threeMemberReject.isRejected, true);
   });
 
   it('handles 4-member and 5-member partial voting accurately', () => {
@@ -158,12 +163,12 @@ describe('getExpenseConsensusProgress', () => {
       ],
       4
     );
-    expect(fourPendingAfterOneReject.approveCount).toBe(1);
-    expect(fourPendingAfterOneReject.rejectCount).toBe(1);
-    expect(fourPendingAfterOneReject.maxRejectsBeforeReject).toBe(1);
-    expect(fourPendingAfterOneReject.isApproved).toBe(false);
-    expect(fourPendingAfterOneReject.isRejected).toBe(false);
-    expect(fourPendingAfterOneReject.remainingApprovals).toBe(1);
+    assert.equal(fourPendingAfterOneReject.approveCount, 1);
+    assert.equal(fourPendingAfterOneReject.rejectCount, 1);
+    assert.equal(fourPendingAfterOneReject.maxRejectsBeforeReject, 1);
+    assert.equal(fourPendingAfterOneReject.isApproved, false);
+    assert.equal(fourPendingAfterOneReject.isRejected, false);
+    assert.equal(fourPendingAfterOneReject.remainingApprovals, 1);
 
     const fourApproved = getExpenseConsensusProgress(
       { paid_by: 'u1', required_approvals: 2, status: 'pending' },
@@ -174,8 +179,8 @@ describe('getExpenseConsensusProgress', () => {
       ],
       4
     );
-    expect(fourApproved.isApproved).toBe(true);
-    expect(fourApproved.isRejected).toBe(false);
+    assert.equal(fourApproved.isApproved, true);
+    assert.equal(fourApproved.isRejected, false);
 
     const fourRejected = getExpenseConsensusProgress(
       { paid_by: 'u1', required_approvals: 2, status: 'pending' },
@@ -185,8 +190,8 @@ describe('getExpenseConsensusProgress', () => {
       ],
       4
     );
-    expect(fourRejected.isApproved).toBe(false);
-    expect(fourRejected.isRejected).toBe(true);
+    assert.equal(fourRejected.isApproved, false);
+    assert.equal(fourRejected.isRejected, true);
 
     // 5-member group => otherMembers = 4, requiredApprovals = 3, maxRejectsBeforeReject = 1
     const fivePending = getExpenseConsensusProgress(
@@ -198,13 +203,13 @@ describe('getExpenseConsensusProgress', () => {
       ],
       5
     );
-    expect(fivePending.approveCount).toBe(2);
-    expect(fivePending.rejectCount).toBe(1);
-    expect(fivePending.maxRejectsBeforeReject).toBe(1);
-    expect(fivePending.isApproved).toBe(false);
-    expect(fivePending.isRejected).toBe(false);
-    expect(fivePending.remainingApprovals).toBe(1);
-    expect(fivePending.progressPct).toBe(67);
+    assert.equal(fivePending.approveCount, 2);
+    assert.equal(fivePending.rejectCount, 1);
+    assert.equal(fivePending.maxRejectsBeforeReject, 1);
+    assert.equal(fivePending.isApproved, false);
+    assert.equal(fivePending.isRejected, false);
+    assert.equal(fivePending.remainingApprovals, 1);
+    assert.equal(fivePending.progressPct, 67);
 
     const fiveRejected = getExpenseConsensusProgress(
       { paid_by: 'u1', required_approvals: 3, status: 'pending' },
@@ -215,8 +220,8 @@ describe('getExpenseConsensusProgress', () => {
       ],
       5
     );
-    expect(fiveRejected.isApproved).toBe(false);
-    expect(fiveRejected.isRejected).toBe(true);
+    assert.equal(fiveRejected.isApproved, false);
+    assert.equal(fiveRejected.isRejected, true);
   });
 });
 
@@ -247,13 +252,13 @@ describe('computeGroupMemberBalances', () => {
     ];
 
     const balances = computeGroupMemberBalances(memberIds, expenses, settlements);
-    expect(sumBalances(balances)).toBe(0);
+    assert.equal(sumBalances(balances), 0);
     for (const entry of balances) {
-      expect(entry.netBalance).toBe(0);
-      expect(entry.totalPaid).toBe(0);
-      expect(entry.totalShare).toBe(0);
-      expect(entry.settlementsPaid).toBe(0);
-      expect(entry.settlementsReceived).toBe(0);
+      assert.equal(entry.netBalance, 0);
+      assert.equal(entry.totalPaid, 0);
+      assert.equal(entry.totalShare, 0);
+      assert.equal(entry.settlementsPaid, 0);
+      assert.equal(entry.settlementsReceived, 0);
     }
   });
 
@@ -294,7 +299,7 @@ describe('computeGroupMemberBalances', () => {
     // a: +100 - 33.34 - 50 = +16.66
     // b: -33.33 + 200 - 50 - 50 (received settlement) = +66.67
     // c: -33.33 - 100 + 50 (paid settlement) = -83.33
-    expect(byId.a).toEqual({
+    assert.deepEqual(byId.a, {
       userId: 'a',
       totalPaid: 100,
       totalShare: 83.34,
@@ -302,7 +307,7 @@ describe('computeGroupMemberBalances', () => {
       settlementsReceived: 0,
       netBalance: 16.66,
     });
-    expect(byId.b).toEqual({
+    assert.deepEqual(byId.b, {
       userId: 'b',
       totalPaid: 200,
       totalShare: 83.33,
@@ -310,7 +315,7 @@ describe('computeGroupMemberBalances', () => {
       settlementsReceived: 50,
       netBalance: 66.67,
     });
-    expect(byId.c).toEqual({
+    assert.deepEqual(byId.c, {
       userId: 'c',
       totalPaid: 0,
       totalShare: 133.33,
@@ -318,7 +323,7 @@ describe('computeGroupMemberBalances', () => {
       settlementsReceived: 0,
       netBalance: -83.33,
     });
-    expect(sumBalances(balances)).toBe(0);
+    assert.equal(sumBalances(balances), 0);
   });
 });
 
@@ -330,7 +335,7 @@ describe('simplifyGroupDebts', () => {
       { userId: 'c', netBalance: 100 },
     ]);
 
-    expect(transfers).toEqual([{ fromUserId: 'a', toUserId: 'c', amount: 100 }]);
+    assert.deepEqual(transfers, [{ fromUserId: 'a', toUserId: 'c', amount: 100 }]);
   });
 
   it('produces minimal transfers for a 4-person complex trip that zero out every balance', () => {
@@ -357,11 +362,11 @@ describe('simplifyGroupDebts', () => {
     ];
     // Net balances: a = +800, b = -50, c = -250, d = -500
     const balances = computeGroupMemberBalances(memberIds, expenses, []);
-    expect(sumBalances(balances)).toBe(0);
+    assert.equal(sumBalances(balances), 0);
 
     const transfers = simplifyGroupDebts(balances);
-    expect(transfers.length).toBeLessThanOrEqual(3);
-    expect(transfers).toEqual([
+    assert.ok(transfers.length <= 3);
+    assert.deepEqual(transfers, [
       { fromUserId: 'd', toUserId: 'a', amount: 500 },
       { fromUserId: 'c', toUserId: 'a', amount: 250 },
       { fromUserId: 'b', toUserId: 'a', amount: 50 },
@@ -371,32 +376,34 @@ describe('simplifyGroupDebts', () => {
       balances.map((b) => [b.userId, b.netBalance])
     );
     for (const t of transfers) {
-      expect(t.amount).toBeGreaterThan(0);
+      assert.ok(t.amount > 0);
       remaining[t.fromUserId] = Math.round((remaining[t.fromUserId] + t.amount) * 100) / 100;
       remaining[t.toUserId] = Math.round((remaining[t.toUserId] - t.amount) * 100) / 100;
     }
 
     for (const id of memberIds) {
-      expect(remaining[id]).toBe(0);
+      assert.equal(remaining[id], 0);
     }
   });
 
   it('returns empty array when already settled or only sub-cent floating noise exists', () => {
-    expect(
+    assert.deepEqual(
       simplifyGroupDebts([
         { userId: 'a', netBalance: 0 },
         { userId: 'b', netBalance: 0 },
         { userId: 'c', netBalance: 0 },
-      ])
-    ).toEqual([]);
-    expect(simplifyGroupDebts([])).toEqual([]);
-    expect(
+      ]),
+      []
+    );
+    assert.deepEqual(simplifyGroupDebts([]), []);
+    assert.deepEqual(
       simplifyGroupDebts([
         { userId: 'a', netBalance: 0.004 },
         { userId: 'b', netBalance: -0.004 },
         { userId: 'c', netBalance: 0.001 },
         { userId: 'd', netBalance: -0.001 },
-      ])
-    ).toEqual([]);
+      ]),
+      []
+    );
   });
 });

@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "vitest run",
+    "test": "node --import ./scripts/ts-loader.mjs --test tests/*.test.ts",
     "deploy:cron": "wrangler deploy --config workers/debtsync-reminders-cron/wrangler.toml"
   },
   "dependencies": {
@@ -33,7 +33,6 @@
     "eslint": "^9",
     "eslint-config-next": "16.3.4",
     "tailwindcss": "^4",
-    "typescript": "^5",
-    "vitest": "^3.2.4"
+    "typescript": "^5"
   }
 }

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import assert from 'node:assert/strict';
+import { afterEach, describe, it, mock } from 'node:test';
 import type { Debt, Payment } from '@/lib/types/database';
 import {
   SETTLEMENT_TOLERANCE,
@@ -12,6 +13,14 @@ import {
 const BASE_CREATED_AT = '2026-01-01T00:00:00.000Z';
 const ONE_YEAR_LATER = new Date('2027-01-01T00:00:00.000Z');
 const DAY_MS = 1000 * 60 * 60 * 24;
+
+function assertCloseTo(actual: number, expected: number, digits = 8): void {
+  const tolerance = Math.pow(10, -digits) / 2;
+  assert.ok(
+    Math.abs(actual - expected) < tolerance,
+    `Expected ${actual} to be close to ${expected} (tolerance ${tolerance})`
+  );
+}
 
 function makeDebt(overrides: Partial<Debt> = {}): Debt {
   return {
@@ -52,60 +61,64 @@ function makePayment(overrides: Partial<Payment> = {}): Payment {
 }
 
 afterEach(() => {
-  vi.useRealTimers();
+  mock.timers.reset();
 });
 
 describe('round2', () => {
   it('rounds positive values accurately to 2 decimal places', () => {
-    expect(round2(0)).toBe(0);
-    expect(round2(10.125)).toBe(10.13);
-    expect(round2(1.005)).toBe(1.01);
-    expect(round2(33.333333)).toBe(33.33);
-    expect(round2(99.999)).toBe(100);
+    assert.equal(round2(0), 0);
+    assert.equal(round2(10.125), 10.13);
+    assert.equal(round2(1.005), 1.01);
+    assert.equal(round2(33.333333), 33.33);
+    assert.equal(round2(99.999), 100);
   });
 
   it('rounds negative values and propagates NaN safely', () => {
-    expect(round2(-5.556)).toBe(-5.56);
-    expect(round2(-12.341)).toBe(-12.34);
-    expect(Number.isNaN(round2(Number.NaN))).toBe(true);
+    assert.equal(round2(-5.556), -5.56);
+    assert.equal(round2(-12.341), -12.34);
+    assert.equal(Number.isNaN(round2(Number.NaN)), true);
   });
 });
 
 describe('SETTLEMENT_TOLERANCE', () => {
   it('is 0.01 (one cent / paisa)', () => {
-    expect(SETTLEMENT_TOLERANCE).toBe(0.01);
+    assert.equal(SETTLEMENT_TOLERANCE, 0.01);
   });
 });
 
 describe('isVerifiedEffectivePayment', () => {
   it('returns true for verified non-disputed payments', () => {
-    expect(isVerifiedEffectivePayment(makePayment({ is_verified: true, note: null }))).toBe(true);
-    expect(isVerifiedEffectivePayment(makePayment({ is_verified: true, note: 'UPI ref 123' }))).toBe(true);
+    assert.equal(isVerifiedEffectivePayment(makePayment({ is_verified: true, note: null })), true);
+    assert.equal(isVerifiedEffectivePayment(makePayment({ is_verified: true, note: 'UPI ref 123' })), true);
   });
 
   it('returns false for unverified, undefined, or disputed payments', () => {
-    expect(isVerifiedEffectivePayment(makePayment({ is_verified: false, note: null }))).toBe(false);
-    expect(isVerifiedEffectivePayment(makePayment({ is_verified: undefined, note: null }))).toBe(false);
-    expect(
-      isVerifiedEffectivePayment(makePayment({ is_verified: true, note: '[DISPUTED] Incorrect UTR' }))
-    ).toBe(false);
+    assert.equal(isVerifiedEffectivePayment(makePayment({ is_verified: false, note: null })), false);
+    assert.equal(isVerifiedEffectivePayment(makePayment({ is_verified: undefined, note: null })), false);
+    assert.equal(
+      isVerifiedEffectivePayment(makePayment({ is_verified: true, note: '[DISPUTED] Incorrect UTR' })),
+      false
+    );
   });
 });
 
 describe('isDebtPurgedByAdmin', () => {
   it('detects purged debts via status, system UUID, notes marker, or purged party profile', () => {
-    expect(isDebtPurgedByAdmin(null)).toBe(false);
-    expect(isDebtPurgedByAdmin(makeDebt())).toBe(false);
-    expect(isDebtPurgedByAdmin(makeDebt({ status: 'purged' }))).toBe(true);
-    expect(
-      isDebtPurgedByAdmin(makeDebt({ lender_id: '00000000-0000-0000-0000-000000000001' }))
-    ).toBe(true);
-    expect(
-      isDebtPurgedByAdmin(makeDebt({ notes: '[ADMIN_PURGED: policy violation]' }))
-    ).toBe(true);
-    expect(
-      isDebtPurgedByAdmin(makeDebt({ notes: '[TRANSACTION PURGED BY ADMIN: spam]' }))
-    ).toBe(true);
+    assert.equal(isDebtPurgedByAdmin(null), false);
+    assert.equal(isDebtPurgedByAdmin(makeDebt()), false);
+    assert.equal(isDebtPurgedByAdmin(makeDebt({ status: 'purged' })), true);
+    assert.equal(
+      isDebtPurgedByAdmin(makeDebt({ lender_id: '00000000-0000-0000-0000-000000000001' })),
+      true
+    );
+    assert.equal(
+      isDebtPurgedByAdmin(makeDebt({ notes: '[ADMIN_PURGED: policy violation]' })),
+      true
+    );
+    assert.equal(
+      isDebtPurgedByAdmin(makeDebt({ notes: '[TRANSACTION PURGED BY ADMIN: spam]' })),
+      true
+    );
   });
 });
 
@@ -118,11 +131,11 @@ describe('calculateDebtBalance', () => {
     ];
 
     const res = calculateDebtBalance(debt, payments, ONE_YEAR_LATER);
-    expect(res.principal).toBe(1000);
-    expect(res.totalPaid).toBe(400);
-    expect(res.totalAccruedInterest).toBe(0);
-    expect(res.rawAccruedInterest).toBe(0);
-    expect(res.currentBalance).toBe(600);
+    assert.equal(res.principal, 1000);
+    assert.equal(res.totalPaid, 400);
+    assert.equal(res.totalAccruedInterest, 0);
+    assert.equal(res.rawAccruedInterest, 0);
+    assert.equal(res.currentBalance, 600);
   });
 
   it('calculates simple interest over a full year and half year', () => {
@@ -134,13 +147,13 @@ describe('calculateDebtBalance', () => {
     });
 
     const fullYear = calculateDebtBalance(debt, [], ONE_YEAR_LATER);
-    expect(fullYear.totalAccruedInterest).toBe(100);
-    expect(fullYear.currentBalance).toBe(1100);
+    assert.equal(fullYear.totalAccruedInterest, 100);
+    assert.equal(fullYear.currentBalance, 1100);
 
     const halfYearDate = new Date(new Date(BASE_CREATED_AT).getTime() + 182.5 * DAY_MS);
     const halfYear = calculateDebtBalance(debt, [], halfYearDate);
-    expect(halfYear.totalAccruedInterest).toBe(50);
-    expect(halfYear.currentBalance).toBe(1050);
+    assert.equal(halfYear.totalAccruedInterest, 50);
+    assert.equal(halfYear.currentBalance, 1050);
   });
 
   it('applies declining-balance segments chronologically for partial verified payments', () => {
@@ -155,9 +168,9 @@ describe('calculateDebtBalance', () => {
     const res = calculateDebtBalance(debt, payments, ONE_YEAR_LATER);
     // Segment 1: 1000 * 1.05 = 1050 (interest 50) -> minus 500 = 550
     // Segment 2: 550 * 1.05 = 577.5 (interest 27.5) -> total interest 77.5
-    expect(res.totalPaid).toBe(500);
-    expect(res.totalAccruedInterest).toBe(77.5);
-    expect(res.currentBalance).toBe(577.5);
+    assert.equal(res.totalPaid, 500);
+    assert.equal(res.totalAccruedInterest, 77.5);
+    assert.equal(res.currentBalance, 577.5);
   });
 
   it('calculates compound interest for daily, weekly, monthly, and yearly frequencies', () => {
@@ -180,8 +193,8 @@ describe('calculateDebtBalance', () => {
       const expectedTotal = round2(1000 * Math.pow(1 + 0.12 / n, n));
       const expectedInterest = round2(expectedTotal - 1000);
 
-      expect(res.currentBalance).toBe(expectedTotal);
-      expect(res.totalAccruedInterest).toBe(expectedInterest);
+      assert.equal(res.currentBalance, expectedTotal);
+      assert.equal(res.totalAccruedInterest, expectedInterest);
     }
 
     // Null compound_freq defaults to monthly compounding
@@ -192,7 +205,7 @@ describe('calculateDebtBalance', () => {
       compound_freq: null,
     });
     const expectedMonthly = round2(1000 * Math.pow(1 + 0.12 / 12, 12));
-    expect(calculateDebtBalance(defaultDebt, [], ONE_YEAR_LATER).currentBalance).toBe(expectedMonthly);
+    assert.equal(calculateDebtBalance(defaultDebt, [], ONE_YEAR_LATER).currentBalance, expectedMonthly);
   });
 
   it('ignores unverified pending payments and disputed payments when reducing balance', () => {
@@ -229,11 +242,11 @@ describe('calculateDebtBalance', () => {
     ];
 
     const res = calculateDebtBalance(debt, payments, ONE_YEAR_LATER);
-    expect(res.totalPaid).toBe(0);
-    expect(res.pendingVerificationPaid).toBe(200);
-    expect(res.disputedPaid).toBe(200);
-    expect(res.totalAccruedInterest).toBe(100);
-    expect(res.currentBalance).toBe(1100);
+    assert.equal(res.totalPaid, 0);
+    assert.equal(res.pendingVerificationPaid, 200);
+    assert.equal(res.disputedPaid, 200);
+    assert.equal(res.totalAccruedInterest, 100);
+    assert.equal(res.currentBalance, 1100);
   });
 
   it('clamps overpayments and sub-cent balances to strictly zero', () => {
@@ -244,15 +257,15 @@ describe('calculateDebtBalance', () => {
       [makePayment({ amount: 650, created_at: BASE_CREATED_AT })],
       ONE_YEAR_LATER
     );
-    expect(overpaid.totalPaid).toBe(650);
-    expect(overpaid.currentBalance).toBe(0);
+    assert.equal(overpaid.totalPaid, 650);
+    assert.equal(overpaid.currentBalance, 0);
 
     const dustLeft = calculateDebtBalance(
       debt,
       [makePayment({ amount: 499.99, created_at: BASE_CREATED_AT })],
       ONE_YEAR_LATER
     );
-    expect(dustLeft.currentBalance).toBe(0);
+    assert.equal(dustLeft.currentBalance, 0);
   });
 
   it('returns settled status balances frozen at 0 with interest paid derived from excess over principal', () => {
@@ -270,10 +283,10 @@ describe('calculateDebtBalance', () => {
       new Date('2030-01-01T00:00:00.000Z')
     );
 
-    expect(res.currentBalance).toBe(0);
-    expect(res.totalPaid).toBe(1125.5);
-    expect(res.totalAccruedInterest).toBe(125.5);
-    expect(res.rawAccruedInterest).toBe(125.5);
+    assert.equal(res.currentBalance, 0);
+    assert.equal(res.totalPaid, 1125.5);
+    assert.equal(res.totalAccruedInterest, 125.5);
+    assert.equal(res.rawAccruedInterest, 125.5);
   });
 
   it('handles pending, declined, purged, zero/negative/NaN principal, and past/future dates safely', () => {
@@ -284,42 +297,39 @@ describe('calculateDebtBalance', () => {
       interest_rate: 20,
     });
     const pendingRes = calculateDebtBalance(pendingDebt, [], ONE_YEAR_LATER);
-    expect(pendingRes.totalAccruedInterest).toBe(0);
-    expect(pendingRes.currentBalance).toBe(1000);
+    assert.equal(pendingRes.totalAccruedInterest, 0);
+    assert.equal(pendingRes.currentBalance, 1000);
 
     const declinedDebt = makeDebt({ status: 'declined', principal: 1000, interest_rate: 20 });
-    expect(calculateDebtBalance(declinedDebt, [], ONE_YEAR_LATER).currentBalance).toBe(0);
+    assert.equal(calculateDebtBalance(declinedDebt, [], ONE_YEAR_LATER).currentBalance, 0);
 
     const purgedDebt = makeDebt({ status: 'purged', principal: 1000, interest_rate: 20 });
-    expect(calculateDebtBalance(purgedDebt, [], ONE_YEAR_LATER).currentBalance).toBe(0);
+    assert.equal(calculateDebtBalance(purgedDebt, [], ONE_YEAR_LATER).currentBalance, 0);
 
     const zeroDebt = makeDebt({ principal: 0, interest_type: 'compound', interest_rate: 15 });
-    expect(calculateDebtBalance(zeroDebt, [], ONE_YEAR_LATER)).toMatchObject({
-      principal: 0,
-      totalAccruedInterest: 0,
-      currentBalance: 0,
-    });
+    const zeroRes = calculateDebtBalance(zeroDebt, [], ONE_YEAR_LATER);
+    assert.equal(zeroRes.principal, 0);
+    assert.equal(zeroRes.totalAccruedInterest, 0);
+    assert.equal(zeroRes.currentBalance, 0);
 
     const nanDebt = makeDebt({
       principal: Number.NaN,
       interest_type: 'simple',
       interest_rate: Number.NaN,
     });
-    expect(calculateDebtBalance(nanDebt, [], ONE_YEAR_LATER)).toMatchObject({
-      principal: 0,
-      totalAccruedInterest: 0,
-      currentBalance: 0,
-    });
+    const nanRes = calculateDebtBalance(nanDebt, [], ONE_YEAR_LATER);
+    assert.equal(nanRes.principal, 0);
+    assert.equal(nanRes.totalAccruedInterest, 0);
+    assert.equal(nanRes.currentBalance, 0);
 
     const negativeDebt = makeDebt({
       principal: -500,
       interest_type: 'simple',
       interest_rate: 10,
     });
-    expect(calculateDebtBalance(negativeDebt, [], ONE_YEAR_LATER)).toMatchObject({
-      totalAccruedInterest: 0,
-      currentBalance: 0,
-    });
+    const negRes = calculateDebtBalance(negativeDebt, [], ONE_YEAR_LATER);
+    assert.equal(negRes.totalAccruedInterest, 0);
+    assert.equal(negRes.currentBalance, 0);
 
     // asOfDate in the past relative to created_at produces 0 accrual
     const pastDate = new Date('2025-01-01T00:00:00.000Z');
@@ -330,21 +340,20 @@ describe('calculateDebtBalance', () => {
       created_at: BASE_CREATED_AT,
     });
     const pastRes = calculateDebtBalance(activeDebt, [], pastDate);
-    expect(pastRes.totalAccruedInterest).toBe(0);
-    expect(pastRes.currentBalance).toBe(1000);
+    assert.equal(pastRes.totalAccruedInterest, 0);
+    assert.equal(pastRes.currentBalance, 1000);
 
     // asOfDate 2 years in the future accrues 2 years simple interest
     const futureRes = calculateDebtBalance(activeDebt, [], new Date('2028-01-01T00:00:00.000Z'));
-    expect(futureRes.totalAccruedInterest).toBe(200);
-    expect(futureRes.currentBalance).toBe(1200);
+    assert.equal(futureRes.totalAccruedInterest, 200);
+    assert.equal(futureRes.currentBalance, 1200);
   });
 });
 
 describe('calculatePortfolioAccrualRates', () => {
   it('computes lending and borrowing daily/monthly rates and excludes inactive or purged debts', () => {
     const fixedNow = new Date('2026-06-01T00:00:00.000Z');
-    vi.useFakeTimers();
-    vi.setSystemTime(fixedNow);
+    mock.timers.enable({ apis: ['Date'], now: fixedNow.getTime() });
 
     const nowIso = fixedNow.toISOString();
     const debts: Debt[] = [
@@ -445,9 +454,9 @@ describe('calculatePortfolioAccrualRates', () => {
     ];
 
     const rates = calculatePortfolioAccrualRates(debts, payments, 'me');
-    expect(rates.dailyInterestGrowth).toBeCloseTo(180 / 365, 8);
-    expect(rates.monthlyInterestGrowth).toBeCloseTo(15, 8);
-    expect(rates.borrowingDailyInterestGrowth).toBeCloseTo(360 / 365, 8);
-    expect(rates.borrowingMonthlyInterestGrowth).toBeCloseTo(30, 8);
+    assertCloseTo(rates.dailyInterestGrowth, 180 / 365, 8);
+    assertCloseTo(rates.monthlyInterestGrowth, 15, 8);
+    assertCloseTo(rates.borrowingDailyInterestGrowth, 360 / 365, 8);
+    assertCloseTo(rates.borrowingMonthlyInterestGrowth, 30, 8);
   });
 });
