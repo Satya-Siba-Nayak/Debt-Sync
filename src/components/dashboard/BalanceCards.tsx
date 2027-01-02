@@ -121,7 +121,7 @@ export function BalanceCards({
         </div>
 
         <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
-          <div className={`font-mono tabular-nums text-3xl font-bold tracking-tight text-white ${blurClass}`}>
+          <div className={`font-heading tabular-nums text-3xl font-bold tracking-tight text-white ${blurClass}`}>
             {formattedNetPrimary}
           </div>
           {netSummary.secondary.length > 0 && (
@@ -148,7 +148,7 @@ export function BalanceCards({
               <span className="material-symbols-outlined text-[14px] text-emerald-300">call_made</span>
               <span>You&apos;re owed</span>
             </span>
-            <span className={`font-mono tabular-nums text-base font-bold text-white ${blurClass}`}>
+            <span className={`font-heading tabular-nums text-base font-bold text-white ${blurClass}`}>
               {lentSummary.primary}
             </span>
             {lentSummary.secondary.length > 0 && (
@@ -166,7 +166,7 @@ export function BalanceCards({
               <span className="material-symbols-outlined text-[14px] text-rose-300">call_received</span>
               <span>You owe</span>
             </span>
-            <span className={`font-mono tabular-nums text-base font-bold text-white ${blurClass}`}>
+            <span className={`font-heading tabular-nums text-base font-bold text-white ${blurClass}`}>
               {owedSummary.primary}
             </span>
             {owedSummary.secondary.length > 0 && (
@@ -213,25 +213,25 @@ export function BalanceCards({
       </div>
 
       {/* Desktop Grid (md:grid-cols-4 matching SkeletonBalanceCards) */}
-      <div className="hidden md:grid md:grid-cols-4 gap-5">
+      <div className="hidden md:grid md:grid-cols-4 gap-4">
         {/* Featured Overall Balance Card */}
-        <div className="md:col-span-2 bg-[var(--surface-container-lowest)] rounded-2xl p-6 md:p-7 border border-[var(--outline-variant)]/30 flex flex-col justify-between relative overflow-hidden group shadow-sm hover:shadow-md transition-all">
+        <div className="md:col-span-2 bg-[var(--surface-container-lowest)] rounded-2xl p-5 lg:p-6 border border-[var(--outline-variant)]/30 flex flex-col justify-between relative overflow-hidden group shadow-sm hover:shadow-md transition-all">
           <div className="absolute right-[-24px] top-[-24px] w-44 h-44 bg-[var(--secondary-container)]/20 rounded-full blur-3xl group-hover:scale-125 transition-transform duration-700 pointer-events-none" />
 
           <div className="relative z-10">
             <div className="flex items-center justify-between gap-2 mb-2">
-              <div className="flex items-center gap-2.5 text-[var(--on-surface-variant)]">
-                <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
-                  <span className="material-symbols-outlined text-[18px]">account_balance</span>
+              <div className="flex items-center gap-2 text-[var(--on-surface-variant)]">
+                <div className="w-7 h-7 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[16px]">account_balance</span>
                 </div>
-                <span className="text-xs uppercase tracking-wider font-semibold">
+                <span className="text-[11px] uppercase tracking-wider font-semibold">
                   Overall Balance
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <span
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border ${
                     primaryNetVal > 0
                       ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25'
                       : primaryNetVal < 0
@@ -248,18 +248,18 @@ export function BalanceCards({
                   aria-label={privacyBlur ? 'Show balance amounts' : 'Hide balance amounts'}
                   aria-pressed={privacyBlur}
                   title={privacyBlur ? 'Show amounts' : 'Blur amounts for privacy'}
-                  className="w-9 h-9 rounded-xl border border-[var(--outline-variant)]/30 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-colors cursor-pointer"
+                  className="w-8 h-8 rounded-lg border border-[var(--outline-variant)]/30 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] flex items-center justify-center transition-colors cursor-pointer"
                 >
-                  <span className="material-symbols-outlined text-[18px]">
+                  <span className="material-symbols-outlined text-[16px]">
                     {privacyBlur ? 'visibility_off' : 'visibility'}
                   </span>
                 </button>
               </div>
             </div>
 
-            <div className="mt-2 flex items-baseline gap-2.5 flex-wrap">
+            <div className="mt-1.5 flex items-baseline gap-2.5 flex-wrap">
               <div
-                className={`font-mono tabular-nums text-4xl lg:text-5xl font-bold tracking-tight ${blurClass} ${
+                className={`font-heading tabular-nums text-3xl lg:text-[2.5rem] leading-none font-bold tracking-tight ${blurClass} ${
                   primaryNetVal > 0
                     ? 'text-[var(--primary)]'
                     : primaryNetVal < 0
@@ -359,18 +359,18 @@ export function BalanceCards({
         {/* You're owed Card */}
         <Link
           href="/transactions?filter=lent"
-          className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 hover:border-[var(--secondary)]/45 flex flex-col justify-between shadow-sm hover:shadow-md transition-all group cursor-pointer"
+          className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 lg:p-6 border border-[var(--outline-variant)]/30 hover:border-[var(--secondary)]/45 flex flex-col justify-between shadow-sm hover:shadow-md transition-all group cursor-pointer"
         >
           <div>
-            <div className="flex items-center justify-between text-[var(--on-surface-variant)] mb-3">
-              <span className="text-xs uppercase tracking-wider font-semibold group-hover:text-[var(--on-surface)] transition-colors">
+            <div className="flex items-center justify-between text-[var(--on-surface-variant)] mb-2.5">
+              <span className="text-[11px] uppercase tracking-wider font-semibold group-hover:text-[var(--on-surface)] transition-colors">
                 You&apos;re owed
               </span>
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center group-hover:scale-105 transition-transform">
-                <span className="material-symbols-outlined text-[18px]">call_made</span>
+              <div className="w-7 h-7 rounded-lg bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center group-hover:scale-105 transition-transform">
+                <span className="material-symbols-outlined text-[16px]">call_made</span>
               </div>
             </div>
-            <div className={`font-mono tabular-nums text-2xl lg:text-3xl font-bold text-[var(--on-surface)] ${blurClass}`}>
+            <div className={`font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-[var(--on-surface)] ${blurClass}`}>
               {lentSummary.primary}
             </div>
             {lentSummary.secondary.length > 0 && (
@@ -411,18 +411,18 @@ export function BalanceCards({
         {/* You owe Card */}
         <Link
           href="/transactions?filter=borrowed"
-          className="bg-[var(--surface-container-lowest)] rounded-2xl p-6 border border-[var(--outline-variant)]/30 hover:border-[var(--error)]/45 flex flex-col justify-between shadow-sm hover:shadow-md transition-all group cursor-pointer"
+          className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 lg:p-6 border border-[var(--outline-variant)]/30 hover:border-[var(--error)]/45 flex flex-col justify-between shadow-sm hover:shadow-md transition-all group cursor-pointer"
         >
           <div>
-            <div className="flex items-center justify-between text-[var(--on-surface-variant)] mb-3">
-              <span className="text-xs uppercase tracking-wider font-semibold group-hover:text-[var(--on-surface)] transition-colors">
+            <div className="flex items-center justify-between text-[var(--on-surface-variant)] mb-2.5">
+              <span className="text-[11px] uppercase tracking-wider font-semibold group-hover:text-[var(--on-surface)] transition-colors">
                 You owe
               </span>
-              <div className="w-8 h-8 rounded-xl bg-red-500/12 text-[var(--error)] flex items-center justify-center group-hover:scale-105 transition-transform">
-                <span className="material-symbols-outlined text-[18px]">call_received</span>
+              <div className="w-7 h-7 rounded-lg bg-red-500/12 text-[var(--error)] flex items-center justify-center group-hover:scale-105 transition-transform">
+                <span className="material-symbols-outlined text-[16px]">call_received</span>
               </div>
             </div>
-            <div className={`font-mono tabular-nums text-2xl lg:text-3xl font-bold text-[var(--on-surface)] ${blurClass}`}>
+            <div className={`font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-[var(--on-surface)] ${blurClass}`}>
               {owedSummary.primary}
             </div>
             {owedSummary.secondary.length > 0 && (

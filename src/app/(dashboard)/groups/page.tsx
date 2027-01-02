@@ -543,12 +543,12 @@ function GroupsPageContent() {
                   <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--on-surface-variant)] block">
                     Active Groups
                   </span>
-                  <span className="font-mono text-2xl font-bold text-[var(--on-surface)] mt-1 block">
+                  <span className="font-heading tabular-nums text-2xl font-bold text-[var(--on-surface)] mt-1 block">
                     {kpi.activeGroups}
                   </span>
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-[22px]">
+                <div className="w-9 h-9 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[19px]">
                     groups
                   </span>
                 </div>
@@ -566,7 +566,7 @@ function GroupsPageContent() {
                     Pending Votes Needed
                   </span>
                   <span
-                    className={`font-mono text-2xl font-bold mt-1 block ${
+                    className={`font-heading tabular-nums text-2xl font-bold mt-1 block ${
                       kpi.totalPendingVotes > 0
                         ? 'text-amber-700 dark:text-amber-300'
                         : 'text-[var(--on-surface)]'
@@ -576,13 +576,13 @@ function GroupsPageContent() {
                   </span>
                 </div>
                 <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
                     kpi.totalPendingVotes > 0
                       ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
                       : 'bg-[var(--surface-container-high)] text-[var(--on-surface-variant)]'
                   }`}
                 >
-                  <span className="material-symbols-outlined text-[22px]">
+                  <span className="material-symbols-outlined text-[19px]">
                     how_to_vote
                   </span>
                 </div>
@@ -593,7 +593,7 @@ function GroupsPageContent() {
                   <span className="text-[11px] font-bold uppercase tracking-wider text-teal-100/80 block">
                     Net Across Groups
                   </span>
-                  <span className="font-mono text-xl sm:text-2xl font-bold text-white mt-1 block truncate">
+                  <span className="font-heading tabular-nums text-xl sm:text-2xl font-bold text-white mt-1 block truncate">
                     {kpi.primaryNetVal > 0 ? '+' : ''}
                     {kpi.netSummary.primary}
                   </span>
@@ -603,8 +603,8 @@ function GroupsPageContent() {
                     </span>
                   )}
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-white/15 text-white flex items-center justify-center shrink-0">
-                  <span className="material-symbols-outlined text-[22px]">
+                <div className="w-9 h-9 rounded-lg bg-white/15 text-white flex items-center justify-center shrink-0">
+                  <span className="material-symbols-outlined text-[19px]">
                     balance
                   </span>
                 </div>
@@ -815,7 +815,7 @@ function GroupsPageContent() {
                             : 'All settled up'}
                       </span>
                       <span
-                        className={`font-mono text-sm font-bold ${
+                        className={`font-heading tabular-nums text-sm font-bold ${
                           isOwed
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : isOwing

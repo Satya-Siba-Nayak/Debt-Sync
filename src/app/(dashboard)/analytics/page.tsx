@@ -686,7 +686,7 @@ export default function AnalyticsPage() {
                   {analytics.netPosition > 0 ? 'Creditor' : analytics.netPosition < 0 ? 'Borrower' : 'Balanced'}
                 </span>
               </div>
-              <div className="font-mono tabular-nums text-2xl font-bold text-white">
+              <div className="font-heading tabular-nums text-2xl font-bold text-white">
                 {analytics.netPosition > 0 ? '+' : ''}
                 {analytics.netSummary.primary}
               </div>
@@ -719,7 +719,7 @@ export default function AnalyticsPage() {
                     call_made
                   </span>
                 </div>
-                <div className="font-mono tabular-nums text-lg font-bold text-[var(--on-surface)] truncate">
+                <div className="font-heading tabular-nums text-lg font-bold text-[var(--on-surface)] truncate">
                   {analytics.lentSummary.primary}
                 </div>
                 <div className="text-[10px] text-[var(--on-surface-variant)] mt-0.5">
@@ -736,7 +736,7 @@ export default function AnalyticsPage() {
                     call_received
                   </span>
                 </div>
-                <div className="font-mono tabular-nums text-lg font-bold text-[var(--error)] truncate">
+                <div className="font-heading tabular-nums text-lg font-bold text-[var(--error)] truncate">
                   {analytics.owedSummary.primary}
                 </div>
                 <div className="text-[10px] text-[var(--on-surface-variant)] mt-0.5">
@@ -761,7 +761,7 @@ export default function AnalyticsPage() {
                     </span>
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-lg font-bold text-[var(--secondary)] shrink-0">
+                <div className="font-heading tabular-nums text-lg font-bold text-[var(--secondary)] shrink-0">
                   +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
                 </div>
               </div>
@@ -771,17 +771,17 @@ export default function AnalyticsPage() {
           {/* Desktop / Tablet 4-Column KPI Grid (>= sm) */}
           <section className="hidden sm:grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {/* Active Receivable */}
-            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+            <div className="bg-[var(--surface-container-lowest)] p-4 md:p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                  <span className="text-[11px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                     Active Receivable
                   </span>
-                  <div className="w-8 h-8 rounded-xl bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center">
-                    <span className="material-symbols-outlined text-[18px]">call_made</span>
+                  <div className="w-7 h-7 rounded-lg bg-emerald-500/12 text-[var(--secondary)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[16px]">call_made</span>
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)]">
+                <div className="font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-[var(--on-surface)]">
                   {analytics.lentSummary.primary}
                 </div>
                 {analytics.lentSummary.secondary.length > 0 && (
@@ -804,17 +804,17 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Active Payable */}
-            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+            <div className="bg-[var(--surface-container-lowest)] p-4 md:p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                  <span className="text-[11px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                     Active Payable
                   </span>
-                  <div className="w-8 h-8 rounded-xl bg-red-500/12 text-[var(--error)] flex items-center justify-center">
-                    <span className="material-symbols-outlined text-[18px]">call_received</span>
+                  <div className="w-7 h-7 rounded-lg bg-red-500/12 text-[var(--error)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[16px]">call_received</span>
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--error)]">
+                <div className="font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-[var(--error)]">
                   {analytics.owedSummary.primary}
                 </div>
                 {analytics.owedSummary.secondary.length > 0 && (
@@ -837,17 +837,17 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Net Portfolio Position (.hero-accent-card for guaranteed >8:1 contrast in light & dark modes) */}
-            <div className="hero-accent-card p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
+            <div className="hero-accent-card p-4 md:p-5 rounded-2xl shadow-md flex flex-col justify-between relative overflow-hidden">
               <div className="relative z-10">
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs uppercase tracking-wider font-semibold text-teal-100/90">
+                  <span className="text-[11px] uppercase tracking-wider font-semibold text-teal-100/90">
                     Net Position
                   </span>
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/15 text-white border border-white/15">
                     {analytics.netPosition > 0 ? 'Creditor' : analytics.netPosition < 0 ? 'Borrower' : 'Balanced'}
                   </span>
                 </div>
-                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-white">
+                <div className="font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-white">
                   {analytics.netPosition > 0 ? '+' : ''}
                   {analytics.netSummary.primary}
                 </div>
@@ -871,17 +871,17 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Accrued Interest Yield */}
-            <div className="bg-[var(--surface-container-lowest)] p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
+            <div className="bg-[var(--surface-container-lowest)] p-4 md:p-5 rounded-2xl border border-[var(--outline-variant)]/30 shadow-sm flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
+                  <span className="text-[11px] text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
                     Interest Yield
                   </span>
-                  <div className="w-8 h-8 rounded-xl bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
-                    <span className="material-symbols-outlined text-[18px]">monitoring</span>
+                  <div className="w-7 h-7 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] flex items-center justify-center">
+                    <span className="material-symbols-outlined text-[16px]">monitoring</span>
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--secondary)]">
+                <div className="font-heading tabular-nums text-2xl lg:text-[1.75rem] leading-tight font-bold text-[var(--secondary)]">
                   +{formatCurrency(analytics.interestAccrued, currency, { showDecimals: true })}
                 </div>
               </div>
@@ -922,7 +922,7 @@ export default function AnalyticsPage() {
                   </>
                 ) : (
                   <>
-                    <span className="font-mono tabular-nums text-2xl sm:text-3xl font-bold text-[var(--on-surface)]">
+                    <span className="font-heading tabular-nums text-2xl sm:text-3xl font-bold text-[var(--on-surface)]">
                       {trustScore}
                     </span>
                     <span className={`text-[10px] font-bold uppercase ${trustBreakdown.ratingColor}`}>

@@ -1,27 +1,27 @@
 import type { Metadata, Viewport } from "next";
-import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
+import { Hanken_Grotesk, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeInitializer } from "@/components/ui/ThemeInitializer";
 import { ToastProvider } from "@/components/ui/ToastProvider";
 
-const plusJakartaSans = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
-  variable: "--font-sans",
+const hankenGrotesk = Hanken_Grotesk({
+  subsets: ["latin", "latin-ext"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-hanken",
   display: "swap",
 });
 
 const jetbrainsMono = JetBrains_Mono({
-  subsets: ["latin"],
+  subsets: ["latin", "latin-ext"],
   weight: ["500", "600", "700"],
-  variable: "--font-mono",
+  variable: "--font-jetbrains-mono",
   display: "swap",
 });
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#f8fafc" },
-    { media: "(prefers-color-scheme: dark)", color: "#0b0f14" },
+    { media: "(prefers-color-scheme: light)", color: "#f8f9ff" },
+    { media: "(prefers-color-scheme: dark)", color: "#0d1117" },
   ],
   width: "device-width",
   initialScale: 1,
@@ -131,7 +131,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${plusJakartaSans.variable} ${jetbrainsMono.variable} w-full max-w-full overflow-x-hidden`}
+      className={`${hankenGrotesk.variable} ${jetbrainsMono.variable} w-full max-w-full overflow-x-hidden`}
       suppressHydrationWarning
     >
       <head>
@@ -192,7 +192,7 @@ export default function RootLayout({
                   }
 
                   try {
-                    var themeColor = isDark ? '#0b0f14' : '#f8fafc';
+                    var themeColor = isDark ? '#0d1117' : '#f8f9ff';
                     var metaTags = document.querySelectorAll('meta[name="theme-color"]');
                     for (var m = 0; m < metaTags.length; m++) {
                       metaTags[m].setAttribute('content', themeColor);
@@ -237,10 +237,6 @@ export default function RootLayout({
               })();
             `,
           }}
-        />
-        <link
-          rel="stylesheet"
-          href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap"
         />
       </head>
       <body className="min-h-[100dvh] bg-[var(--surface)] text-[var(--on-surface)] antialiased w-full max-w-full overflow-x-hidden font-sans">

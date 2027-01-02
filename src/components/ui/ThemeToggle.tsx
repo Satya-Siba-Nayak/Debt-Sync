@@ -87,7 +87,7 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps) {
     <div
       role="radiogroup"
       aria-label="Color theme"
-      className="flex items-center bg-[var(--surface-container-high)] p-1 rounded-xl border border-[var(--outline-variant)]/30 text-xs"
+      className="flex items-center bg-[var(--surface-container-high)] p-0.5 rounded-lg border border-[var(--outline-variant)]/30 text-xs"
     >
       <button
         type="button"
@@ -95,14 +95,14 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps) {
         aria-checked={hydrated && currentTheme === 'light'}
         aria-label="Light mode"
         onClick={() => handleToggle('light')}
-        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
+        className={`h-7 px-2 rounded-md flex items-center justify-center transition-all cursor-pointer ${
           hydrated && currentTheme === 'light'
             ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] font-bold shadow-sm'
             : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
         }`}
         title="Light Mode"
       >
-        <span className="material-symbols-outlined text-[16px]">light_mode</span>
+        <span className="material-symbols-outlined text-[15px]">light_mode</span>
       </button>
 
       <button
@@ -111,14 +111,14 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps) {
         aria-checked={hydrated && currentTheme === 'dark'}
         aria-label="Dark mode"
         onClick={() => handleToggle('dark')}
-        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
+        className={`h-7 px-2 rounded-md flex items-center justify-center transition-all cursor-pointer ${
           hydrated && currentTheme === 'dark'
             ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] font-bold shadow-sm'
             : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
         }`}
         title="Dark Mode"
       >
-        <span className="material-symbols-outlined text-[16px]">dark_mode</span>
+        <span className="material-symbols-outlined text-[15px]">dark_mode</span>
       </button>
 
       <button
@@ -127,14 +127,14 @@ export function ThemeToggle({ compact = false }: ThemeToggleProps) {
         aria-checked={hydrated && currentTheme === 'system'}
         aria-label="System default theme"
         onClick={() => handleToggle('system')}
-        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-all cursor-pointer ${
+        className={`h-7 px-2 rounded-md flex items-center justify-center transition-all cursor-pointer ${
           hydrated && currentTheme === 'system'
             ? 'bg-[var(--surface-container-lowest)] text-[var(--primary)] font-bold shadow-sm'
             : 'text-[var(--on-surface-variant)] hover:text-[var(--on-surface)]'
         }`}
         title="System Default"
       >
-        <span className="material-symbols-outlined text-[16px]">settings_brightness</span>
+        <span className="material-symbols-outlined text-[15px]">settings_brightness</span>
       </button>
     </div>
   );

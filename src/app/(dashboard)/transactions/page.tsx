@@ -900,7 +900,7 @@ function TransactionsPageContent() {
                         <span className="text-[11px] text-[var(--on-surface-variant)] block">
                           Remaining
                         </span>
-                        <span className="font-mono tabular-nums font-bold text-base text-[var(--on-surface)]">
+                        <span className="font-heading tabular-nums font-bold text-base text-[var(--on-surface)]">
                           {isPurged ? (
                             <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged
@@ -1209,7 +1209,7 @@ function TransactionsPageContent() {
                           )}
                         </td>
 
-                        <td className="py-4 pr-3 font-mono tabular-nums font-bold text-sm text-[var(--on-surface)] whitespace-nowrap">
+                        <td className="py-4 pr-3 font-heading tabular-nums font-bold text-sm text-[var(--on-surface)] whitespace-nowrap">
                           {isPurged ? (
                             <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged

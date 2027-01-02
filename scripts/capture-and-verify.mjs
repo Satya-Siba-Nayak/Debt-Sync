@@ -2268,7 +2268,9 @@ async function main() {
         theme: 'dark',
         isAuthed: true,
       });
-      await page.navigateAndSettle(`${baseUrl}/dash`, 1100);
+      await page.navigateAndSettle(`${baseUrl}/dash`, 1400);
+      await page.evalJs(`(async () => { const t = Date.now(); while (Date.now() - t < 6000) { if ((document.body.innerText || '').includes('15,784')) break; await new Promise((r) => setTimeout(r, 150)); } })()`);
+      await delay(500);
       await saveShot('dashboard-desktop.png', page);
       await page.dispose();
     }
@@ -2810,6 +2812,112 @@ async function main() {
         ),
         JSON.stringify(shareCheck)
       );
+      await page.dispose();
+    }
+
+    // C7 & C8: Desktop icon sizes & Rupee optical proportion on /dash
+    {
+      const page = await createPageSession(cdp, baseUrl, {
+        width: 1440,
+        height: 900,
+        deviceScaleFactor: 1,
+        theme: 'dark',
+        isAuthed: true,
+      });
+      await page.navigateAndSettle(`${baseUrl}/dash`, 900);
+
+      const iconCheck = await page.evalJs(`
+        (() => {
+          const targets = [
+            { cls: 'text-[15px]', expected: '15px' },
+            { cls: 'text-[16px]', expected: '16px' },
+            { cls: 'text-[18px]', expected: '18px' },
+          ];
+          const results = {};
+          let allOk = true;
+          for (const { cls, expected } of targets) {
+            const el = Array.from(document.querySelectorAll('.material-symbols-outlined')).find(
+              (node) => node.classList.contains(cls)
+            );
+            if (!el) {
+              results[cls] = 'missing';
+              allOk = false;
+              continue;
+            }
+            const actual = window.getComputedStyle(el).fontSize;
+            results[cls] = actual;
+            if (actual !== expected || parseFloat(actual) >= 24) {
+              allOk = false;
+            }
+          }
+          return { allOk, results };
+        })()
+      `);
+      recordCheck(
+        'desktop Material Symbols icons respect text-[15/16/18px] sizes',
+        Boolean(iconCheck.allOk),
+        JSON.stringify(iconCheck.results)
+      );
+
+      const rupeeCheck = await page.evalJs(`
+        (() => {
+          const candidates = Array.from(document.querySelectorAll('div, span')).filter(
+            (el) => el.childNodes.length === 1 && el.childNodes[0].nodeType === 3 &&
+                    el.textContent && el.textContent.includes('₹15,784')
+          );
+          const heroEl = candidates.find((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }) || candidates[0];
+          if (!heroEl) return { ok: false, reason: 'hero element not found' };
+
+          const cs = window.getComputedStyle(heroEl);
+          const isHanken = /Hanken Grotesk/i.test(cs.fontFamily) && !/Consolas/i.test(cs.fontFamily);
+
+          const textNode = heroEl.childNodes[0];
+          const txt = textNode.textContent || '';
+          const rIdx = txt.indexOf('₹');
+          const dIdx = txt.indexOf('1');
+          const rangeR = document.createRange();
+          rangeR.setStart(textNode, rIdx);
+          rangeR.setEnd(textNode, rIdx + 1);
+          const rangeD = document.createRange();
+          rangeD.setStart(textNode, dIdx);
+          rangeD.setEnd(textNode, dIdx + 1);
+          const rectRH = rangeR.getBoundingClientRect().height;
+          const rectDH = rangeD.getBoundingClientRect().height;
+          const ratioRange = rectDH > 0 ? rectRH / rectDH : 0;
+
+          const c = document.createElement('canvas');
+          const ctx = c.getContext('2d');
+          ctx.font = cs.fontWeight + ' ' + cs.fontSize + ' ' + cs.fontFamily;
+          const mR = ctx.measureText('₹');
+          const mD = ctx.measureText('1');
+          const inkR = (mR.actualBoundingBoxAscent || 0) + (mR.actualBoundingBoxDescent || 0);
+          const inkD = (mD.actualBoundingBoxAscent || 0) + (mD.actualBoundingBoxDescent || 0);
+          const ratioInk = inkD > 0 ? inkR / inkD : 0;
+
+          const ok = isHanken && ratioRange >= 0.85 && ratioRange <= 1.15 && ratioInk >= 0.85 && ratioInk <= 1.15;
+          return {
+            ok,
+            fontFamily: cs.fontFamily,
+            fontSize: cs.fontSize,
+            isHanken,
+            rectRH: Number(rectRH.toFixed(2)),
+            rectDH: Number(rectDH.toFixed(2)),
+            ratioRange: Number(ratioRange.toFixed(3)),
+            inkR: Number(inkR.toFixed(2)),
+            inkD: Number(inkD.toFixed(2)),
+            ratioInk: Number(ratioInk.toFixed(3)),
+          };
+        })()
+      `);
+      recordCheck(
+        'dash hero ₹ uses Hanken Grotesk with proportional height (±15%)',
+        Boolean(rupeeCheck.ok),
+        JSON.stringify(rupeeCheck)
+      );
+
       await page.dispose();
     }
 

@@ -631,7 +631,7 @@ export default function GlobalDashboardPage() {
 
                       <div className="text-xs text-[var(--on-surface-variant)] mt-0.5 leading-relaxed">
                         {isLender ? 'You Lent' : 'You Borrowed'}:{' '}
-                        <strong className="font-mono tabular-nums text-[var(--on-surface)] text-sm">
+                        <strong className="font-heading tabular-nums text-[var(--on-surface)] text-sm">
                           {formatCurrency(d.principal, d.currency || currency)}
                         </strong>
                         {split && (
@@ -1294,7 +1294,7 @@ export default function GlobalDashboardPage() {
                         <span className="text-[11px] text-[var(--on-surface-variant)] block">
                           Remaining
                         </span>
-                        <span className="font-mono tabular-nums font-bold text-base text-[var(--on-surface)]">
+                        <span className="font-heading tabular-nums font-bold text-base text-[var(--on-surface)]">
                           {isPurged ? (
                             <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged
@@ -1550,7 +1550,7 @@ export default function GlobalDashboardPage() {
                           )}
                         </td>
 
-                        <td className="py-4 pr-3 font-mono tabular-nums font-bold text-sm text-[var(--on-surface)]">
+                        <td className="py-4 pr-3 font-heading tabular-nums font-bold text-sm text-[var(--on-surface)]">
                           {isPurged ? (
                             <span className="text-red-500/80 dark:text-red-400/80 line-through text-xs">
                               Purged
@@ -1768,7 +1768,7 @@ export default function GlobalDashboardPage() {
                             </div>
                           </div>
                           <span
-                            className={`font-mono tabular-nums text-sm font-bold shrink-0 ${
+                            className={`font-heading tabular-nums text-sm font-bold shrink-0 ${
                               owesYou ? 'text-[var(--secondary)]' : 'text-[var(--error)]'
                             }`}
                           >

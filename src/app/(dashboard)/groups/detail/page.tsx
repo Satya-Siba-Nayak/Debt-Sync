@@ -945,7 +945,7 @@ function GroupDetailContent() {
       </div>
 
       {/* Hero Accent Header Card */}
-      <section className="hero-accent-card rounded-3xl p-5 sm:p-6 shadow-lg space-y-5">
+      <section className="hero-accent-card rounded-2xl p-4 sm:p-5 md:p-6 shadow-lg space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-2 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -979,9 +979,9 @@ function GroupDetailContent() {
                 triggerHaptic('light');
                 setIsInviteOpen(true);
               }}
-              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white border border-white/25 text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 native-tap"
+              className="min-h-[44px] md:min-h-[36px] px-3.5 py-2 rounded-lg bg-white/15 hover:bg-white/25 text-white border border-white/25 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer active:scale-95 native-tap"
             >
-              <span className="material-symbols-outlined text-[18px]">
+              <span className="material-symbols-outlined text-[16px]">
                 qr_code_2
               </span>
               <span>Invite</span>
@@ -992,9 +992,9 @@ function GroupDetailContent() {
                 triggerHaptic('light');
                 setIsAddExpenseOpen(true);
               }}
-              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white text-[#0a3b40] hover:bg-teal-50 text-xs sm:text-sm font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 native-tap"
+              className="min-h-[44px] md:min-h-[36px] px-3.5 py-2 rounded-lg bg-white text-[#073338] hover:bg-teal-50 text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 native-tap"
             >
-              <span className="material-symbols-outlined text-[18px]">add</span>
+              <span className="material-symbols-outlined text-[16px]">add</span>
               <span>Add Expense</span>
             </button>
           </div>
@@ -1006,7 +1006,7 @@ function GroupDetailContent() {
             <span className="text-[10px] font-bold uppercase tracking-wider text-teal-100/80 block">
               Approved Spend
             </span>
-            <span className="font-mono text-lg sm:text-xl font-bold text-white mt-0.5 block">
+            <span className="font-heading tabular-nums text-lg sm:text-xl font-bold text-white mt-0.5 block">
               {formatCurrency(summaryStats.totalApproved, currencyCode, {
                 showDecimals: true,
               })}
@@ -1017,7 +1017,7 @@ function GroupDetailContent() {
               Your Net Balance
             </span>
             <span
-              className={`font-mono text-lg sm:text-xl font-bold mt-0.5 block ${
+              className={`font-heading tabular-nums text-lg sm:text-xl font-bold mt-0.5 block ${
                 summaryStats.myNet > 0.009
                   ? 'text-emerald-300'
                   : summaryStats.myNet < -0.009
@@ -1035,7 +1035,7 @@ function GroupDetailContent() {
             <span className="text-[10px] font-bold uppercase tracking-wider text-teal-100/80 block">
               Pending Approval
             </span>
-            <span className="font-mono text-lg sm:text-xl font-bold text-amber-200 mt-0.5 block">
+            <span className="font-heading tabular-nums text-lg sm:text-xl font-bold text-amber-200 mt-0.5 block">
               {summaryStats.pendingCount}
               {summaryStats.myVotesNeeded > 0 && (
                 <span className="font-sans text-[11px] font-semibold text-amber-100 ml-2">
@@ -1258,7 +1258,7 @@ function GroupDetailContent() {
                       </div>
 
                       <div className="text-right shrink-0">
-                        <span className="font-mono text-base sm:text-lg font-bold text-[var(--on-surface)] block">
+                        <span className="font-heading tabular-nums text-base sm:text-lg font-bold text-[var(--on-surface)] block">
                           {formatCurrency(expense.amount, expense.currency, {
                             showDecimals: true,
                           })}
@@ -1611,7 +1611,7 @@ function GroupDetailContent() {
                       </div>
 
                       <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                        <span className="font-mono text-base sm:text-lg font-bold text-[var(--on-surface)]">
+                        <span className="font-heading tabular-nums text-base sm:text-lg font-bold text-[var(--on-surface)]">
                           {formatCurrency(tr.amount, currencyCode, {
                             showDecimals: true,
                           })}
@@ -1675,7 +1675,7 @@ function GroupDetailContent() {
                         </span>
                       </div>
                       <span
-                        className={`font-mono text-sm font-bold shrink-0 ${
+                        className={`font-heading tabular-nums text-sm font-bold shrink-0 ${
                           positive
                             ? 'text-emerald-700 dark:text-emerald-400'
                             : negative
@@ -1774,7 +1774,7 @@ function GroupDetailContent() {
                         </div>
 
                         <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
-                          <span className="font-mono text-base font-bold text-[var(--on-surface)]">
+                          <span className="font-heading tabular-nums text-base font-bold text-[var(--on-surface)]">
                             {formatCurrency(s.amount, s.currency, {
                               showDecimals: true,
                             })}

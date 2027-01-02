@@ -386,7 +386,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        <main className="flex-1 p-3.5 sm:p-4 md:p-8 pb-[calc(6.25rem+env(safe-area-inset-bottom,0px))] md:pb-10 max-w-7xl mx-auto w-full min-w-0">
+        <main className="flex-1 p-3.5 sm:p-4 md:px-6 lg:px-8 md:py-6 pb-[calc(6.25rem+env(safe-area-inset-bottom,0px))] md:pb-10 max-w-[1360px] mx-auto w-full min-w-0">
           {children}
         </main>
       </div>

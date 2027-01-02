@@ -69,7 +69,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
   const secondaryContactLine = person.phone || person.email;
 
   return (
-    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-5 border border-[var(--outline-variant)]/30 flex flex-col justify-between hover:shadow-md transition-shadow relative">
+    <div className="bg-[var(--surface-container-lowest)] rounded-2xl p-4 md:p-[18px] border border-[var(--outline-variant)]/30 flex flex-col justify-between hover:shadow-md transition-shadow relative">
       <div>
         {/* Header: Avatar, Name & Badges */}
         <div className="flex items-start justify-between gap-2 mb-3.5">
@@ -184,7 +184,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
           </span>
 
           <div
-            className={`font-mono tabular-nums text-base font-bold ${
+            className={`font-heading tabular-nums text-base font-bold ${
               isPendingOnly
                 ? 'text-amber-600 dark:text-amber-400'
                 : isNetPositive
@@ -250,7 +250,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
         <div className="mt-3 pt-2.5 border-t border-[var(--outline-variant)]/20 flex items-center gap-1.5">
           <Link
             href={`/directory/detail?id=${person.id}`}
-            className="flex-1 min-h-[40px] py-1.5 px-2.5 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] rounded-xl text-xs font-semibold text-[var(--on-surface)] transition-colors border border-[var(--outline-variant)]/25 flex items-center justify-center gap-1"
+            className="flex-1 min-h-[44px] md:min-h-[34px] py-1.5 px-2.5 bg-[var(--surface-container-lowest)] hover:bg-[var(--surface-container)] rounded-lg text-xs font-semibold text-[var(--on-surface)] transition-colors border border-[var(--outline-variant)]/25 flex items-center justify-center gap-1"
           >
             <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">menu_book</span>
             <span>Ledger</span>
@@ -259,7 +259,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
           {person.owedAmount > 0 && person.status === 'active' && (
             <Link
               href={`/directory/detail?id=${person.id}&action=pay`}
-              className="min-h-[40px] py-1.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1 shadow-2xs"
+              className="min-h-[44px] md:min-h-[34px] py-1.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1 shadow-2xs"
               title={`Pay or settle balance with ${person.name}`}
             >
               <span className="material-symbols-outlined text-[15px]">payments</span>
@@ -270,7 +270,7 @@ export function PersonCard({ person, currency = 'inr', onRecordDebt }: PersonCar
           <button
             type="button"
             onClick={() => onRecordDebt?.(person.id)}
-            className="min-h-[40px] py-1.5 px-3 bg-[var(--primary)] text-[var(--on-primary)] rounded-xl text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-1 cursor-pointer"
+            className="min-h-[44px] md:min-h-[34px] py-1.5 px-3 bg-[var(--primary)] text-[var(--on-primary)] rounded-lg text-xs font-bold hover:opacity-90 transition-opacity flex items-center gap-1 cursor-pointer"
             title="Record a new transaction with this person"
           >
             <span className="material-symbols-outlined text-[15px]">add</span>

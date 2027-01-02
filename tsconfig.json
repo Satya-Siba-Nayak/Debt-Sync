@@ -30,5 +30,5 @@
     ".next/dev/types/**/*.ts",
     "**/*.mts"
   ],
-  "exclude": ["node_modules", "supabase/functions", "workers"]
+  "exclude": ["node_modules", "supabase/functions", "workers", "tests", "vitest.config.ts", "scripts"]
 }

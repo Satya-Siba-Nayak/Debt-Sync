@@ -95,17 +95,17 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
             <button
               type="button"
               onClick={onNewTransaction}
-              className="bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold py-2.5 px-4 rounded-xl w-full flex justify-center items-center gap-2 hover:opacity-95 active:scale-[0.98] transition-all shadow-sm cursor-pointer min-h-[40px]"
+              className="bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold py-2 px-3.5 rounded-lg w-full flex justify-center items-center gap-1.5 hover:opacity-95 active:scale-[0.98] transition-all shadow-sm cursor-pointer min-h-[36px]"
             >
-              <span className="material-symbols-outlined text-[18px]">add_circle</span>
+              <span className="material-symbols-outlined text-[17px]">add_circle</span>
               <span>Record Debt / Loan</span>
             </button>
           ) : (
             <Link
               href="/dash?action=new"
-              className="bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold py-2.5 px-4 rounded-xl w-full flex justify-center items-center gap-2 hover:opacity-95 active:scale-[0.98] transition-all shadow-sm text-center min-h-[40px]"
+              className="bg-[var(--primary)] text-[var(--on-primary)] text-xs font-bold py-2 px-3.5 rounded-lg w-full flex justify-center items-center gap-1.5 hover:opacity-95 active:scale-[0.98] transition-all shadow-sm text-center min-h-[36px]"
             >
-              <span className="material-symbols-outlined text-[18px]">add_circle</span>
+              <span className="material-symbols-outlined text-[17px]">add_circle</span>
               <span>Record Debt / Loan</span>
             </Link>
           )}
@@ -114,19 +114,19 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
-              className="py-2 px-2 rounded-xl border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] hover:border-[var(--primary)]/35 text-[var(--on-surface)] text-[11px] font-semibold flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="py-1.5 px-2 rounded-lg border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] hover:border-[var(--primary)]/35 text-[var(--on-surface)] text-[11px] font-semibold flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap"
               title="Split a bill among multiple people"
             >
-              <span className="material-symbols-outlined text-[17px] text-[var(--primary)]">call_split</span>
+              <span className="material-symbols-outlined text-[16px] text-[var(--primary)]">call_split</span>
               <span>Split Bill</span>
             </button>
             <button
               type="button"
               onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_add_person'))}
-              className="py-2 px-2 rounded-xl border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] hover:border-[var(--secondary)]/35 text-[var(--on-surface)] text-[11px] font-semibold flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="py-1.5 px-2 rounded-lg border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] hover:border-[var(--secondary)]/35 text-[var(--on-surface)] text-[11px] font-semibold flex flex-col items-center justify-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap"
               title="Add a new friend or contact to your directory"
             >
-              <span className="material-symbols-outlined text-[17px] text-[var(--secondary)]">person_add</span>
+              <span className="material-symbols-outlined text-[16px] text-[var(--secondary)]">person_add</span>
               <span>Add Friend</span>
             </button>
           </div>
@@ -145,15 +145,15 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
               key={item.href}
               href={item.href}
               aria-current={isActive ? 'page' : undefined}
-              className={`flex items-center justify-between px-3 py-2.5 rounded-xl text-sm transition-all native-tap ${
+              className={`flex items-center justify-between px-3 py-2 rounded-lg text-[13px] transition-all native-tap ${
                 isActive
                   ? 'bg-[var(--surface-container-high)] text-[var(--primary)] dark:text-[var(--primary-fixed-dim)] font-semibold shadow-2xs'
                   : 'text-[var(--on-surface-variant)] font-medium hover:bg-[var(--surface-container-high)]/60 hover:text-[var(--on-surface)]'
               }`}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <span
-                  className="material-symbols-outlined text-[20px]"
+                  className="material-symbols-outlined text-[18px]"
                   style={isActive ? { fontVariationSettings: "'FILL' 1" } : undefined}
                 >
                   {item.icon}
@@ -196,20 +196,20 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
         <div className="grid grid-cols-2 gap-1.5 my-1">
           <Link
             href="/?home=true"
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 transition-all text-center shadow-2xs"
+            className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 transition-all text-center shadow-2xs"
             title="Visit public homepage & documentation"
           >
-            <span className="material-symbols-outlined text-[15px]">public</span>
+            <span className="material-symbols-outlined text-[14px]">public</span>
             <span>About</span>
           </Link>
 
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_bug_report'))}
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 transition-all cursor-pointer text-center shadow-2xs"
+            className="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-[11px] font-medium text-[var(--on-surface-variant)] hover:text-[var(--on-surface)] bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] border border-[var(--outline-variant)]/30 transition-all cursor-pointer text-center shadow-2xs"
             title="Report an issue or submit feedback"
           >
-            <span className="material-symbols-outlined text-[15px]">feedback</span>
+            <span className="material-symbols-outlined text-[14px]">feedback</span>
             <span>Report</span>
           </button>
         </div>
@@ -217,9 +217,9 @@ export function Sidebar({ onNewTransaction, isAdmin }: SidebarProps) {
         <button
           type="button"
           onClick={handleSignOut}
-          className="flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold text-[var(--on-surface-variant)] hover:bg-red-500/10 hover:text-[var(--error)] transition-colors text-left w-full cursor-pointer native-tap"
+          className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[var(--on-surface-variant)] hover:bg-red-500/10 hover:text-[var(--error)] transition-colors text-left w-full cursor-pointer native-tap"
         >
-          <span className="material-symbols-outlined text-[18px]">logout</span>
+          <span className="material-symbols-outlined text-[16px]">logout</span>
           <span>Sign Out</span>
         </button>
       </div>

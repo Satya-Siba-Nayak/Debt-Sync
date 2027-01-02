@@ -33,6 +33,7 @@ export function TopBar({
   avatarUrl,
   recentCustomAvatars = [],
   isAdmin,
+  onNewTransaction,
 }: TopBarProps) {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const {
@@ -305,24 +306,50 @@ export function TopBar({
       </header>
 
       {/* Desktop Header */}
-      <div className="hidden md:flex justify-between items-center px-8 py-3.5 sticky top-0 bg-[var(--surface)]/90 backdrop-blur-md z-30 border-b border-[var(--outline-variant)]/20">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[var(--surface-container-high)] text-[var(--primary)] flex items-center justify-center shrink-0 border border-[var(--outline-variant)]/20">
-            <span className="material-symbols-outlined text-[19px]">
+      <div className="hidden md:flex justify-between items-center px-6 lg:px-8 py-3 sticky top-0 bg-[var(--surface)]/90 backdrop-blur-md z-30 border-b border-[var(--outline-variant)]/20">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-[var(--surface-container-high)] text-[var(--primary)] flex items-center justify-center shrink-0 border border-[var(--outline-variant)]/20">
+            <span className="material-symbols-outlined text-[17px]">
               {resolvedHeader.icon}
             </span>
           </div>
           <div className="min-w-0">
-            <h1 className="font-heading text-xl font-bold text-[var(--on-surface)] truncate leading-tight">
+            <h1 className="font-heading text-lg font-bold text-[var(--on-surface)] truncate leading-tight">
               {resolvedHeader.heading}
             </h1>
-            <p className="text-xs text-[var(--on-surface-variant)] truncate">
+            <p className="text-[11px] text-[var(--on-surface-variant)] truncate leading-tight">
               {resolvedHeader.subtitle}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          {!inAdminMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('debtsync:open_split_modal'))}
+                className="px-2.5 py-1.5 rounded-lg border border-[var(--outline-variant)]/35 bg-[var(--surface-container-low)] hover:bg-[var(--surface-container-high)] text-[var(--on-surface)] text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                title="Split a bill among multiple people"
+              >
+                <span className="material-symbols-outlined text-[15px] text-[var(--primary)]">call_split</span>
+                <span>Split Bill</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onNewTransaction) onNewTransaction();
+                  else window.dispatchEvent(new CustomEvent('debtsync:open_record_modal'));
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--on-primary)] hover:opacity-95 text-xs font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0 shadow-2xs"
+                title="Record a new debt or loan"
+              >
+                <span className="material-symbols-outlined text-[15px]">add</span>
+                <span>New Entry</span>
+              </button>
+            </>
+          )}
+
           <NotificationCenter />
 
           <button
@@ -332,7 +359,7 @@ export function TopBar({
             aria-haspopup="menu"
             aria-expanded={isDropdownOpen}
             aria-label="Open profile and settings menu"
-            className="flex items-center gap-2.5 pl-3 pr-1 py-1 rounded-xl border-l border-[var(--outline-variant)]/20 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-[0.98] transition-transform native-tap"
+            className="flex items-center gap-2 pl-2.5 pr-1 py-1 rounded-lg border-l border-[var(--outline-variant)]/20 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--primary)]/40 active:scale-[0.98] transition-transform native-tap"
             title="Profile & Settings menu"
           >
             <Avatar

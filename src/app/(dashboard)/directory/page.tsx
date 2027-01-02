@@ -592,7 +592,7 @@ function PeopleDirectoryContent() {
           <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             Contacts
           </span>
-          <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-1.5">
+          <div className="font-heading tabular-nums text-2xl md:text-[1.75rem] font-bold text-[var(--on-surface)] mt-1">
             {totalContacts}
           </div>
         </div>
@@ -601,7 +601,7 @@ function PeopleDirectoryContent() {
           <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             Active Ledgers
           </span>
-          <div className="font-mono tabular-nums text-2xl md:text-3xl font-bold text-[var(--on-surface)] mt-1.5">
+          <div className="font-heading tabular-nums text-2xl md:text-[1.75rem] font-bold text-[var(--on-surface)] mt-1">
             {activeDebtsCount}
           </div>
         </div>
@@ -610,7 +610,7 @@ function PeopleDirectoryContent() {
           <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             They Owe You
           </span>
-          <div className="font-mono tabular-nums text-xl md:text-2xl font-bold text-[var(--secondary)] mt-1.5 break-words">
+          <div className="font-heading tabular-nums text-xl md:text-2xl font-bold text-[var(--secondary)] mt-1 break-words">
             {owedToYouSummary.primary}
           </div>
           {owedToYouSummary.secondary.length > 0 && (
@@ -624,7 +624,7 @@ function PeopleDirectoryContent() {
           <span className="text-xs text-[var(--on-surface-variant)] uppercase tracking-wider font-semibold">
             You Owe
           </span>
-          <div className="font-mono tabular-nums text-xl md:text-2xl font-bold text-[var(--error)] mt-1.5 break-words">
+          <div className="font-heading tabular-nums text-xl md:text-2xl font-bold text-[var(--error)] mt-1 break-words">
             {youOweSummary.primary}
           </div>
           {youOweSummary.secondary.length > 0 && (

@@ -1150,7 +1150,7 @@ export function DebtDetailModal({
                   </span>
                   {isLender ? 'You Lent' : 'You Borrowed'}
                 </span>
-                <div className="font-mono tabular-nums text-xl font-bold text-[var(--on-surface)] mt-0.5">
+                <div className="font-heading tabular-nums text-xl font-bold text-[var(--on-surface)] mt-0.5">
                   {isPurged ? (
                     <span className="text-red-500 line-through text-sm font-sans">Purged</span>
                   ) : debt.status === 'declined' ? (
@@ -1461,7 +1461,7 @@ export function DebtDetailModal({
                   <div className="text-[11px] font-medium text-[var(--on-surface-variant)]">
                     Principal
                   </div>
-                  <div className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)] mt-1">
+                  <div className="font-heading tabular-nums text-sm font-bold text-[var(--on-surface)] mt-1">
                     {formatCurrency(calc.principal, debtCurrency, { showDecimals: true })}
                   </div>
                 </div>
@@ -1481,7 +1481,7 @@ export function DebtDetailModal({
                   <div className="text-[11px] font-medium text-[var(--on-surface-variant)]">
                     Accrued Interest
                   </div>
-                  <div className="font-mono tabular-nums text-sm font-bold text-[var(--on-surface)] mt-1">
+                  <div className="font-heading tabular-nums text-sm font-bold text-[var(--on-surface)] mt-1">
                     {formatCurrency(calc.totalAccruedInterest, debtCurrency, { showDecimals: true })}
                   </div>
                 </div>
@@ -1490,7 +1490,7 @@ export function DebtDetailModal({
                   <div className="text-[11px] font-medium text-[var(--on-surface-variant)]">
                     Verified Paid
                   </div>
-                  <div className="font-mono tabular-nums text-sm font-bold text-emerald-700 dark:text-emerald-400 mt-1">
+                  <div className="font-heading tabular-nums text-sm font-bold text-emerald-700 dark:text-emerald-400 mt-1">
                     {formatCurrency(calc.totalPaid, debtCurrency, { showDecimals: true })}
                   </div>
                 </div>
