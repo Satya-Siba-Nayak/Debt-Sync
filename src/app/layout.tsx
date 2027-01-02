@@ -1,22 +1,7 @@
 import type { Metadata, Viewport } from "next";
-import { Hanken_Grotesk, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeInitializer } from "@/components/ui/ThemeInitializer";
 import { ToastProvider } from "@/components/ui/ToastProvider";
-
-const hankenGrotesk = Hanken_Grotesk({
-  subsets: ["latin", "latin-ext"],
-  weight: ["400", "500", "600", "700"],
-  variable: "--font-hanken",
-  display: "swap",
-});
-
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ["latin", "latin-ext"],
-  weight: ["500", "600", "700"],
-  variable: "--font-jetbrains-mono",
-  display: "swap",
-});
 
 export const viewport: Viewport = {
   themeColor: [
@@ -131,7 +116,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${hankenGrotesk.variable} ${jetbrainsMono.variable} w-full max-w-full overflow-x-hidden`}
+      className="w-full max-w-full overflow-x-hidden"
       suppressHydrationWarning
     >
       <head>
